@@ -87,7 +87,7 @@ pub fn server_asset_name(version: &str) -> String {
 }
 
 pub fn client_asset_name(version: &str) -> String {
-    format!("elab-client-{version}.epkg")
+    format!("ELab-Client-{version}.epkg")
 }
 
 pub fn parse_releases(json: &[u8]) -> Result<Vec<GhRelease>, String> {

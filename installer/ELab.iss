@@ -48,7 +48,7 @@ Source: "..\dist\elabctl.exe"; DestDir: "{app}"; Components: teacher; Flags: ign
 ; GitHub güncelleyici servisi (ELabGuncelleyici, SYSTEM) ve öğrenci PC'lerine kendiliğinden
 ; dağıtılan imzalı istemci paketi (plan §8.1). Yerel derlemede paket yoksa atlanır.
 Source: "..\dist\elab-updater.exe"; DestDir: "{app}"; Components: teacher; Flags: ignoreversion
-Source: "..\dist\elab-client-{#MyAppVersion}.epkg"; DestDir: "{app}"; DestName: "elab-client.epkg"; Components: teacher; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\ELab-Client-{#MyAppVersion}.epkg"; DestDir: "{app}"; DestName: "elab-client.epkg"; Components: teacher; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\dist\elab-client.exe"; DestDir: "{app}"; Components: student; Flags: ignoreversion
 
 [Dirs]
