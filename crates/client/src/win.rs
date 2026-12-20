@@ -930,18 +930,19 @@ mod win_impl {
         BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW,
         DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextW,
-        GetWindowThreadProcessId, HMENU, HWND_TOPMOST, IDC_ARROW, IDYES, IsDialogMessageW,
-        IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLMHF_INJECTED, LoadCursorW, LWA_ALPHA,
-        MB_ICONINFORMATION, MB_OK, MB_TOPMOST, MB_YESNO, MSG, MSLLHOOKSTRUCT, MessageBoxW,
-        PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-        SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-        WS_VISIBLE,
+        GetWindowThreadProcessId, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+        IDYES, IMAGE_ICON, IsDialogMessageW, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
+        LLMHF_INJECTED, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, LWA_ALPHA, MB_ICONINFORMATION,
+        MB_OK, MB_TOPMOST, MB_YESNO, MSG, MSLLHOOKSTRUCT, MessageBoxW, PostMessageW,
+        RegisterClassW, SendMessageW, SM_CXICON, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYICON,
+        SM_CYSMICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
+        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
+        WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -4503,10 +4504,35 @@ mod win_impl {
             };
             RegisterClassW(&wc_kvkk);
 
+            let icon_res_id = PCWSTR(std::ptr::without_provenance(1));
+            let big_icon = LoadImageW(
+                Some(hinst.into()),
+                icon_res_id,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+            let small_icon = LoadImageW(
+                Some(hinst.into()),
+                icon_res_id,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+
             let wc_emg = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(emergency_wnd_proc),
                 hInstance: hinst.into(),
+                hIcon: big_icon,
                 hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
                 lpszClassName: PCWSTR(emg_cls.as_ptr()),
                 ..Default::default()
@@ -4588,6 +4614,12 @@ mod win_impl {
                 None,
             )
             .map_err(|e| format!("Acil durum penceresi oluşturulamadı: {e}"))?;
+            if !big_icon.is_invalid() {
+                SendMessageW(emg_hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big_icon.0 as isize)));
+            }
+            if !small_icon.is_invalid() {
+                SendMessageW(emg_hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small_icon.0 as isize)));
+            }
             EMERGENCY_HWND.store(emg_hwnd.0 as isize, Ordering::SeqCst);
 
             let _ = CreateWindowExW(
