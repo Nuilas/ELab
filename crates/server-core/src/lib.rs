@@ -85,6 +85,7 @@ mod tests {
             "PC-01",
             FreezeSummary {
                 supported: true,
+                uwf_enabled: true,
                 current_enabled: false,
                 next_enabled: false,
                 authorized: false,
@@ -99,6 +100,7 @@ mod tests {
             "PC-01",
             FreezeSummary {
                 supported: true,
+                uwf_enabled: true,
                 current_enabled: true,
                 next_enabled: true,
                 authorized: true,
