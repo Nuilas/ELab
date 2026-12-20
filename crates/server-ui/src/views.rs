@@ -30,8 +30,9 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         omp_card(sp)
             .grow(1.0)
             .min_w(120.0)
-            .padding(12.0)
-            .gap(4.0)
+            .px(14.0)
+            .py(11.0)
+            .gap(2.0)
             .child(text(label.to_owned()).font(k.ty.small).color(c.text_muted))
             .child(text(val.to_string()).font(k.ty.body_medium).color(accent))
     };
@@ -132,8 +133,8 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             let item = row()
                 .key(format!("frz-row-{}", pc.id))
                 .w_full()
-                .px(14.0)
-                .py(11.0)
+                .px(16.0)
+                .py(12.0)
                 .gap(12.0)
                 .center_y()
                 .child(info)
@@ -156,21 +157,15 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .child(kpi("Öğretmen Çözdü", thawed, c.text_base))
                 .child(kpi("Dondurma Yok (Pro)", pro, c.text_muted)),
         )
-        .child(
-            omp_card(sp)
-                .px(14.0)
-                .py(11.0)
-                .gap(2.0)
-                .child(text("Kurulum sırası ve O: kuralı").font(k.ty.small_medium).color(c.text_base))
-                .child(
-                    text("Önce hiberfil/VSS/sayfa dosyası temizlenir, sonra LabVeri açılır; O: VHDX yalnız freeze setup sırasında boyutlanır.")
-                        .font(k.ty.small)
-                        .color(c.text_muted),
-                ),
-        )
-        .child(el().h(4.0))
+        .child(el().h(6.0))
         .child(settings_group_title("Bilgisayarlar", k))
         .child(list_card)
+        .child(
+            text("Kurulum sırası: önce hiberfil/VSS/sayfa dosyası temizlenir, sonra LabVeri açılır. O: VHDX yalnız freeze setup sırasında boyutlanır.")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        )
 }
 
 fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
@@ -192,7 +187,7 @@ fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .child(el().grow(1.0))
                 .child(
                     Button::new("Sil")
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |st: &mut AppState| st.remove_site(idx))
                         .build(k)
@@ -1023,6 +1018,51 @@ fn settings_group_title(title: &str, k: &Kit) -> El {
         .color(k.c.text_base)
 }
 
+fn settings_row(title: impl Into<String>, desc: impl Into<String>, trailing: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .center_y()
+        .gap(16.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title.into()).font(k.ty.small_medium).color(k.c.text_base))
+                .child(text(desc.into()).font(k.ty.small).color(k.c.text_muted).wrap()),
+        )
+        .child(trailing)
+}
+
+fn seg_btn(
+    key: String,
+    label: &'static str,
+    active: bool,
+    sp: SettingsPalette,
+    k: &Kit,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let bg = if active { sp.seg_active_bg } else { Color::TRANSPARENT };
+    let fg = if active { k.c.text_base } else { k.c.text_muted };
+    let bd = if active { sp.seg_border } else { Color::TRANSPARENT };
+    let btn = row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .h(26.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .border(if active { 1.0 } else { 0.0 }, bd)
+        .on_press(on_press)
+        .child(text(label).font(if active { k.ty.small_medium } else { k.ty.small }).color(fg));
+    k.surface_state(btn, rune_kit_core::State::Rest, bg, k.c.hover, k.c.pressed, true)
+}
+
 fn settings_tab_matches(tab: SettingsTab, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -1183,17 +1223,25 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
 fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
     let mut pc_chips = row().w_full().gap(6.0).flex_wrap();
-    for pc in &s.pcs {
-        let id = pc.id.clone();
-        let active = s.selected_id == pc.id;
+    if s.pcs.is_empty() {
         pc_chips = pc_chips.child(
-            Button::new(pc.id.clone())
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .control_size(ControlSize::Small)
-                .on_press(move |st: &mut AppState| st.select_only_pc(id.clone()))
-                .build(k)
-                .key(format!("enroll-pick-{}", pc.id)),
+            text("Henüz kayıtlı öğrenci PC'si yok.")
+                .font(k.ty.small)
+                .color(c.text_faint),
         );
+    } else {
+        for pc in &s.pcs {
+            let id = pc.id.clone();
+            let active = s.selected_id == pc.id;
+            pc_chips = pc_chips.child(
+                Button::new(pc.id.clone())
+                    .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.select_only_pc(id.clone()))
+                    .build(k)
+                    .key(format!("enroll-pick-{}", pc.id)),
+            );
+        }
     }
 
     let enroll_card = col()
@@ -1201,67 +1249,51 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .radius(10.0)
         .fill(sp.card_bg)
         .border(if s.enroll_open { 1.5 } else { 1.0 }, if s.enroll_open { c.border_focus } else { sp.card_border })
+        .child(settings_row(
+            "Kayıt durumu",
+            "Öğrenci PC'de ELab-Setup.exe → Öğrenci bilgisayarı → BT Lab 1 → 6 haneli kodu girin (5 yanlış denemede kod yenilenir).",
+            Badge::new(if s.enroll_open { "Açık" } else { "Kapalı" })
+                .variant(if s.enroll_open { BadgeVariant::Accent } else { BadgeVariant::Neutral })
+                .build(k),
+            k,
+        ))
+        .child(settings_row_divider(sp))
         .child(
-            col()
+            row()
                 .w_full()
                 .px(16.0)
-                .py(14.0)
-                .gap(10.0)
+                .py(12.0)
+                .gap(8.0)
+                .center_y()
                 .child(
                     row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(2.0)
-                                .child(text("Kayıt Kodu").font(k.ty.small_medium).color(c.text_base))
-                                .child(
-                                    text("Öğrenci PC'de ELab-Setup.exe → Öğrenci bilgisayarı → BT Lab 1 → aşağıdaki 6 haneli kodu girin (5 yanlış denemede kod otomatik yenilenir).")
-                                        .font(k.ty.small)
-                                        .color(c.text_muted)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(
-                            Badge::new(if s.enroll_open { "Açık" } else { "Kapalı" })
-                                .variant(if s.enroll_open { BadgeVariant::Accent } else { BadgeVariant::Neutral })
-                                .build(k),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
                         .px(12.0)
-                        .py(10.0)
-                        .gap(10.0)
-                        .center_y()
-                        .radius(k.radius.sm)
+                        .py(6.0)
+                        .radius(6.0)
                         .fill(c.bg_base)
                         .border(1.0, sp.card_border)
                         .child(
                             text(if s.enroll_open { s.enroll_code.clone() } else { "— — —  — — —".to_owned() })
                                 .font(k.ty.mono)
                                 .color(if s.enroll_open { c.text_accent } else { c.text_faint }),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            Button::new("Yeni kod")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(AppState::regenerate_enroll_code)
-                                .build(k)
-                                .key("btn-regen-code"),
-                        )
-                        .child(
-                            Button::new(if s.enroll_open { "Kapat" } else { "Kaydı Aç" })
-                                .variant(if s.enroll_open { ButtonVariant::Danger } else { ButtonVariant::Contrast })
-                                .control_size(ControlSize::Small)
-                                .on_press(AppState::toggle_enroll)
-                                .build(k)
-                                .key("btn-toggle-enroll"),
                         ),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Yeni kod")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(AppState::regenerate_enroll_code)
+                        .build(k)
+                        .key("btn-regen-code"),
+                )
+                .child(
+                    Button::new(if s.enroll_open { "Kapat" } else { "Kaydı Aç" })
+                        .variant(if s.enroll_open { ButtonVariant::Danger } else { ButtonVariant::Contrast })
+                        .control_size(ControlSize::Small)
+                        .on_press(AppState::toggle_enroll)
+                        .build(k)
+                        .key("btn-toggle-enroll"),
                 ),
         );
 
@@ -1271,124 +1303,98 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .child(settings_group_title("PC Kayıt Modu (SPAKE2)", k))
         .child(enroll_card)
         .child(el().h(6.0))
-        .child(settings_group_title("İstemci Kaldırma Kodu (10 dk Çevrimdışı)", k))
+        .child(settings_group_title("İstemci Kaldırma Kodu", k))
         .child(
-            omp_card(sp).child(
-                col()
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .gap(10.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(8.0)
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .gap(2.0)
-                                    .child(text("Tek Kullanımlık Kod").font(k.ty.small_medium).color(c.text_base))
-                                    .child(
-                                        text("Seçili öğrenci bilgisayarından istemciyi kaldırmak için 10 dakika geçerli tek kullanımlık kod üretir.")
-                                            .font(k.ty.small)
-                                            .color(c.text_muted)
-                                            .wrap(),
-                                    ),
-                            )
-                            .child(
-                                Badge::new(if s.selected_id.trim().is_empty() {
-                                    "Seçili PC yok".into()
-                                } else {
-                                    format!("Hedef: {}", s.selected_id)
-                                })
-                                .variant(BadgeVariant::Accent)
-                                .build(k),
-                            ),
-                    )
-                    .child(pc_chips)
-                    .child(
-                        row().w_full().justify_end().child(
+            omp_card(sp)
+                .child(settings_row(
+                    "Tek kullanımlık kaldırma kodu",
+                    "Seçili öğrenci bilgisayarından istemciyi kaldırmak için 10 dakika geçerli çevrimdışı kod üretir.",
+                    Badge::new(if s.selected_id.trim().is_empty() {
+                        "Seçili PC yok".into()
+                    } else {
+                        format!("Hedef: {}", s.selected_id)
+                    })
+                    .variant(BadgeVariant::Accent)
+                    .build(k),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(row().w_full().px(16.0).py(12.0).child(pc_chips))
+                .child(settings_row_divider(sp))
+                .child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .center_y()
+                        .gap(12.0)
+                        .child(
+                            text("Sırlar REST/MCP'ye açılmaz; istemci kodu çevrimdışı doğrular.")
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .grow(1.0),
+                        )
+                        .child(
                             Button::new(if s.selected_id.trim().is_empty() {
                                 "Önce bir PC seçin".into()
                             } else {
-                                format!("{} için kaldırma kodu üret", s.selected_id)
+                                format!("{} için kod üret", s.selected_id)
                             })
-                                .icon(&icons::KEY)
-                                .variant(ButtonVariant::Contrast)
-                                .control_size(ControlSize::Small)
-                                .on_press(AppState::issue_uninstall_code_selected)
-                                .build(k)
-                                .key("btn-settings-uninstall-code"),
+                            .icon(&icons::KEY)
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(AppState::issue_uninstall_code_selected)
+                            .build(k)
+                            .key("btn-settings-uninstall-code"),
                         ),
-                    ),
-            ),
+                ),
         )
 }
 
 fn settings_security_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
-    let c = &k.c;
     col()
         .w_full()
         .gap(10.0)
-        .child(settings_group_title("Acil Durum Paneli Parolası (Ctrl+Shift+F7)", k))
+        .child(settings_group_title("Acil Durum Paneli (Ctrl+Shift+F7)", k))
         .child(
-            omp_card(sp).child(
-                col()
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .gap(10.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(8.0)
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .gap(2.0)
-                                    .child(text("Öğretmen Kurtarma Parolası").font(k.ty.small_medium).color(c.text_base))
-                                    .child(
-                                        text("En az 10 karakter olmalıdır. Düz parola saklanmaz veya ağda gönderilmez; yalnızca Argon2id özeti istemcilere dağıtılır.")
-                                            .font(k.ty.small)
-                                            .color(c.text_muted)
-                                            .wrap(),
-                                    ),
-                            )
-                            .child(
-                                Badge::new(if s.emergency_configured { "Yapılandırıldı" } else { "Parola ayarlı değil" })
-                                    .variant(if s.emergency_configured { BadgeVariant::Accent } else { BadgeVariant::Warning })
-                                    .build(k),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                TextInput::new(&s.emergency_pass_edit)
-                                    .text_style(k.ty.small)
-                                    .secure()
-                                    .label("Acil durum parolası")
-                                    .placeholder("En az 10 karakterli öğretmen parolası")
-                                    .width(None)
-                                    .on_edit(|st: &mut AppState| &mut st.emergency_pass_edit)
-                                    .build(k)
-                                    .grow(1.0)
-                                    .key("inp-emergency-pass"),
-                            )
-                            .child(
-                                Button::new("Kaydet ve dağıt")
-                                    .variant(ButtonVariant::Contrast)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(AppState::save_emergency_password)
-                                    .build(k)
-                                    .key("btn-save-emergency-pass"),
-                            ),
-                    ),
-            ),
+            omp_card(sp)
+                .child(settings_row(
+                    "Öğretmen kurtarma parolası",
+                    "En az 10 karakter olmalıdır. Düz parola saklanmaz veya ağda gönderilmez; yalnız Argon2id özeti istemcilere dağıtılır.",
+                    Badge::new(if s.emergency_configured { "Yapılandırıldı" } else { "Parola ayarlı değil" })
+                        .variant(if s.emergency_configured { BadgeVariant::Accent } else { BadgeVariant::Warning })
+                        .build(k),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.emergency_pass_edit)
+                                .text_style(k.ty.small)
+                                .secure()
+                                .label("Acil durum parolası")
+                                .placeholder("En az 10 karakterli öğretmen parolası")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.emergency_pass_edit)
+                                .build(k)
+                                .grow(1.0)
+                                .key("inp-emergency-pass"),
+                        )
+                        .child(
+                            Button::new("Kaydet ve dağıt")
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::save_emergency_password)
+                                .build(k)
+                                .key("btn-save-emergency-pass"),
+                        ),
+                ),
         )
 }
 
@@ -1440,50 +1446,9 @@ fn updater_state_text(u: &elab_update::ipc::UpdaterStatus) -> String {
 fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     use elab_update::github::Channel;
     let c = &k.c;
-    let mut inner = col()
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(text(format!("ELab {}", env!("CARGO_PKG_VERSION"))).font(k.ty.small_medium).color(c.text_base))
-                .child(Badge::new(format!("Protokol {}", elab_proto::PROTOCOL_VERSION)).variant(BadgeVariant::Subtle).build(k))
-                .child(el().grow(1.0))
-                .child(
-                    Button::new("Şimdi kontrol et")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(AppState::check_updates_now)
-                        .build(k)
-                        .key("btn-check-updates"),
-                ),
-        );
-    if embedded_release_pubkey().is_err() {
-        inner = inner.child(
-            Callout::new()
-                .variant(CalloutVariant::Neutral)
-                .title("Geliştirme derlemesi")
-                .description("Gömülü sürüm anahtarı yok; otomatik güncelleme kapalı (imzasız paket kabul edilmez). GitHub sürümleri anahtarla derlenir.")
-                .build(k),
-        );
-    }
-    match (&s.updater, &s.updater_error) {
-        (_, Some(err)) => {
-            inner = inner.child(
-                Callout::new()
-                    .variant(CalloutVariant::Neutral)
-                    .title("Güncelleme servisine ulaşılamıyor")
-                    .description(format!("{err}. Kurulumu onarın veya servisi (ELabGuncelleyici) başlatın."))
-                    .build(k),
-            );
-        }
-        (None, None) => {
-            inner = inner.child(text("Güncelleme servisi soruluyor…").font(k.ty.small).color(c.text_muted));
-        }
+    let status_sub = match (&s.updater, &s.updater_error) {
+        (_, Some(_)) => "Güncelleme servisine ulaşılamıyor.".to_owned(),
+        (None, None) => "Güncelleme servisi soruluyor…".to_owned(),
         (Some(u), None) => {
             let last = if u.last_check_unix > 0 {
                 chrono::DateTime::from_timestamp(u.last_check_unix, 0)
@@ -1492,79 +1457,151 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             } else {
                 "henüz yapılmadı".into()
             };
-            inner = inner
-                .child(text(format!("Durum: {}", updater_state_text(u))).font(k.ty.small_medium).color(c.text_base))
-                .child(text(format!("Son kontrol: {last}")).font(k.ty.small).color(c.text_muted));
-            if !u.last_install.is_empty() {
-                inner = inner.child(text(format!("Son kurulum: {}", u.last_install)).font(k.ty.small).color(c.text_muted));
-            }
-            if let Some(r) = &u.available {
-                let title = if r.prerelease { format!("Yenilikler — {} (Test)", r.version) } else { format!("Yenilikler — {}", r.version) };
-                inner = inner.child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .padding(10.0)
-                        .radius(k.radius.sm)
-                        .fill(c.bg_base)
-                        .child(text(title).font(k.ty.small_medium).color(c.text_base))
-                        .child(
-                            text(if r.notes.trim().is_empty() { "Sürüm notu yok.".to_owned() } else { r.notes.clone() })
-                                .font(k.ty.small)
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
-                );
-            }
-            let chan_btn = |label: &str, ch: Channel, key: &str| {
-                Button::new(label.to_owned())
-                    .variant(if u.channel == ch { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+            format!("{} · Son kontrol: {last}", updater_state_text(u))
+        }
+    };
+
+    let mut card = omp_card(sp).child(
+        row()
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text(format!("ELab {}", env!("CARGO_PKG_VERSION"))).font(k.ty.small_medium).color(c.text_base))
+                            .child(Badge::new(format!("Protokol {}", elab_proto::PROTOCOL_VERSION)).variant(BadgeVariant::Subtle).build(k)),
+                    )
+                    .child(text(status_sub).font(k.ty.small).color(c.text_muted)),
+            )
+            .child(
+                Button::new("Şimdi kontrol et")
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |st: &mut AppState| st.set_update_channel(ch))
+                    .on_press(AppState::check_updates_now)
                     .build(k)
-                    .key(key.to_owned())
-            };
-            inner = inner.child(
+                    .key("btn-check-updates"),
+            ),
+    );
+
+    if embedded_release_pubkey().is_err() {
+        card = card.child(settings_row_divider(sp)).child(
+            row().w_full().px(16.0).py(10.0).child(
+                Callout::new()
+                    .variant(CalloutVariant::Neutral)
+                    .title("Geliştirme derlemesi")
+                    .description("Gömülü sürüm anahtarı yok; otomatik güncelleme kapalı (imzasız paket kabul edilmez).")
+                    .build(k)
+                    .w_full(),
+            ),
+        );
+    }
+
+    if let Some(err) = &s.updater_error {
+        card = card.child(settings_row_divider(sp)).child(
+            row().w_full().px(16.0).py(10.0).child(
+                Callout::new()
+                    .variant(CalloutVariant::Neutral)
+                    .title("Güncelleme servisine ulaşılamıyor")
+                    .description(format!("{err}. Kurulumu onarın veya ELabGuncelleyici servisini başlatın."))
+                    .build(k)
+                    .w_full(),
+            ),
+        );
+    } else if let Some(u) = &s.updater {
+        if !u.last_install.is_empty() {
+            card = card.child(settings_row_divider(sp)).child(
                 row()
                     .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(12.0)
                     .center_y()
-                    .gap(6.0)
-                    .child(text("Kanal").font(k.ty.small).color(c.text_muted))
-                    .child(chan_btn("Kararlı", Channel::Stable, "chan-stable"))
-                    .child(chan_btn("Test", Channel::Beta, "chan-beta"))
+                    .child(text("Son kurulum").font(k.ty.small_medium).color(c.text_base))
                     .child(el().grow(1.0))
+                    .child(text(u.last_install.clone()).font(k.ty.small).color(c.text_muted).truncate()),
+            );
+        }
+        if let Some(r) = &u.available {
+            let title = if r.prerelease { format!("Yenilikler — {} (Test)", r.version) } else { format!("Yenilikler — {}", r.version) };
+            card = card.child(settings_row_divider(sp)).child(
+                col()
+                    .w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .gap(4.0)
+                    .child(text(title).font(k.ty.small_medium).color(c.text_base))
                     .child(
-                        text("Test kanalı yalnız deneme laboratuvarı için")
+                        text(if r.notes.trim().is_empty() { "Sürüm notu yok.".to_owned() } else { r.notes.clone() })
                             .font(k.ty.small)
-                            .color(c.text_faint),
+                            .color(c.text_muted)
+                            .wrap(),
                     ),
             );
         }
+        let chan_seg = row()
+            .padding(2.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(sp.seg_bg)
+            .border(1.0, sp.card_border)
+            .child(seg_btn(
+                "chan-stable".into(),
+                "Kararlı",
+                u.channel == Channel::Stable,
+                sp,
+                k,
+                |st: &mut AppState| st.set_update_channel(Channel::Stable),
+            ))
+            .child(seg_btn(
+                "chan-beta".into(),
+                "Test",
+                u.channel == Channel::Beta,
+                sp,
+                k,
+                |st: &mut AppState| st.set_update_channel(Channel::Beta),
+            ));
+        card = card.child(settings_row_divider(sp)).child(settings_row(
+            "Güncelleme kanalı",
+            "Test kanalı yalnız deneme laboratuvarı için önerilir.",
+            chan_seg,
+            k,
+        ));
     }
-    omp_card(sp).child(inner)
+
+    card
 }
 
 fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
     let update_card = if let Some(job) = &s.update_job {
-        let mut host_rows = col().w_full().gap(4.0);
-        for item in &job.hosts {
+        let mut host_rows = col().w_full();
+        for (idx, item) in job.hosts.iter().enumerate() {
+            if idx > 0 {
+                host_rows = host_rows.child(settings_row_divider(sp));
+            }
             let (lbl, var) = update_status_badge(item.status);
             let mut r = row()
                 .w_full()
-                .px(10.0)
-                .py(5.0)
+                .px(16.0)
+                .py(10.0)
                 .gap(8.0)
                 .center_y()
-                .radius(k.radius.sm)
-                .fill(c.bg_base)
                 .child(text(item.host_id.clone()).font(k.ty.small_medium).color(c.text_base))
                 .child(Badge::new(lbl).variant(var).build(k));
             if item.woken_by_wol {
                 r = r.child(Badge::new("WoL").variant(BadgeVariant::Subtle).build(k));
             }
             if !item.message.is_empty() {
-                r = r.child(text(item.message.clone()).font(k.ty.small).color(c.text_muted));
+                r = r.child(text(item.message.clone()).font(k.ty.small).color(c.text_muted).truncate());
             }
             host_rows = host_rows.child(r);
         }
@@ -1584,6 +1621,8 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         };
         let mut header = row()
             .w_full()
+            .px(16.0)
+            .py(12.0)
             .center_y()
             .gap(8.0)
             .child(
@@ -1613,50 +1652,34 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .build(k)
                 .key("btn-cancel-update"),
         );
-        let mut inner = col()
-            .w_full()
-            .px(16.0)
-            .py(14.0)
-            .gap(10.0)
-            .child(header);
-        if !finished {
-            inner = inner.child(Progress::new(Some(job.progress_ratio())).build(k));
-        }
-        col()
+        let mut card = col()
             .w_full()
             .radius(10.0)
             .fill(sp.card_bg)
             .border(if finished { 1.0 } else { 1.5 }, border_color)
-            .child(inner.child(host_rows))
+            .child(header);
+        if !finished {
+            card = card.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(12.0)
+                    .child(Progress::new(Some(job.progress_ratio())).build(k).w_full()),
+            );
+        }
+        card.child(settings_row_divider(sp)).child(host_rows)
     } else {
-        omp_card(sp).child(
-            col()
-                .w_full()
-                .px(16.0)
-                .py(14.0)
-                .gap(10.0)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Otomatik İstemci Güncelleme").font(k.ty.small_medium).color(c.text_base))
-                        .child(
-                            text(client_version_summary(s))
-                                .font(k.ty.small)
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    row().w_full().justify_end().child(
-                        Button::new("Eski sürümdekileri şimdi güncelle")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(AppState::start_client_update)
-                            .build(k)
-                            .key("btn-start-client-update"),
-                    ),
-                ),
-        )
+        omp_card(sp).child(settings_row(
+            "Otomatik istemci güncelleme",
+            client_version_summary(s),
+            Button::new("Şimdi güncelle")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::start_client_update)
+                .build(k)
+                .key("btn-start-client-update"),
+            k,
+        ))
     };
 
     col()
@@ -1670,69 +1693,66 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .child(el().h(6.0))
         .child(settings_group_title("Şifreli Sunucu Yedeği (.lkb)", k))
         .child(
-            omp_card(sp).child(
-                col()
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .gap(10.0)
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(text("Argon2id + XChaCha20-Poly1305 Yedek").font(k.ty.small_medium).color(c.text_base))
-                            .child(
-                                text("CA anahtarı, kayıtlı istemciler, kaldırma sırları, oda düzeni ve engelli site listesi en az 12 karakterli parola ile şifrelenir (MCP'ye kapalı).")
-                                    .font(k.ty.small)
-                                    .color(c.text_muted)
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        TextInput::new(&s.backup_path_edit)
-                            .text_style(k.ty.small)
-                            .label("Yedek dosya yolu (.lkb)")
-                            .placeholder(r"C:\Yedek\BT-Lab-1.lkb")
-                            .width(None)
-                            .clear_button()
-                            .on_edit(|st: &mut AppState| &mut st.backup_path_edit)
-                            .build(k)
-                            .key("inp-backup-path"),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                TextInput::new(&s.backup_pass_edit)
-                                    .text_style(k.ty.small)
-                                    .secure()
-                                    .label("Yedek parolası")
-                                    .placeholder("En az 12 karakterli yedek parolası")
-                                    .width(None)
-                                    .on_edit(|st: &mut AppState| &mut st.backup_pass_edit)
-                                    .build(k)
-                                    .grow(1.0)
-                                    .key("inp-backup-pass"),
-                            )
-                            .child(
-                                Button::new("Geri yükle")
-                                    .variant(ButtonVariant::Neutral)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(AppState::import_backup)
-                                    .build(k)
-                                    .key("btn-backup-import"),
-                            )
-                            .child(
-                                Button::new("Yedek al")
-                                    .variant(ButtonVariant::Contrast)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(AppState::export_backup)
-                                    .build(k)
-                                    .key("btn-backup-export"),
-                            ),
-                    ),
-            ),
+            omp_card(sp)
+                .child(settings_row(
+                    "Argon2id + XChaCha20-Poly1305 yedek",
+                    "CA anahtarı, kayıtlı istemciler, kaldırma sırları, oda düzeni ve engelli site listesi en az 12 karakterli parola ile şifrelenir (MCP'ye kapalı).",
+                    el().w(0.0),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .child(
+                            TextInput::new(&s.backup_path_edit)
+                                .text_style(k.ty.small)
+                                .label("Yedek dosya yolu (.lkb)")
+                                .placeholder(r"C:\Yedek\BT-Lab-1.lkb")
+                                .width(None)
+                                .clear_button()
+                                .on_edit(|st: &mut AppState| &mut st.backup_path_edit)
+                                .build(k)
+                                .key("inp-backup-path"),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    TextInput::new(&s.backup_pass_edit)
+                                        .text_style(k.ty.small)
+                                        .secure()
+                                        .label("Yedek parolası")
+                                        .placeholder("En az 12 karakterli yedek parolası")
+                                        .width(None)
+                                        .on_edit(|st: &mut AppState| &mut st.backup_pass_edit)
+                                        .build(k)
+                                        .grow(1.0)
+                                        .key("inp-backup-pass"),
+                                )
+                                .child(
+                                    Button::new("Geri yükle")
+                                        .variant(ButtonVariant::Neutral)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(AppState::import_backup)
+                                        .build(k)
+                                        .key("btn-backup-import"),
+                                )
+                                .child(
+                                    Button::new("Yedek al")
+                                        .variant(ButtonVariant::Contrast)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(AppState::export_backup)
+                                        .build(k)
+                                        .key("btn-backup-export"),
+                                ),
+                        ),
+                ),
         )
 }
 
