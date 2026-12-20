@@ -575,11 +575,36 @@ New-ItemProperty -Path $k -Name NoDrives -PropertyType DWord -Value ($cur -bor $
     Ok("dondurma kurulumu tamamlandı (filtre kapalı; açmak için freeze on + yeniden başlatma)".into())
 }
 
+fn run_uwf_idempotent(args: &[&str]) -> Result<(), String> {
+    match run_bin("uwfmgr.exe", args) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let low = e.to_ascii_lowercase();
+            if low.contains("already") || low.contains("zaten") || low.contains("0x800700b7") {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// `enabled`/`reboot` from the teacher. The intended next-boot state is persisted by the
 /// caller (`ClientConfig::freeze_intent_next`) so the UI can flag unauthorized changes.
 pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
     UWF_CAPABILITY_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
+    if enabled {
+        // Ensure C: and the client data exclusion exist before turning the filter on, otherwise
+        // UWF boots with "Filter state: ON" and zero protected volumes (silent no-op freeze).
+        if let Err(e) = run_uwf_idempotent(&["volume", "protect", "C:"]) {
+            if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
+                return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+            }
+            return Err(e);
+        }
+        run_uwf_idempotent(&["file", "add-exclusion", r"C:\ProgramData\ELabIstemci"])?;
+    }
     let verb = if enabled { "enable" } else { "disable" };
     if let Err(e) = run_bin("uwfmgr.exe", &["filter", verb]) {
         if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
@@ -872,9 +897,49 @@ if (-not $f) { 'UNSUPPORTED' } elseif ($f.State -eq 'Enabled') { 'ENABLED' } els
     }
 }
 
+/// Extracts actually protected drive letters (e.g. `["C:"]`) from the Current Session
+/// `VOLUME SETTINGS` section of `uwfmgr get-config`. Returns empty when no volume is protected.
+pub fn parse_uwf_protected_volumes(out: &str) -> Vec<String> {
+    let mut in_volumes = false;
+    let mut vols = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim();
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("NEXT SESSION") {
+            break;
+        }
+        if upper.contains("VOLUME SETTINGS") || upper.contains("BİRİM AYARLARI") {
+            in_volumes = true;
+            continue;
+        }
+        if in_volumes && (upper.contains("REGISTRY EXCLUSIONS") || upper.contains("KAYIT DEFTERİ")) {
+            break;
+        }
+        if !in_volumes {
+            continue;
+        }
+        // Matches lines like `Volume 1234-... [C:]`
+        if let Some(start) = line.find('[')
+            && let Some(end_rel) = line[start + 1..].find(']')
+        {
+            let inner = line[start + 1..start + 1 + end_rel].trim();
+            if inner.len() == 2
+                && inner.as_bytes()[0].is_ascii_alphabetic()
+                && inner.as_bytes()[1] == b':'
+            {
+                let drive = inner.to_ascii_uppercase();
+                if !vols.contains(&drive) {
+                    vols.push(drive);
+                }
+            }
+        }
+    }
+    vols
+}
+
 /// Current UWF state: fast native `uwfmgr.exe get-config` first (avoids spawning `powershell.exe`
 /// every 15 s), falling back to WMI for localized outputs where text parsing fails.
-fn live_uwf_state() -> Option<(bool, bool, u32, u32)> {
+fn live_uwf_state() -> Option<(bool, bool, u32, u32, Vec<String>)> {
     if UWF_ABSENT_CACHED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -892,10 +957,11 @@ fn live_uwf_state() -> Option<(bool, bool, u32, u32)> {
                 }
             })
             .unwrap_or(0);
-        return Some((cur, next, used, OVERLAY_MAX_MB));
+        let vols = parse_uwf_protected_volumes(&out);
+        return Some((cur, next, used, OVERLAY_MAX_MB, vols));
     }
     if let Some((cur, next, used, max)) = wmi_uwf_state() {
-        return Some((cur, next, used.unwrap_or(0), max.unwrap_or(OVERLAY_MAX_MB)));
+        return Some((cur, next, used.unwrap_or(0), max.unwrap_or(OVERLAY_MAX_MB), Vec::new()));
     }
     UWF_ABSENT_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
     None
@@ -903,7 +969,7 @@ fn live_uwf_state() -> Option<(bool, bool, u32, u32)> {
 
 /// Returns `true` when UWF is currently active in this boot session (WMI primary + localized fallback).
 pub fn is_uwf_currently_enabled() -> bool {
-    live_uwf_state().is_some_and(|(cur, _, _, _)| cur)
+    live_uwf_state().is_some_and(|(cur, _, _, _, _)| cur)
 }
 
 static CANARY_STATUS: std::sync::Mutex<CanaryStatus> = std::sync::Mutex::new(CanaryStatus::Unknown);
@@ -918,7 +984,7 @@ fn current_boot_epoch_secs() -> Option<i64> {
 /// current boot timestamp (service restart within the same boot), it is NOT a tamper failure.
 pub fn canary_boot_check() {
     let status = match live_uwf_state() {
-        Some((true, _, _, _)) => {
+        Some((true, _, _, _, ref vols)) if !vols.is_empty() => {
             let cur_boot = current_boot_epoch_secs();
             let st = if Path::new(CANARY_PATH).exists() {
                 let prev_boot = fs::read_to_string(CANARY_PATH)
@@ -957,9 +1023,9 @@ pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
     } else {
         cached_uwf_capability_when_absent()
     };
-    let (current_enabled, next_enabled, overlay_used_mb, overlay_max_mb) =
-        live.unwrap_or((false, false, 0, OVERLAY_MAX_MB));
-    let canary = if current_enabled {
+    let (current_enabled, next_enabled, overlay_used_mb, overlay_max_mb, protected_volumes) =
+        live.unwrap_or((false, false, 0, OVERLAY_MAX_MB, Vec::new()));
+    let canary = if current_enabled && !protected_volumes.is_empty() {
         CANARY_STATUS.lock().map(|g| *g).unwrap_or(CanaryStatus::Unknown)
     } else {
         CanaryStatus::Unknown
@@ -971,7 +1037,7 @@ pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
         next_enabled,
         authorized: intent_next.is_none_or(|want| want == next_enabled),
         canary,
-        protected_volumes: if current_enabled { vec!["C:".into()] } else { Vec::new() },
+        protected_volumes,
         overlay_used_mb,
         overlay_max_mb,
     }

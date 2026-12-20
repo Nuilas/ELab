@@ -282,7 +282,7 @@ fn host_to_pc_entry(
         FreezeStatus::UwfDisabled
     } else if !h.freeze.authorized || h.freeze.canary == CanaryStatus::Fail {
         FreezeStatus::TamperedAlarm
-    } else if h.freeze.current_enabled && h.freeze.next_enabled {
+    } else if h.freeze.current_enabled && h.freeze.next_enabled && !h.freeze.protected_volumes.is_empty() {
         FreezeStatus::Frozen
     } else {
         FreezeStatus::ThawedByTeacher
