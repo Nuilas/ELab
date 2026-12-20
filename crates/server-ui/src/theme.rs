@@ -14,11 +14,11 @@ pub const TITLEBAR_HEIGHT: f32 = 34.0;
 
 /// Win32 `COLORREF` (`0x00BBGGRR`) constants for the dark window caption and outer frame.
 #[cfg(windows)]
-pub const DARK_WINDOW_CAPTION_COLORREF: u32 = 0x0000_0000; // #000000
+pub const DARK_WINDOW_CAPTION_COLORREF: u32 = 0x001A_1A1A; // #1A1A1A
 #[cfg(windows)]
-pub const DARK_WINDOW_BORDER_COLORREF: u32 = 0x0014_1414; // #141414
+pub const DARK_WINDOW_BORDER_COLORREF: u32 = 0x0027_2727; // #272727
 #[cfg(windows)]
-pub const DARK_WINDOW_TEXT_COLORREF: u32 = 0x00FF_FFFF; // #FFFFFF
+pub const DARK_WINDOW_TEXT_COLORREF: u32 = 0x00F2_F2F2; // #F2F2F2
 
 /// Fallback Win32 `COLORREF` (`0x00BBGGRR`) constants for the light window caption and outer frame.
 #[cfg(windows)]
@@ -85,18 +85,18 @@ impl SettingsPalette {
     pub fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
-                sidebar_bg: Color::srgb_u8(0x0B, 0x0E, 0x14).alpha(0.95),
-                content_bg: Color::srgb_u8(0x0E, 0x11, 0x17).alpha(0.96),
-                card_bg: Color::srgb_u8(0x12, 0x16, 0x1E),
-                card_border: Color::srgb_u8(0x20, 0x26, 0x32),
-                divider: Color::srgb_u8(0x1B, 0x20, 0x2A),
-                nav_active_bg: Color::srgb_u8(0x18, 0x1D, 0x27),
-                nav_active_border: Color::srgb_u8(0x28, 0x31, 0x42),
-                seg_bg: Color::srgb_u8(0x0E, 0x11, 0x17),
-                seg_active_bg: Color::srgb_u8(0x20, 0x26, 0x32),
-                seg_border: Color::srgb_u8(0x28, 0x31, 0x42),
-                accent: Color::srgb_u8(0x22, 0xB8, 0xCF),
-                badge_fg: Color::srgb_u8(0x06, 0x13, 0x1A),
+                sidebar_bg: Color::srgb_u8(0x20, 0x20, 0x20),
+                content_bg: Color::srgb_u8(0x1A, 0x1A, 0x1A),
+                card_bg: Color::srgb_u8(0x20, 0x20, 0x20),
+                card_border: Color::srgb_u8(0x2C, 0x2C, 0x2C),
+                divider: Color::srgb_u8(0x27, 0x27, 0x27),
+                nav_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
+                nav_active_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
+                seg_bg: Color::srgb_u8(0x28, 0x28, 0x28),
+                seg_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
+                seg_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
+                accent: Color::srgb_u8(0x2A, 0x7F, 0xD4),
+                badge_fg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
             }
         } else {
             Self {
@@ -120,10 +120,10 @@ impl SettingsPalette {
 impl ThemeColors {
     pub fn dark() -> Self {
         Self {
-            // Pure black single-piece window background.
-            window_bg: Color::BLACK,
-            // Matches `DARK_WINDOW_BORDER_COLORREF` (#141414) so outer frame and inner lines align.
-            divider: Color::srgb_u8(0x14, 0x14, 0x14),
+            // Neutral charcoal canvas matching the reference dark palette.
+            window_bg: Color::srgb_u8(0x1A, 0x1A, 0x1A),
+            // Matches `DARK_WINDOW_BORDER_COLORREF` (#272727) so outer frame and inner lines align.
+            divider: Color::srgb_u8(0x27, 0x27, 0x27),
         }
     }
 
@@ -148,8 +148,15 @@ impl AppTheme {
         let colors = if dark { ThemeColors::dark() } else { ThemeColors::light(&kit) };
         if dark {
             kit.c.bg_base = colors.window_bg;
+            kit.c.layer_01 = Color::srgb_u8(0x20, 0x20, 0x20);
+            kit.c.layer_02 = Color::srgb_u8(0x28, 0x28, 0x28);
+            kit.c.layer_03 = Color::srgb_u8(0x31, 0x31, 0x31);
+            kit.c.layer_04 = Color::srgb_u8(0x3C, 0x3C, 0x3C);
+            kit.c.hover = Color::srgb_u8(0x2B, 0x2B, 0x2B);
+            kit.c.pressed = Color::srgb_u8(0x35, 0x35, 0x35);
             kit.c.border_weak = colors.divider;
-            kit.c.border_muted = colors.divider;
+            kit.c.border_muted = Color::srgb_u8(0x31, 0x31, 0x31);
+            kit.c.border_base = Color::srgb_u8(0x3A, 0x3A, 0x3A);
         } else {
             // Ensure unchecked Switch tracks remain clearly visible on light cards.
             kit.c.layer_04 = Color::srgb_u8(0xB8, 0xB8, 0xC0);
