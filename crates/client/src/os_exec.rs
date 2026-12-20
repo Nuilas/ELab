@@ -485,8 +485,10 @@ pub fn execute_freeze_setup(
                 if letter.is_empty() {
                     return Err(format!("geçersiz birim: {source_volume}"));
                 }
+                // UWF disables `defragsvc`, which Windows requires to query/shrink an NTFS partition.
+                // Temporarily switch `defragsvc` to Manual during the shrink and restore it afterwards.
                 let script = format!(
-                    "$ErrorActionPreference='Stop'; $p=Get-Partition -DriveLetter '{letter}'; $s=Get-PartitionSupportedSize -DriveLetter '{letter}'; $target=[math]::Max($s.SizeMin, $p.Size - 10GB); if(($p.Size - $target) -lt 4GB){{ throw 'Yeterli küçültme alanı yok (taşınamayan dosyalar). Yeniden başlatıp tekrar deneyin.' }}; Resize-Partition -DriveLetter '{letter}' -Size $target; $d=New-Partition -DiskNumber $p.DiskNumber -UseMaximumSize -AssignDriveLetter:$false; Format-Volume -Partition $d -FileSystem NTFS -NewFileSystemLabel 'LabVeri' -Confirm:$false | Out-Null"
+                    "$ErrorActionPreference='Stop'; $svc=Get-Service defragsvc -ErrorAction SilentlyContinue; $wasDisabled=($svc -and $svc.StartType -eq 'Disabled'); if($wasDisabled){{ Set-Service defragsvc -StartupType Manual }}; try {{ $p=Get-Partition -DriveLetter '{letter}'; $s=Get-PartitionSupportedSize -DriveLetter '{letter}'; $target=[math]::Max($s.SizeMin, $p.Size - 10GB); if(($p.Size - $target) -lt 4GB){{ throw 'Yeterli küçültme alanı yok (taşınamayan dosyalar). Yeniden başlatıp tekrar deneyin.' }}; Resize-Partition -DriveLetter '{letter}' -Size $target; $d=New-Partition -DiskNumber $p.DiskNumber -UseMaximumSize -AssignDriveLetter:$false; Format-Volume -Partition $d -FileSystem NTFS -NewFileSystemLabel 'LabVeri' -Confirm:$false | Out-Null }} finally {{ if($wasDisabled){{ Stop-Service defragsvc -Force -ErrorAction SilentlyContinue; Set-Service defragsvc -StartupType Disabled -ErrorAction SilentlyContinue }} }}"
                 );
                 run_ps(&script)?;
             }
