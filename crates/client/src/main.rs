@@ -53,6 +53,14 @@ enum ClientCmd {
         #[arg(long)]
         package: String,
     },
+    /// UWF özelliğini etkinleştir ve O: öğrenci VHDX bölümünü kur (ELab-Setup.exe tarafından çağrılır)
+    FreezeSetup {
+        #[arg(long, default_value_t = 1024)]
+        folder_size_mb: u32,
+        /// Desteklenmeyen (Pro/Home) sürümlerde hata yerine 0 ile çık; yeniden başlatma gerekirse 3010 döner
+        #[arg(long)]
+        best_effort: bool,
+    },
 }
 
 fn main() {
@@ -150,6 +158,24 @@ fn main() {
                 Err(e) => {
                     eprintln!("Güncelleme uygulanmadı: {e}");
                     std::process::exit(3);
+                }
+            }
+        }
+        ClientCmd::FreezeSetup { folder_size_mb, best_effort } => {
+            match os_exec::execute_freeze_setup_default(folder_size_mb, &store.dir) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    if best_effort && msg.contains("yeniden başlat") {
+                        // Standard Windows ERROR_SUCCESS_REBOOT_REQUIRED so ELab-Setup.exe prompts for reboot.
+                        std::process::exit(3010);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Dondurma/O: kurulumu: {e}");
+                    if best_effort && e.contains("desteklenmiyor") {
+                        std::process::exit(0);
+                    }
+                    std::process::exit(1);
                 }
             }
         }

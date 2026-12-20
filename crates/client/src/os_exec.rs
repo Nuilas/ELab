@@ -394,6 +394,25 @@ pub fn ensure_student_vhdx_attached(store_dir: &Path) -> Result<(), String> {
     diskpart_script(store_dir, "attach-o.txt", &body)
 }
 
+/// Automated default `freeze setup` used by `ELab-Setup.exe` during student installation:
+/// protects `C:`, leaves extra fixed volumes unprotected by default, creates `LabVeri` + `O:` VHDX,
+/// and enables `Client-UnifiedWriteFilter`. Skips safely if UWF and `O:\` are already active.
+pub fn execute_freeze_setup_default(
+    folder_size_mb: u32,
+    store_dir: &Path,
+) -> Result<String, String> {
+    if is_uwf_currently_enabled() && Path::new(r"O:\").exists() {
+        return Ok("UWF ve O: zaten kurulu".into());
+    }
+    let inv = detect_freeze_inventory()?;
+    let mut decisions = BTreeMap::new();
+    decisions.insert("C:".to_owned(), true);
+    for vol in crate::freeze::promptable_extra_volumes(&inv.volumes) {
+        decisions.entry(vol).or_insert(false);
+    }
+    execute_freeze_setup(&decisions, folder_size_mb, store_dir)
+}
+
 /// Executes the corrected `freeze setup` plan on REAL inventory. Every mandatory step
 /// propagates its error (nothing is silently ignored); re-running after a fix/reboot is
 /// idempotent (existing LabVeri / VHDX are detected and skipped).
@@ -876,7 +895,10 @@ fn cached_uwf_capability_when_absent() -> (bool, bool) {
         3 => return (true, true),
         _ => {}
     }
-    let script = r#"$f = Get-WindowsOptionalFeature -Online -FeatureName Client-UnifiedWriteFilter -ErrorAction SilentlyContinue
+    let script = r#"$ed = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).EditionID
+$ok = @('Education','EducationN','Enterprise','EnterpriseN','EnterpriseS','IoTEnterprise','IoTEnterpriseS') -contains [string]$ed
+if (-not $ok) { 'UNSUPPORTED'; exit 0 }
+$f = Get-WindowsOptionalFeature -Online -FeatureName Client-UnifiedWriteFilter -ErrorAction SilentlyContinue
 if (-not $f) { 'UNSUPPORTED' } elseif ($f.State -eq 'Enabled') { 'ENABLED' } else { 'DISABLED' }"#;
     let state = match run_ps(script).map(|s| s.trim().to_owned()) {
         Ok(s) if s.ends_with("ENABLED") => 3,

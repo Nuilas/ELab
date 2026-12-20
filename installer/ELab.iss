@@ -91,6 +91,12 @@ Type: filesandordirs; Name: "{app}\guncelleme"; Components: teacher
 [Code]
 var
   EnrollPage: TInputQueryWizardPage;
+  StudentNeedsReboot: Boolean;
+
+function NeedRestart(): Boolean;
+begin
+  Result := StudentNeedsReboot;
+end;
 
 function InitializeSetup(): Boolean;
 var
@@ -173,13 +179,6 @@ begin
         MB_OK,
         IDOK
       );
-    end else if not FileExists(ExpandConstant('{sys}\uwfmgr.exe')) then begin
-      SuppressibleMsgBox(
-        'Bilgi: Windows "' + Edition + '" algılandı (UWF destekleniyor), ancak UWF özelliği şu an kapalı. Kurulumdan sonra öğretmen konsolunda Dondurma & O: → "UWF Kur" ile etkinleştirebilirsiniz.',
-        mbInformation,
-        MB_OK,
-        IDOK
-      );
     end;
   end;
 end;
@@ -233,6 +232,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   Ok: Boolean;
+  Edition: String;
 begin
   if (CurStep = ssPostInstall) and WizardIsComponentSelected('student') then begin
     { OWASP A01/A02: client.key ve uninstall sırrı yazılmadan ÖNCE klasör ACL'ini sıkılaştır }
@@ -265,6 +265,32 @@ begin
     end else begin
       { Yükseltme: kayıt parametreleri yoksa servisi tekrar başlat }
       Exec(ExpandConstant('{sys}\sc.exe'), 'start ELabIstemci', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+
+    { UWF destekleyen Windows sürümlerinde (Education / Enterprise / IoT Enterprise) kurulum
+      sırasında LabVeri + O: (VHDX) bölümünü oluştur ve UWF özelliğini etkinleştir. }
+    Edition := '';
+    RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'EditionID', Edition);
+    if IsUwfCapableEdition(Edition) then begin
+      Ok := Exec(
+        ExpandConstant('{app}\elab-client.exe'),
+        'freeze-setup --best-effort',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+      if Ok and (ResultCode = 3010) then begin
+        StudentNeedsReboot := True;
+      end else if (not Ok) or (ResultCode <> 0) then begin
+        SuppressibleMsgBox(
+          'UWF ve O: öğrenci bölümü kurulumu tamamlanamadı (çıkış kodu: ' + IntToStr(ResultCode) +
+          '). Kurulum sonrası öğretmen konsolundan Dondurma & O: ekranından tekrar deneyebilirsiniz.',
+          mbInformation,
+          MB_OK,
+          IDOK
+        );
+      end;
     end;
   end;
 end;
