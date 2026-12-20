@@ -1055,6 +1055,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .gap(12.0)
             .child(
                 TextInput::new(&s.message_edit)
+                    .text_style(k.ty.small)
                     .label("Öğrenciye mesaj")
                     .placeholder("ör. Sınav 5 dk sonra bitiyor")
                     .width(None)

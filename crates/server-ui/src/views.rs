@@ -210,6 +210,7 @@ fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             .center_y()
             .child(
                 TextInput::new(&s.new_site_edit)
+                    .text_style(k.ty.small)
                     .label("Yeni engelli alan adı")
                     .placeholder("ör. oyun.com")
                     .width(None)
@@ -540,6 +541,7 @@ pub(crate) fn files_modal_view(s: &AppState, dark: bool, k: &Kit) -> El {
                                 .center_y()
                                 .child(
                                     TextInput::new(&s.send_path_edit)
+                                        .text_style(k.ty.small)
                                         .placeholder("Dosya yolunu yapıştırıp Ekle'ye basın (çoklu için ;)")
                                         .width(None)
                                         .clear_button()
@@ -575,6 +577,7 @@ pub(crate) fn files_modal_view(s: &AppState, dark: bool, k: &Kit) -> El {
                             .child(preset_row)
                             .child(
                                 TextInput::new(&s.send_target_dir_edit)
+                                    .text_style(k.ty.small)
                                     .label("Hedef klasör")
                                     .placeholder(r"ör. Masaüstü\Sınav veya O:\Ödevlerim")
                                     .width(None)
@@ -685,6 +688,7 @@ pub(crate) fn files_modal_view(s: &AppState, dark: bool, k: &Kit) -> El {
                                     .gap(8.0)
                                     .child(
                                         TextInput::new(&s.collect_source_dir_edit)
+                                            .text_style(k.ty.small)
                                             .label("Kaynak klasör")
                                             .placeholder(r"ör. Masaüstü\Sınav")
                                             .width(None)
@@ -696,6 +700,7 @@ pub(crate) fn files_modal_view(s: &AppState, dark: bool, k: &Kit) -> El {
                                     )
                                     .child(
                                         TextInput::new(&s.collect_pattern_edit)
+                                            .text_style(k.ty.small)
                                             .label("Dosya filtresi")
                                             .placeholder("*.* veya *.docx")
                                             .width(None)
@@ -720,6 +725,7 @@ pub(crate) fn files_modal_view(s: &AppState, dark: bool, k: &Kit) -> El {
                                 .py(14.0)
                                 .child(
                                     TextInput::new(&s.collect_out_dir_edit)
+                                        .text_style(k.ty.small)
                                         .label("Öğretmen PC'de kayıt klasörü (boş = Belgeler\\ELab-Toplananlar)")
                                         .placeholder(r"Boş bırakılırsa otomatik tarihli klasör açılır")
                                         .width(None)
@@ -1363,6 +1369,7 @@ fn settings_security_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                             .center_y()
                             .child(
                                 TextInput::new(&s.emergency_pass_edit)
+                                    .text_style(k.ty.small)
                                     .secure()
                                     .label("Acil durum parolası")
                                     .placeholder("En az 10 karakterli öğretmen parolası")
@@ -1682,6 +1689,7 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                     )
                     .child(
                         TextInput::new(&s.backup_path_edit)
+                            .text_style(k.ty.small)
                             .label("Yedek dosya yolu (.lkb)")
                             .placeholder(r"C:\Yedek\BT-Lab-1.lkb")
                             .width(None)
@@ -1697,6 +1705,7 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                             .center_y()
                             .child(
                                 TextInput::new(&s.backup_pass_edit)
+                                    .text_style(k.ty.small)
                                     .secure()
                                     .label("Yedek parolası")
                                     .placeholder("En az 12 karakterli yedek parolası")
@@ -1867,6 +1876,7 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, proto_version: u16, k: &Ki
         )
         .child(
             TextInput::new(&s.settings_search)
+                .text_style(k.ty.small)
                 .placeholder("Ayarlarda ara")
                 .width(None)
                 .clear_button()
