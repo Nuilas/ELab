@@ -274,10 +274,6 @@ pub enum FreezeCmd {
         #[command(flatten)]
         target: TargetArgs,
     },
-    Servicing {
-        #[command(flatten)]
-        target: TargetArgs,
-    },
     Teardown {
         #[command(flatten)]
         target: TargetArgs,
@@ -755,7 +751,6 @@ fn validate_command_only(cli: &Cli) -> Result<(), &'static str> {
             FreezeCmd::On { target, .. }
             | FreezeCmd::Off { target, .. }
             | FreezeCmd::Status { target }
-            | FreezeCmd::Servicing { target }
             | FreezeCmd::Teardown { target } => target.validate(),
             FreezeCmd::Volumes { dondur, acik, target } => {
                 if dondur.is_empty() && acik.is_empty() {
@@ -928,7 +923,6 @@ fn run(cli: Cli) -> i32 {
                 &target,
                 json!({ "add": add && !remove, "path": path }),
             ),
-            FreezeCmd::Servicing { target } => send_action(api, &token, j, "freeze_servicing", &target, json!({})),
             FreezeCmd::Teardown { target } => send_action(api, &token, j, "freeze_teardown", &target, json!({})),
             FreezeCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "Dondurma durumu alındı"),
         },

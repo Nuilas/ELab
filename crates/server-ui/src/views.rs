@@ -72,7 +72,6 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             } else if pc.freeze != FreezeStatus::UnsupportedPro {
                 let id_on = pc.id.clone();
                 let id_off = pc.id.clone();
-                let id_srv = pc.id.clone();
                 let id_clr = pc.id.clone();
                 if pc.freeze == FreezeStatus::Frozen {
                     actions = actions.child(
@@ -93,23 +92,14 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                             .key(format!("frz-on-{}", pc.id)),
                     );
                 }
-                actions = actions
-                    .child(
-                        Button::new("Bakım")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |st: &mut AppState| st.freeze_servicing(id_srv.clone()))
-                            .build(k)
-                            .key(format!("frz-srv-{}", pc.id)),
-                    )
-                    .child(
-                        Button::new("O: Temizle")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |st: &mut AppState| st.folder_clear(id_clr.clone()))
-                            .build(k)
-                            .key(format!("frz-clr-{}", pc.id)),
-                    );
+                actions = actions.child(
+                    Button::new("O: Temizle")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |st: &mut AppState| st.folder_clear(id_clr.clone()))
+                        .build(k)
+                        .key(format!("frz-clr-{}", pc.id)),
+                );
             }
 
             let info = col()

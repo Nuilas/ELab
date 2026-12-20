@@ -940,18 +940,6 @@ impl AppState {
         ));
     }
 
-    pub fn freeze_servicing(&mut self, host_id: String) {
-        if self.pcs.iter().find(|p| p.id == host_id).is_some_and(|p| p.status == PcStatus::Offline) {
-            self.status_banner = Some(format!("{host_id} çevrimdışı — komut gönderilemedi."));
-            return;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::FreezeServicing { host_id: host_id.clone() });
-        }
-        self.audit.record("app", "freeze_servicing", vec![host_id.clone()], "ok");
-        self.status_banner = Some(format!("{host_id}: UWF bakım modu (servicing) başlatıldı."));
-    }
-
     pub fn folder_clear(&mut self, host_id: String) {
         if self.pcs.iter().find(|p| p.id == host_id).is_some_and(|p| p.status == PcStatus::Offline) {
             self.status_banner = Some(format!("{host_id} çevrimdışı — komut gönderilemedi."));

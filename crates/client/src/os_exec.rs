@@ -618,12 +618,6 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_uwf_servicing() -> Result<(), String> {
-    run_bin("uwfmgr.exe", &["servicing", "enable"])?;
-    crate::win::initiate_forced_power(elab_proto::messages::PowerKind::Reboot)?;
-    Ok(())
-}
-
 /// Validates a commit path: absolute drive path, no traversal, no quotes/control characters.
 fn validate_commit_path(raw: &str) -> Result<String, String> {
     let p = raw.trim();

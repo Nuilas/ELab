@@ -56,7 +56,7 @@ const MCP_ALLOWED_ACTIONS: &[&str] = &[
 /// `400 BAD_REQUEST` instead of returning a fake `ok: true, dispatched: 0` (`AGENTS.md` §5.6).
 const KNOWN_ACTIONS: &[&str] = &[
     "lock", "unlock", "message", "wake", "bench", "shutdown", "reboot", "show_start",
-    "show_stop", "freeze_setup", "freeze_on", "freeze_off", "freeze_servicing", "freeze_volumes",
+    "show_stop", "freeze_setup", "freeze_on", "freeze_off", "freeze_volumes",
     "freeze_commit", "freeze_exclude", "freeze_teardown", "folder_clear", "usb_block",
     "usb_unblock", "internet_off", "internet_on", "sites_on", "sites_off",
     "sites_check", "uninstall",
@@ -587,7 +587,6 @@ fn build_client_action(
             enabled: false,
             reboot: params.get("reboot").and_then(|v| v.as_bool()).unwrap_or(false),
         }),
-        "freeze_servicing" => Some(ClientAction::FreezeServicing),
         "freeze_volumes" => {
             let mut volumes = BTreeMap::new();
             if let Some(arr) = params.get("dondur").and_then(|v| v.as_array()) {

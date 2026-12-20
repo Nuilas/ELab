@@ -37,7 +37,6 @@ pub enum UiCommand {
     SendMessage { target_host_id: Option<String>, text: String, timeout_s: Option<u32> },
     FreezeSetup { host_id: String },
     FreezeHost { host_id: String, enabled: bool, reboot: bool },
-    FreezeServicing { host_id: String },
     FolderClear { host_id: String },
     IssueUninstallCode { host_id: String },
     ExportBackup { path: String, password: String },
@@ -967,16 +966,6 @@ async fn apply_ui_command(
             }
             if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
                 let _ = tx.send_action(ClientAction::FreezeSet { enabled, reboot }).await;
-            }
-        }
-        UiCommand::FreezeServicing { host_id } => {
-            {
-                let mut h = hub.lock().await;
-                h.audit.record("app", "freeze_servicing", vec![host_id.clone()], "ok");
-                persist_hub_and_audit(store, &h);
-            }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
-                let _ = tx.send_action(ClientAction::FreezeServicing).await;
             }
         }
         UiCommand::FolderClear { host_id } => {

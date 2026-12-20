@@ -189,7 +189,6 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::FreezeSet { enabled: true, .. } => "freeze_on",
         ClientAction::FreezeSet { enabled: false, .. } => "freeze_off",
         ClientAction::FreezeVolumes { .. } => "freeze_volumes",
-        ClientAction::FreezeServicing => "freeze_servicing",
         ClientAction::FreezeCommit { .. } => "freeze_commit",
         ClientAction::FreezeExclude { .. } => "freeze_exclude",
         ClientAction::FreezeTeardown => "freeze_teardown",

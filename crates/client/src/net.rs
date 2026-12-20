@@ -357,12 +357,6 @@ pub fn execute_command(
             })
         }
         ClientAction::FreezeVolumes { volumes } => os_exec::apply_uwf_volumes(&volumes),
-        ClientAction::FreezeServicing => {
-            // Servicing re-enables the filter itself afterwards; don't flag that as unauthorized.
-            cfg.freeze_intent_next = None;
-            let _ = store.save_config(cfg);
-            os_exec::run_uwf_servicing().map(|()| "bakım modu başlatıldı".into())
-        }
         ClientAction::FreezeCommit { path, reg_key } => {
             os_exec::commit_uwf_target(path.as_deref(), reg_key.as_deref()).map(|()| "kalıcı kaydedildi".into())
         }

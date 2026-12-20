@@ -146,7 +146,6 @@ pub enum ClientAction {
     FreezeSetup { volumes: BTreeMap<String, bool>, folder_size_mb: u32 },
     FreezeSet { enabled: bool, reboot: bool },
     FreezeVolumes { volumes: BTreeMap<String, bool> },
-    FreezeServicing,
     FreezeCommit { path: Option<String>, reg_key: Option<String> },
     FreezeExclude { add: bool, path: String },
     FreezeTeardown,
