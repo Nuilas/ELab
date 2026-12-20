@@ -5,11 +5,11 @@
 #define MyAppName "ELab"
 #ifndef MyAppVersion
   ; Varsayılan; release.yml `ISCC /DMyAppVersion=<etiket sürümü>` ile ezer.
-  #define MyAppVersion "0.1.0-beta.3"
+  #define MyAppVersion "0.1.0-beta.1"
 #endif
 #ifndef MyAppNumVersion
   ; Dosya sürüm bilgisi yalnız sayısal olabilir; beta etiketinde (0.3.0-beta.1) "0.3.0" geçirilir.
-  #define MyAppNumVersion MyAppVersion
+  #define MyAppNumVersion "0.1.0"
 #endif
 #define MyAppURL "https://github.com/Nuilas/ELab"
 
@@ -20,6 +20,10 @@ AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyAppNumVersion}
 AppPublisherURL={#MyAppURL}
 DefaultDirName={autopf}\ELab
+; Klasör seçilemez: güncelleme hazırlık klasörü ({app}\guncelleme) ve servis ikilileri yalnız
+; Program Files'ın kısıtlı ACL'ine güvenir. C:\ELab gibi bir yer standart kullanıcıya yazma
+; hakkı devralır ve SYSTEM olarak çalışan dosyaları değiştirmeye açar (OWASP A01/A08).
+DisableDirPage=yes
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

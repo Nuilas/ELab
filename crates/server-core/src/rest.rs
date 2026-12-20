@@ -472,6 +472,10 @@ fn validate_action_params(action: &str, params: &serde_json::Value) -> Result<()
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or("freeze_exclude için path zorunludur")?;
+            // `add` must be explicit: a missing flag must not silently mean "add an exclusion".
+            if params.get("add").and_then(|v| v.as_bool()).is_none() {
+                return Err("freeze_exclude için add (true | false) zorunludur");
+            }
             validate_uwf_abs_path(path)
         }
         "freeze_volumes" => {
@@ -611,7 +615,7 @@ fn build_client_action(
         }),
         "freeze_exclude" => {
             let path = params.get("path").and_then(|v| v.as_str())?.to_owned();
-            let add = params.get("add").and_then(|v| v.as_bool()).unwrap_or(true);
+            let add = params.get("add").and_then(|v| v.as_bool())?;
             Some(ClientAction::FreezeExclude { add, path })
         }
         "freeze_teardown" => Some(ClientAction::FreezeTeardown),

@@ -1383,9 +1383,12 @@ where
                 if let Ok(p) = serde_json::from_str::<PingMsg>(&frame.header_json) {
                     let mut h = hub.lock().await;
                     if let Some(host) = h.hosts.get_mut(&host_id) {
-                        host.service_ram_mb = p.service_ram_mb;
-                        host.helper_ram_mb = p.helper_ram_mb;
-                        host.cpu_percent = p.cpu_percent;
+                        // Non-finite floats serialize as `null` and would make clients.json
+                        // unreadable on the next start (permanent DoS from one bad Ping).
+                        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+                        host.service_ram_mb = finite(p.service_ram_mb);
+                        host.helper_ram_mb = finite(p.helper_ram_mb);
+                        host.cpu_percent = finite(p.cpu_percent);
                         host.freeze.overlay_used_mb = p.overlay_used_mb;
                     }
                 }
@@ -1561,6 +1564,12 @@ where
                             .as_ref()
                             .is_some_and(|j| j.verify_complete_file(&host_id, rel_path, &completed).is_ok())
                     };
+                    if !verified {
+                        // A dropped file must be visible to the teacher, not silently missing.
+                        let mut h = hub.lock().await;
+                        let path = sanitize_display_text(rel_path, 200);
+                        audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.hash_mismatch", &host_id, &path);
+                    }
                     if verified {
                         let byte_len = completed.len();
                         let mut write_err: Option<String> = None;

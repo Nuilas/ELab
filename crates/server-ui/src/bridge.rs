@@ -875,7 +875,22 @@ async fn apply_ui_command(
         UiCommand::RefreezeAllAlarms => {
             let alarm_ids: Vec<String> = {
                 let mut h = hub.lock().await;
-                let ids: Vec<String> = h.alerts.iter().map(|a| a.host_id.clone()).collect();
+                // Only freeze-tamper alarms (what the UI counts); USB/internet tamper alerts must
+                // not trigger a freeze + forced reboot. Deduplicated: one command per PC.
+                let mut ids: Vec<String> = h
+                    .alerts
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a.kind,
+                            elab_server_core::hub::AlertKind::FreezeDisabled
+                                | elab_server_core::hub::AlertKind::CanaryFail
+                        )
+                    })
+                    .map(|a| a.host_id.clone())
+                    .collect();
+                ids.sort();
+                ids.dedup();
                 if !ids.is_empty() {
                     h.audit.record("app", "freeze.refreeze", ids.clone(), "ok");
                     persist_hub_and_audit(store, &h);

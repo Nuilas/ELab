@@ -93,33 +93,29 @@ fn dispatch_mcp_tool(api: &str, token: &str, name: &str, args: &Value) -> Result
                     Some(other) => return Err(format!("geçersiz güç işlemi: {other} (shutdown | reboot)")),
                     None => return Err("power aracı için op (shutdown | reboot) gerekli".into()),
                 },
-                "freeze_set" => {
-                    if args.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
-                        "freeze_on"
-                    } else {
-                        "freeze_off"
-                    }
+                // A missing or non-boolean flag must not default to an action (OWASP A04).
+                "freeze_set" => match args.get("enabled").and_then(Value::as_bool) {
+                    Some(true) => "freeze_on",
+                    Some(false) => "freeze_off",
+                    None => return Err("freeze_set aracı için enabled (true | false) gerekli".into()),
                 }
-                "usb_set" => {
-                    if args.get("blocked").and_then(Value::as_bool).unwrap_or(true) {
-                        "usb_block"
-                    } else {
-                        "usb_unblock"
-                    }
+                // A missing or non-boolean flag must not default to an action (OWASP A04).
+                "usb_set" => match args.get("blocked").and_then(Value::as_bool) {
+                    Some(true) => "usb_block",
+                    Some(false) => "usb_unblock",
+                    None => return Err("usb_set aracı için blocked (true | false) gerekli".into()),
                 }
-                "internet_set" => {
-                    if args.get("blocked").and_then(Value::as_bool).unwrap_or(true) {
-                        "internet_off"
-                    } else {
-                        "internet_on"
-                    }
+                // A missing or non-boolean flag must not default to an action (OWASP A04).
+                "internet_set" => match args.get("blocked").and_then(Value::as_bool) {
+                    Some(true) => "internet_off",
+                    Some(false) => "internet_on",
+                    None => return Err("internet_set aracı için blocked (true | false) gerekli".into()),
                 }
-                "sites_set" => {
-                    if args.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
-                        "sites_on"
-                    } else {
-                        "sites_off"
-                    }
+                // A missing or non-boolean flag must not default to an action (OWASP A04).
+                "sites_set" => match args.get("enabled").and_then(Value::as_bool) {
+                    Some(true) => "sites_on",
+                    Some(false) => "sites_off",
+                    None => return Err("sites_set aracı için enabled (true | false) gerekli".into()),
                 }
                 _ => return Err(format!("bilinmeyen araç: {name}")),
             };

@@ -191,15 +191,28 @@ pub fn ensure_stream_udp_firewall_rule() -> Result<(), String> {
 
 /// Removes WFP rules, restores hosts, unblocks USB, removes the 7445/udp firewall rule,
 /// deletes the Windows service, and purges local client credentials.
+/// Restore steps are best-effort so the service is still removed, but every failure is reported
+/// at the end (no fake success) and the original hosts backup is kept unless it was restored.
 pub fn uninstall_cleanup(store: &ClientStore, restore_system: bool) -> Result<(), String> {
-    let _ = remove_wan_block_rules();
+    let mut failed: Vec<String> = Vec::new();
+    if let Err(e) = remove_wan_block_rules() {
+        failed.push(format!("internet engeli: {e}"));
+    }
     let orig_hosts = store.dir.join("hosts.orijinal");
     if orig_hosts.exists() {
-        let _ = restore_original_hosts(store);
-        let _ = std::fs::remove_file(&orig_hosts);
+        match restore_original_hosts(store) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&orig_hosts);
+            }
+            Err(e) => failed.push(format!("hosts geri yüklenemedi (yedek {} korunuyor): {e}", orig_hosts.display())),
+        }
     }
-    let _ = set_usb_storage_blocked(false);
-    let _ = restore_winlogon_shell();
+    if let Err(e) = set_usb_storage_blocked(false) {
+        failed.push(format!("USB: {e}"));
+    }
+    if let Err(e) = restore_winlogon_shell() {
+        failed.push(format!("kabuk: {e}"));
+    }
     let name_arg = format!("name={STREAM_FIREWALL_RULE}");
     let _ = run_bin("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &name_arg]);
     if restore_system && is_uwf_currently_enabled() {
@@ -213,7 +226,11 @@ pub fn uninstall_cleanup(store: &ClientStore, restore_system: bool) -> Result<()
         let _ = std::fs::remove_file(store.dir.join(name));
     }
     let _ = run_bin("sc.exe", &["stop", SERVICE_NAME]);
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("servis kaldırıldı fakat şu adımlar başarısız: {}", failed.join("; ")))
+    }
 }
 
 /// Runs a PowerShell script with a fixed argument array (no `cmd /c` concatenation).
@@ -1281,19 +1298,30 @@ pub fn clear_student_folder() -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }
+    let mut failures = 0usize;
+    let mut first_err: Option<String> = None;
     for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
         let p = entry.path();
         if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('$') || n == "System Volume Information") {
             continue;
         }
-        if is_reparse_point(&p) {
+        let res = if is_reparse_point(&p) {
             // Remove the link itself (never its target): remove_dir_all would recurse into it.
-            let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
-            continue;
+            fs::remove_dir(&p).or_else(|_| fs::remove_file(&p))
+        } else if p.is_dir() {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+        if let Err(e) = res {
+            failures += 1;
+            first_err.get_or_insert_with(|| format!("{}: {e}", p.display()));
         }
-        let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
     }
-    Ok(())
+    match first_err {
+        None => Ok(()),
+        Some(e) => Err(format!("{failures} öğe silinemedi (ilki {e})")),
+    }
 }
 
 /// Temporary `Winlogon\Shell` swap to the updating screen with `update.json` rollback safety net (plan.md §10).

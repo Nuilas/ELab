@@ -883,7 +883,7 @@ mod win_impl {
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-        GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::RemoteDesktop::{
@@ -1551,8 +1551,10 @@ mod win_impl {
     /// `PROCESS_SUSPEND_RESUME`, `PROCESS_VM_WRITE`, and `WRITE_DAC`; `Administrators` (`BA`) and
     /// `Interactive Users` (`IU`) receive read-only query/sync rights (`0x00101000`), blocking
     /// Task Manager "End Task" and `taskkill /F` while keeping service-controlled updates/shutdown working.
+    /// The `OWNER RIGHTS` (`OW`) ACE removes the owner's implicit `WRITE_DAC`: the helper runs with
+    /// the student's token, so without it the student could rewrite this DACL and kill the helper.
     unsafe fn harden_process_dacl(proc_handle: HANDLE) {
-        let sddl = wide("D:P(A;;GA;;;SY)(A;;0x00101000;;;BA)(A;;0x00101000;;;IU)");
+        let sddl = wide("D:P(A;;GA;;;SY)(A;;0x00101000;;;BA)(A;;0x00101000;;;IU)(A;;0x00101000;;;OW)");
         let mut psd = PSECURITY_DESCRIPTOR::default();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -2439,6 +2441,26 @@ mod win_impl {
         let mut server_pid = 0u32;
         unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut server_pid) }.ok()?;
         process_is_local_system(server_pid).then_some(f)
+    }
+
+    /// Opens a service-owned `UI_*_PIPE` from the per-user helper. The helper runs with the
+    /// student's token and cannot query a SYSTEM process token, so it checks the pipe server's
+    /// session instead: the service lives in session 0, where a student process cannot run. This
+    /// stops a student process that grabbed the name between service instances from feeding the
+    /// helper (no `Lock`) or reading its replies (OWASP A01, pipe squatting).
+    fn open_service_ui_pipe(name: &str, write: bool) -> Option<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+        let f = std::fs::OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
+            .ok()?;
+        let mut session = u32::MAX;
+        unsafe { GetNamedPipeServerSessionId(HANDLE(f.as_raw_handle()), &mut session) }.ok()?;
+        (session == 0).then_some(f)
     }
 
     /// On-demand `LocalSystem` worker for UAC / Winlogon secure-desktop capture and input injection.
@@ -3574,9 +3596,12 @@ mod win_impl {
                 }
 
                 // Tier 2 (Weight 12): BLOCK school proxy (overrides RFC1918 LAN permit!)
-                if let Some(proxy) = proxy_addr.filter(|p| !p.trim().is_empty())
-                    && let Some(p_cidr) = parse_ipv4_cidr(proxy)
-                {
+                // A proxy we cannot turn into an IPv4 rule must fail loudly: otherwise a LAN
+                // proxy falls under the RFC1918 permit below and the block is silently bypassed.
+                if let Some(proxy) = proxy_addr.filter(|p| !p.trim().is_empty()) {
+                    let p_cidr = parse_ipv4_cidr(proxy).ok_or_else(|| {
+                        format!("proxy adresi IPv4 olmalı (ör. 10.0.0.5:8080), alınan: {proxy}")
+                    })?;
                     let port = proxy
                         .rsplit_once(':')
                         .and_then(|(_, p)| p.trim().parse::<u16>().ok());
@@ -4375,11 +4400,15 @@ mod win_impl {
                 );
                 let emg_h = HWND(EMERGENCY_HWND.load(Ordering::SeqCst) as *mut _);
                 let emg_open = !emg_h.0.is_null() && unsafe { IsWindowVisible(emg_h).as_bool() };
-                if !emg_open && !allow_injected {
-                    // During fullscreen teacher broadcast, block all student keyboard input.
-                    if SHOW_ACTIVE.load(Ordering::Relaxed) && !SHOW_WINDOWED.load(Ordering::Relaxed) {
+                if !allow_injected {
+                    // During fullscreen teacher broadcast, block all student keyboard input
+                    // (the emergency panel needs typing, so it is exempt from this one).
+                    if !emg_open && SHOW_ACTIVE.load(Ordering::Relaxed) && !SHOW_WINDOWED.load(Ordering::Relaxed) {
                         return LRESULT(1);
                     }
+                    // Lock escape shortcuts stay blocked even while the emergency panel is open:
+                    // it opens without a password, so it must not become a way to switch
+                    // desktops/windows away from the lock screen.
                     if LOCK_ACTIVE.load(Ordering::Relaxed) {
                         let blocked = vk == VK_LWIN.0
                             || vk == VK_RWIN.0
@@ -4825,7 +4854,7 @@ mod win_impl {
             // Unidirectional reply writer thread (Helper -> Service)
             std::thread::spawn(|| {
                 loop {
-                    let Ok(raw_write_f) = std::fs::OpenOptions::new().write(true).open(UI_REP_PIPE) else {
+                    let Some(raw_write_f) = open_service_ui_pipe(UI_REP_PIPE, true) else {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     };
@@ -4874,7 +4903,7 @@ mod win_impl {
             // Unidirectional command reader thread (Service -> Helper)
             std::thread::spawn(|| {
                 loop {
-                    let Ok(pipe_f) = std::fs::OpenOptions::new().read(true).open(UI_CMD_PIPE) else {
+                    let Some(pipe_f) = open_service_ui_pipe(UI_CMD_PIPE, false) else {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     };

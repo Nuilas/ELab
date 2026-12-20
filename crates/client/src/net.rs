@@ -341,9 +341,10 @@ pub fn execute_command(
             ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 1920 });
             Ok("ekran görüntüsü istendi".into())
         }
-        ClientAction::Stream { .. } => Ok("akış ayarı alındı".into()),
+        // Not implemented on the client: report it instead of a fake success (AGENTS.md §4.6).
+        ClientAction::Stream { .. } => Err("akış ayarı bu istemcide uygulanmıyor".into()),
         ClientAction::Power { kind } => crate::win::initiate_forced_power(kind).map(|()| "güç komutu uygulandı".into()),
-        ClientAction::WolRelay { .. } => Ok("wol yönlendirildi".into()),
+        ClientAction::WolRelay { .. } => Err("WOL yönlendirme bu istemcide uygulanmıyor".into()),
         ClientAction::FreezeSetup { volumes, folder_size_mb } => {
             os_exec::execute_freeze_setup(&volumes, folder_size_mb, &store.dir)
         }

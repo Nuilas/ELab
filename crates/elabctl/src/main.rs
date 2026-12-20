@@ -14,7 +14,6 @@ use elab_proto::{MAX_SITE_LIST_LEN, PORT_REST_LOCAL};
 use serde_json::{Value, json};
 
 const MAX_SITES_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_USB_ALLOW_MINUTES: u32 = 24 * 60;
 const MAX_STDIN_PASSWORD_BYTES: u64 = 1024;
 
 pub const EXIT_OK: i32 = 0;
@@ -463,23 +462,6 @@ pub fn parse_folder_size_mb(raw: &str) -> Result<u32, &'static str> {
     }
 }
 
-pub fn parse_duration_minutes(raw: &str) -> Result<u32, &'static str> {
-    let low = raw.trim().to_ascii_lowercase();
-    let mins = if let Some(m) = low.strip_suffix('m') {
-        m.parse::<u32>().map_err(|_| "geçersiz süre (ör. 30m)")?
-    } else if let Some(h) = low.strip_suffix('h') {
-        h.parse::<u32>()
-            .map(|n| n.saturating_mul(60))
-            .map_err(|_| "geçersiz süre (ör. 1h)")?
-    } else {
-        low.parse::<u32>().map_err(|_| "geçersiz süre (ör. 30m)")?
-    };
-    if mins == 0 || mins > MAX_USB_ALLOW_MINUTES {
-        return Err("süre 1m ile 24h (1440 dk) arasında olmalı");
-    }
-    Ok(mins)
-}
-
 pub fn parse_name_by(raw: &str) -> Result<&'static str, &'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "klasor" => Ok("klasor"),
@@ -656,11 +638,15 @@ fn export_sites(api: &str, token: &str, j: bool, file: &str) -> i32 {
 
 fn update_sites(api: &str, token: &str, j: bool, domains: Vec<String>, is_add: bool) -> i32 {
     let mut current: Vec<String> = match http::request_json(api, "GET", "/api/sites", token, "elabctl", None) {
-        Ok(r) if r.status == 200 => r
+        // An unreadable reply must fail: an empty default would make the PUT below wipe the list.
+        Ok(r) if r.status == 200 => match r
             .json()
             .ok()
             .and_then(|v| serde_json::from_value(v["domains"].clone()).ok())
-            .unwrap_or_default(),
+        {
+            Some(list) => list,
+            None => return emit_err(j, EXIT_ERR, "sunucudaki site listesi okunamadı; değişiklik yapılmadı"),
+        },
         Ok(r) => return http_err(j, &r),
         Err(e) => return emit_err(j, EXIT_ERR, &e),
     };
@@ -1125,8 +1111,6 @@ mod tests {
         assert!(validate_command_only(&parsed).is_ok());
         assert_eq!(parse_folder_size_mb("2GB"), Ok(2048));
         assert!(parse_folder_size_mb("100MB").is_err());
-        assert_eq!(parse_duration_minutes("30m"), Ok(30));
-        assert_eq!(parse_duration_minutes("2h"), Ok(120));
     }
 
     #[test]
@@ -1219,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_name_by_usb_duration_and_job_id_are_validated() {
+    fn collect_name_by_and_job_id_are_validated() {
         assert_eq!(parse_name_by("klasor"), Ok("klasor"));
         assert_eq!(parse_name_by("PC"), Ok("pc"));
         assert!(parse_name_by("gecersiz").is_err());
@@ -1229,10 +1213,6 @@ mod tests {
         ])
         .unwrap();
         assert!(validate_command_only(&bad_collect).is_err());
-
-        assert!(parse_duration_minutes("0m").is_err());
-        assert!(parse_duration_minutes("25h").is_err());
-        assert_eq!(parse_duration_minutes("24h"), Ok(1440));
 
         let empty_job = Cli::try_parse_from(["elabctl", "files", "collect-status", ""]).unwrap();
         assert!(validate_command_only(&empty_job).is_err());
