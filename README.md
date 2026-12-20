@@ -51,7 +51,26 @@ Dallar, ön sürümler ve sürüm çıkarma: [docs/GELISTIRME.md](docs/GELISTIRM
 - **Kaldırma kodu** PC'ye özel sırdan türetilir ve 10 dakikalık pencerede geçerlidir; REST/MCP'ye açılmaz.
 
 ## Dondurma (UWF) ve Kurtarma
-- Dondurma **yalnız UWF** ile: Windows Education / Enterprise / IoT Enterprise. Pro ve Pro Education'da UWF yoktur → dondurma çalışmaz, uygulamanın geri kalanı çalışır (plan §13).
+- Dondurma **yalnız UWF** (`Client-UnifiedWriteFilter` / `uwfmgr.exe`) ile çalışır; Pro, Pro Education ve Home'da UWF desteği yoktur → dondurma çalışmaz, uygulamanın geri kalanı çalışır (plan §13).
+
+### Desteklenen Windows Sürümleri ve Farkları
+
+| Windows | UWF (`uwfmgr.exe`) | Not |
+|---|---|---|
+| **Windows 11** | **Var** | Education, Enterprise, Enterprise LTSC, IoT Enterprise, IoT Enterprise LTSC |
+| **Windows 10** | **Var** | Education, Enterprise, Enterprise LTSC, IoT Enterprise, IoT Enterprise LTSC |
+| **Windows 8 / 8.1** | Standartta yok | Yalnız **Embedded 8 / 8.1 Industry** (Pro / Enterprise); normal 8/8.1 sürümlerinde yok |
+| **Windows 7** | Yok | Yalnız **Embedded Standard 7 / POSReady 7**'de eski **EWF / FBWF** vardı (`uwfmgr.exe` yok) |
+
+| Sürüm (Win 10 / 11) | Ağırlık / Gereksinim | Mağaza / Copilot / Ek Uygulamalar | Destek ve Güncelleme | BT Lab Uygunluğu |
+|---|---|---|---|---|
+| **IoT Enterprise LTSC** *(Win10 21H2 / Win11 24H2)* | **En hafif** (en düşük RAM/disk/arka plan servisi; Win11 24H2'de TPM/CPU esnekliği) | Yok (yalnız çekirdek işletim sistemi) | **10 yıl** güvenlik güncellemesi (Win10: Oca 2032, Win11: Eki 2034); özellik güncellemesi yok | Eski/orta donanım için en iyi teknik tercih (OEM/ticari lisans gerekir) |
+| **Enterprise LTSC** *(Win10 21H2 / Win11 24H2)* | **Çok hafif** (IoT LTSC ile aynı sade taban) | Yok | **5 yıl** güvenlik güncellemesi; özellik güncellemesi yok | Çok iyi (toplu lisans gerekir) |
+| **Education** *(Win10 / Win11)* | Orta (standart Win10/11 ile aynı) | Var (GPO ile kapatılabilir) | Yıllık özellik güncellemesi (~36 ay) | **MEB / okul lisansı açısından en pratik tercih** |
+| **Enterprise** *(Win10 / Win11)* | Orta (Education ile aynı) | Var | Yıllık özellik güncellemesi (~36 ay) | Education ile pratikte aynı; kurumsal lisans |
+
+> Normal Windows 10 (Education/Enterprise) genel desteği Ekim 2025'te sona erdi; Win10 tarafında güncel destek yalnız **LTSC / IoT LTSC** sürümlerinde devam eder. Dosya sistemi olarak **NTFS** ve **FAT** tam desteklidir (**exFAT**'te dosya istisnası ve commit sınırlıdır).
+
 - `C:\` her zaman korunur; ek iç birimler kurulumda tek tek sorulur, USB diskler atlanır.
 - Overlay **Disk** tipinde **8 GB**; eşikler **%70 (5734 MB)** ve **%90 (7372 MB)**. Dolarsa zorla yeniden başlatma yapılmaz, yalnız uyarı gösterilir.
 - Hazırda bekletme ve Hızlı Başlatma kapatılır (kapatmanın gerçek olması için).
