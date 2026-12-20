@@ -48,6 +48,8 @@ pub struct HelloMsg {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FreezeSummary {
     pub supported: bool,
+    #[serde(default)]
+    pub uwf_enabled: bool,
     pub current_enabled: bool,
     pub next_enabled: bool,
     pub authorized: bool,
@@ -82,6 +84,10 @@ pub struct FgAppMsg {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FreezeStateEvent {
+    #[serde(default)]
+    pub supported: Option<bool>,
+    #[serde(default)]
+    pub uwf_enabled: Option<bool>,
     pub current_enabled: bool,
     pub next_enabled: bool,
     pub protected_volumes: Vec<String>,

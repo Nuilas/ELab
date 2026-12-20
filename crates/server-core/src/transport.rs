@@ -1453,7 +1453,12 @@ where
                 if let Ok(ev) = serde_json::from_str::<FreezeStateEvent>(&frame.header_json) {
                     let mut h = hub.lock().await;
                     let mut summary = h.hosts.get(&host_id).map(|x| x.freeze.clone()).unwrap_or_default();
-                    summary.supported = true;
+                    if let Some(sup) = ev.supported {
+                        summary.supported = sup;
+                    }
+                    if let Some(uwf) = ev.uwf_enabled {
+                        summary.uwf_enabled = uwf;
+                    }
                     summary.current_enabled = ev.current_enabled;
                     summary.next_enabled = ev.next_enabled;
                     summary.authorized = ev.authorized && !ev.persistent_overlay;

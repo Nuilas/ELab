@@ -83,6 +83,7 @@ pub enum FreezeStatus {
     Frozen,
     TamperedAlarm,
     ThawedByTeacher,
+    UwfDisabled,
     UnsupportedPro,
 }
 
@@ -902,6 +903,20 @@ impl AppState {
             self.emergency_configured = true;
             self.status_banner = Some("Önizleme kipinde acil durum parolası işaretlendi.".into());
         }
+    }
+
+    pub fn freeze_setup_host(&mut self, host_id: String) {
+        if self.pcs.iter().find(|p| p.id == host_id).is_some_and(|p| p.status == PcStatus::Offline) {
+            self.status_banner = Some(format!("{host_id} çevrimdışı — komut gönderilemedi."));
+            return;
+        }
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::FreezeSetup { host_id: host_id.clone() });
+        }
+        self.audit.record("app", "freeze_setup", vec![host_id.clone()], "C:");
+        self.status_banner = Some(format!(
+            "{host_id}: UWF kurulumu (freeze setup) başlatıldı. İşlem sonrası yeniden başlatma gerekebilir."
+        ));
     }
 
     pub fn freeze_host(&mut self, host_id: String, enabled: bool, reboot: bool) {

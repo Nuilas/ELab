@@ -686,6 +686,8 @@ fn collect_telemetry(
     out.push(frame_of(
         FrameKind::FreezeState,
         &FreezeStateEvent {
+            supported: Some(cur.supported),
+            uwf_enabled: Some(cur.uwf_enabled),
             current_enabled: cur.current_enabled,
             next_enabled: cur.next_enabled,
             protected_volumes: cur.protected_volumes,

@@ -112,7 +112,7 @@ begin
     wpSelectComponents,
     'Öğrenci Bilgisayarı Laboratuvar Kaydı',
     'Öğretmen bilgisayarındaki Kayıt Modu ekranından aldığınız bilgileri girin.',
-    'Bu adım öğrenci bilgisayarını laboratuvara SPAKE2 ile güvenli biçimde kaydeder ve ELabIstemci servisini başlatır. Sessiz kurulum için /LAB=, /CODE= ve isteğe bağlı /SERVER= parametrelerini kullanabilirsiniz.'
+    'Bu adım öğrenci bilgisayarını laboratuvara SPAKE2 ile güvenli biçimde kaydeder ve ELabIstemci servisini başlatır. Sessiz kurulum için /TYPE=student /COMPONENTS=student /LAB=, /CODE= ve isteğe bağlı /SERVER= parametrelerini kullanabilirsiniz.'
   );
   EnrollPage.Add('Laboratuvar adı (ör. BT Lab 1):', False);
   EnrollPage.Add('6 haneli kayıt kodu:', False);
@@ -140,7 +140,20 @@ begin
   end;
 end;
 
+function IsUwfCapableEdition(Edition: String): Boolean;
+begin
+  Result := (CompareText(Edition, 'Education') = 0)
+    or (CompareText(Edition, 'EducationN') = 0)
+    or (CompareText(Edition, 'Enterprise') = 0)
+    or (CompareText(Edition, 'EnterpriseN') = 0)
+    or (CompareText(Edition, 'EnterpriseS') = 0)
+    or (CompareText(Edition, 'IoTEnterprise') = 0)
+    or (CompareText(Edition, 'IoTEnterpriseS') = 0);
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Edition: String;
 begin
   Result := True;
   if (CurPageID = EnrollPage.ID) and WizardIsComponentSelected('student') then begin
@@ -149,6 +162,24 @@ begin
     if (Trim(EnrollPage.Values[0]) = '') or (Trim(EnrollPage.Values[1]) = '') then begin
       SuppressibleMsgBox('Öğrenci kurulumu için laboratuvar adı ve 6 haneli kayıt kodu gereklidir.', mbError, MB_OK, IDOK);
       Result := False;
+      Exit;
+    end;
+    Edition := '';
+    RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'EditionID', Edition);
+    if not IsUwfCapableEdition(Edition) then begin
+      SuppressibleMsgBox(
+        'Bilgi: Bu bilgisayarda Windows "' + Edition + '" kurulu. Dondurma (UWF) özelliği yalnız Windows Education / Enterprise sürümlerinde desteklenir; diğer tüm ELab özellikleri çalışır.',
+        mbInformation,
+        MB_OK,
+        IDOK
+      );
+    end else if not FileExists(ExpandConstant('{sys}\uwfmgr.exe')) then begin
+      SuppressibleMsgBox(
+        'Bilgi: Windows "' + Edition + '" algılandı (UWF destekleniyor), ancak UWF özelliği şu an kapalı. Kurulumdan sonra öğretmen konsolunda Dondurma & O: → "UWF Kur" ile etkinleştirebilirsiniz.',
+        mbInformation,
+        MB_OK,
+        IDOK
+      );
     end;
   end;
 end;

@@ -552,8 +552,14 @@ New-ItemProperty -Path $k -Name NoDrives -PropertyType DWord -Value ($cur -bor $
 /// caller (`ClientConfig::freeze_intent_next`) so the UI can flag unauthorized changes.
 pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    UWF_CAPABILITY_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
     let verb = if enabled { "enable" } else { "disable" };
-    run_bin("uwfmgr.exe", &["filter", verb])?;
+    if let Err(e) = run_bin("uwfmgr.exe", &["filter", verb]) {
+        if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
+            return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+        }
+        return Err(e);
+    }
     if reboot {
         crate::win::initiate_forced_power(elab_proto::messages::PowerKind::Reboot)?;
     }
@@ -812,6 +818,33 @@ fn parse_wmi_uwf_state(out: &str) -> Option<(bool, bool, Option<u32>, Option<u32
 /// `FreezeSetup` / `FreezeSet`.
 static UWF_ABSENT_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 0 = unknown, 1 = unsupported (Pro/Home), 2 = supported but feature disabled (Education), 3 = enabled.
+static UWF_CAPABILITY_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Checks once whether `Client-UnifiedWriteFilter` optional feature exists on this Windows edition.
+/// Returns `(supported, uwf_enabled)` without spawning PowerShell repeatedly in the 15 s telemetry loop.
+fn cached_uwf_capability_when_absent() -> (bool, bool) {
+    match UWF_CAPABILITY_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return (false, false),
+        2 => return (true, false),
+        3 => return (true, true),
+        _ => {}
+    }
+    let script = r#"$f = Get-WindowsOptionalFeature -Online -FeatureName Client-UnifiedWriteFilter -ErrorAction SilentlyContinue
+if (-not $f) { 'UNSUPPORTED' } elseif ($f.State -eq 'Enabled') { 'ENABLED' } else { 'DISABLED' }"#;
+    let state = match run_ps(script).map(|s| s.trim().to_owned()) {
+        Ok(s) if s.ends_with("ENABLED") => 3,
+        Ok(s) if s.ends_with("DISABLED") => 2,
+        _ => 1,
+    };
+    UWF_CAPABILITY_CACHE.store(state, std::sync::atomic::Ordering::Relaxed);
+    match state {
+        3 => (true, true),
+        2 => (true, false),
+        _ => (false, false),
+    }
+}
+
 /// Current UWF state: fast native `uwfmgr.exe get-config` first (avoids spawning `powershell.exe`
 /// every 15 s), falling back to WMI for localized outputs where text parsing fails.
 fn live_uwf_state() -> Option<(bool, bool, u32, u32)> {
@@ -891,7 +924,12 @@ pub fn canary_boot_check() {
 /// mismatch is reported as `authorized = false` (someone changed UWF outside ELab).
 pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
     let live = live_uwf_state();
-    let supported = live.is_some();
+    let (supported, uwf_enabled) = if live.is_some() {
+        UWF_CAPABILITY_CACHE.store(3, std::sync::atomic::Ordering::Relaxed);
+        (true, true)
+    } else {
+        cached_uwf_capability_when_absent()
+    };
     let (current_enabled, next_enabled, overlay_used_mb, overlay_max_mb) =
         live.unwrap_or((false, false, 0, OVERLAY_MAX_MB));
     let canary = if current_enabled {
@@ -901,6 +939,7 @@ pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
     };
     FreezeSummary {
         supported,
+        uwf_enabled,
         current_enabled,
         next_enabled,
         authorized: intent_next.is_none_or(|want| want == next_enabled),

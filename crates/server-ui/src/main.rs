@@ -439,6 +439,7 @@ fn pc_card(
             FreezeStatus::Frozen => Badge::new("Donuk").variant(BadgeVariant::Subtle).build(k),
             FreezeStatus::TamperedAlarm => Badge::new("Alarm").variant(BadgeVariant::Danger).build(k),
             FreezeStatus::ThawedByTeacher => Badge::new("Çözük").variant(BadgeVariant::Neutral).build(k),
+            FreezeStatus::UwfDisabled => Badge::new("UWF kapalı").variant(BadgeVariant::Neutral).build(k),
             FreezeStatus::UnsupportedPro => Badge::new("Pro").variant(BadgeVariant::Subtle).build(k),
         }
     };

@@ -345,8 +345,8 @@ impl ServerHub {
 
     /// Records or clears sticky unauthorized freeze-disable alerts (plan.md §13).
     pub fn update_freeze_state(&mut self, host_id: &str, summary: FreezeSummary) {
-        let is_tamper = summary.supported && (!summary.authorized && (!summary.current_enabled || !summary.next_enabled));
-        let canary_fail = summary.supported && summary.canary == CanaryStatus::Fail;
+        let is_tamper = summary.supported && summary.uwf_enabled && (!summary.authorized && (!summary.current_enabled || !summary.next_enabled));
+        let canary_fail = summary.supported && summary.uwf_enabled && summary.canary == CanaryStatus::Fail;
 
         if let Some(h) = self.hosts.get_mut(host_id) {
             h.freeze = summary.clone();
@@ -533,6 +533,7 @@ mod tests {
                 &id,
                 FreezeSummary {
                     supported: true,
+                    uwf_enabled: true,
                     current_enabled: false,
                     next_enabled: false,
                     authorized: false,

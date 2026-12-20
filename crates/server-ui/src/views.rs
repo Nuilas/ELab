@@ -55,10 +55,21 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 FreezeStatus::Frozen => Badge::new("Donuk").variant(BadgeVariant::Subtle).build(k),
                 FreezeStatus::TamperedAlarm => Badge::new("İzinsiz kapalı").variant(BadgeVariant::Danger).build(k),
                 FreezeStatus::ThawedByTeacher => Badge::new("Çözük (öğr.)").variant(BadgeVariant::Neutral).build(k),
+                FreezeStatus::UwfDisabled => Badge::new("UWF kapalı").variant(BadgeVariant::Neutral).build(k),
                 FreezeStatus::UnsupportedPro => Badge::new("Pro (destek yok)").variant(BadgeVariant::Subtle).build(k),
             };
             let mut actions = row().gap(4.0).center_y();
-            if pc.freeze != FreezeStatus::UnsupportedPro {
+            if pc.freeze == FreezeStatus::UwfDisabled {
+                let id_setup = pc.id.clone();
+                actions = actions.child(
+                    Button::new("UWF Kur")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |st: &mut AppState| st.freeze_setup_host(id_setup.clone()))
+                        .build(k)
+                        .key(format!("frz-setup-{}", pc.id)),
+                );
+            } else if pc.freeze != FreezeStatus::UnsupportedPro {
                 let id_on = pc.id.clone();
                 let id_off = pc.id.clone();
                 let id_srv = pc.id.clone();

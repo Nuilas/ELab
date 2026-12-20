@@ -45,6 +45,7 @@ mod tests {
             fg_app: "Word".into(),
             freeze: FreezeSummary {
                 supported: true,
+                uwf_enabled: true,
                 current_enabled: true,
                 next_enabled: true,
                 authorized: true,

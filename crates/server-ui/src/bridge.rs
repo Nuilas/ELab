@@ -35,6 +35,7 @@ pub enum UiCommand {
     WakeHost { host_id: String },
     PowerHost { host_id: String, kind: PowerKind },
     SendMessage { target_host_id: Option<String>, text: String, timeout_s: Option<u32> },
+    FreezeSetup { host_id: String },
     FreezeHost { host_id: String, enabled: bool, reboot: bool },
     FreezeServicing { host_id: String },
     FolderClear { host_id: String },
@@ -277,6 +278,8 @@ fn host_to_pc_entry(
 ) -> PcEntry {
     let freeze = if !h.freeze.supported {
         FreezeStatus::UnsupportedPro
+    } else if !h.freeze.uwf_enabled {
+        FreezeStatus::UwfDisabled
     } else if !h.freeze.authorized || h.freeze.canary == CanaryStatus::Fail {
         FreezeStatus::TamperedAlarm
     } else if h.freeze.current_enabled && h.freeze.next_enabled {
@@ -940,6 +943,21 @@ async fn apply_ui_command(
                     .await;
             }
         }
+        UiCommand::FreezeSetup { host_id } => {
+            {
+                let mut h = hub.lock().await;
+                h.audit.record("app", "freeze_setup", vec![host_id.clone()], "C:");
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let _ = tx
+                    .send_action(ClientAction::FreezeSetup {
+                        volumes: std::collections::BTreeMap::from([("C:".into(), true)]),
+                        folder_size_mb: 1024,
+                    })
+                    .await;
+            }
+        }
         UiCommand::FreezeHost { host_id, enabled, reboot } => {
             {
                 let mut h = hub.lock().await;
@@ -1532,6 +1550,7 @@ mod tests {
         host.helper_ram_mb = 14.0;
         host.freeze = FreezeSummary {
             supported: true,
+            uwf_enabled: true,
             current_enabled: false,
             next_enabled: false,
             authorized: false,
@@ -1559,6 +1578,11 @@ mod tests {
         assert_eq!(lr.message, "BitLocker açık");
 
         host.online = false;
+        host.freeze.supported = true;
+        host.freeze.uwf_enabled = false;
+        let uwf_off_entry = host_to_pc_entry(&host, None, None);
+        assert_eq!(uwf_off_entry.freeze, FreezeStatus::UwfDisabled);
+
         host.freeze.supported = false;
         let pro_entry = host_to_pc_entry(&host, None, None);
         assert_eq!(pro_entry.status, PcStatus::Offline);
