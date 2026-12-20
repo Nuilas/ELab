@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # ELab release build & SHA256SUMS generator (developer PC: build + test only).
 param(
     [switch]$SkipTests
@@ -24,6 +24,10 @@ function Invoke-Cargo {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo $($CargoArgs -join ' ') başarısız (çıkış kodu $LASTEXITCODE)."
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($env:ELAB_UPDATE_PUBKEY_HEX) -or $env:ELAB_UPDATE_PUBKEY_HEX.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+    Write-Warning 'ELAB_UPDATE_PUBKEY_HEX tanımlı değil (veya 64 hex değil). Derlenen ikililer otomatik güncellemeyi reddeder (fail-closed).'
 }
 
 if (-not $SkipTests) {

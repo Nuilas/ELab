@@ -1295,7 +1295,56 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
 
 const IBM_PLEX_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 
+/// Prevents running two `ELab.exe` instances (e.g. installed + local `target/release`) that would
+/// fight over `7443/tcp` and leave clients attached to the stale instance.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod single_instance {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    use windows::core::w;
+
+    pub struct SingleInstanceGuard(HANDLE);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn acquire() -> Option<SingleInstanceGuard> {
+        unsafe {
+            let handle = match CreateMutexW(None, false, w!("Local\\ELabServerSingleInstance")) {
+                Ok(h) => h,
+                Err(_) => return None,
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                MessageBoxW(
+                    None,
+                    w!("ELab zaten çalışıyor. Sistem tepsisindeki ELab simgesini kullanın."),
+                    w!("ELab"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    let _single_instance = match single_instance::acquire() {
+        Some(g) => g,
+        None => return,
+    };
+
     rune::text::add_static_font(IBM_PLEX_MONO_TTF);
     rune::text::set_language(Some("tr"));
 
