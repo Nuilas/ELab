@@ -24,6 +24,33 @@ const CANARY_PATH: &str = r"C:\ProgramData\ELab-canary.txt";
 const SERVICE_NAME: &str = "ELabIstemci";
 const STREAM_FIREWALL_RULE: &str = "ELab Ekran Yayini (7445 UDP)";
 
+/// Decodes child-process output that may be UTF-8 or Windows UTF-16LE (e.g. `uwfmgr.exe` on Win11 26H2).
+fn decode_cmd_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len().is_multiple_of(2) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let nul_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let pairs = bytes.len() / 2;
+        if nul_odd * 2 > pairs {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            return String::from_utf16_lossy(&u16s);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn run_bin(bin: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
@@ -36,8 +63,8 @@ fn run_bin(bin: &str, args: &[&str]) -> Result<String, String> {
     let out = cmd
         .output()
         .map_err(|e| format!("{bin} başlatılamadı: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = decode_cmd_output(&out.stdout);
+    let stderr = decode_cmd_output(&out.stderr);
     if out.status.success() {
         Ok(stdout)
     } else {
