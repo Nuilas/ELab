@@ -470,7 +470,7 @@ fn pc_card(
                 .center_y()
                 .child(select_box(&pc.id, selected, k))
                 .child(el().size(7.0, 7.0).radius(4.0).fill(status_dot_col))
-                .child(text(pc.id.clone()).font(k.ty.ui_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(text(pc.id.clone()).font(k.ty.small_medium).color(c.text_base).truncate().grow(1.0).min_w(0.0))
                 .child(primary_badge),
         )
         .child(sub_line.w_full());
@@ -583,7 +583,7 @@ fn monitor_view(s: &AppState, card_w: f32, k: &Kit) -> El {
                         })
                         .on_drag(handle_marquee_drag)
                         .child(el().w(20.0).child(select_box(&pc.id, sel, k)))
-                        .child(el().w(180.0).child(text(pc.id.clone()).font(k.ty.ui_medium).color(c.text_base).w_full().truncate()))
+                        .child(el().w(180.0).child(text(pc.id.clone()).font(k.ty.small_medium).color(c.text_base).w_full().truncate()))
                         .child(el().w(150.0).child(text(ver_label).font(k.ty.small).color(ver_color).w_full().truncate()))
                         .child(el().grow(1.0).min_w(0.0).child(text(pc.fg_app.clone()).font(k.ty.small).color(c.text_base).w_full().truncate()))
                         .child(el().w(190.0).child(text(pc.os_label.clone()).font(k.ty.small).color(c.text_faint).w_full().truncate()))
