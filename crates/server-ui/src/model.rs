@@ -123,6 +123,10 @@ impl UpdateJobSummary {
             .count()
     }
 
+    pub fn is_finished(&self) -> bool {
+        !self.hosts.is_empty() && (self.done_count() + self.failed_count()) >= self.hosts.len()
+    }
+
     pub fn progress_ratio(&self) -> f32 {
         if self.hosts.is_empty() {
             0.0

@@ -1561,41 +1561,63 @@ fn settings_maintenance_tab(s: &AppState, k: &Kit) -> El {
             }
             host_rows = host_rows.child(r);
         }
-        col()
+        let finished = job.is_finished();
+        let failed = job.failed_count();
+        let (btn_label, btn_variant) = if finished {
+            ("Kapat", ButtonVariant::Neutral)
+        } else {
+            ("İşi iptal et", ButtonVariant::Danger)
+        };
+        let border_color = if finished && failed == 0 {
+            c.border_weak
+        } else if finished {
+            c.warning.border
+        } else {
+            c.border_focus
+        };
+        let mut header = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(format!(
+                    "İstemci Güncellemesi v{} ({} KB) — {}/{} güncel",
+                    job.version,
+                    job.package_kb,
+                    job.done_count(),
+                    job.hosts.len()
+                ))
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+            );
+        if finished {
+            let (lbl, var) = if failed > 0 {
+                ("Tamamlandı (hata)", BadgeVariant::Warning)
+            } else {
+                ("Tamamlandı", BadgeVariant::Subtle)
+            };
+            header = header.child(Badge::new(lbl).variant(var).build(k));
+        }
+        header = header.child(el().grow(1.0)).child(
+            Button::new(btn_label)
+                .variant(btn_variant)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::cancel_update_job)
+                .build(k)
+                .key("btn-cancel-update"),
+        );
+        let mut card = col()
             .w_full()
             .padding(14.0)
             .gap(10.0)
             .radius(k.radius.md)
             .fill(c.layer_01)
-            .border(1.5, c.border_focus)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(format!(
-                            "İstemci Güncellemesi v{} ({} KB) — {}/{} güncel",
-                            job.version,
-                            job.package_kb,
-                            job.done_count(),
-                            job.hosts.len()
-                        ))
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base),
-                    )
-                    .child(el().grow(1.0))
-                    .child(
-                        Button::new("İşi iptal et")
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Small)
-                            .on_press(AppState::cancel_update_job)
-                            .build(k)
-                            .key("btn-cancel-update"),
-                    ),
-            )
-            .child(Progress::new(Some(job.progress_ratio())).build(k))
-            .child(host_rows)
+            .border(if finished { 1.0 } else { 1.5 }, border_color)
+            .child(header);
+        if !finished {
+            card = card.child(Progress::new(Some(job.progress_ratio())).build(k));
+        }
+        card.child(host_rows)
     } else {
         settings_card(k)
             .child(text("Öğrenci PC'leri").font(k.ty.ui_medium).color(c.text_base))
@@ -1745,7 +1767,11 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, proto_version: u16, k: &Ki
     let c = &k.c;
     let sp = SettingsPalette::for_mode(dark);
     let enroll_badge = s.enroll_open.then_some(("Açık", BadgeVariant::Accent));
-    let maint_badge = s.update_job.as_ref().map(|_| ("Aktif", BadgeVariant::Warning));
+    let maint_badge = s
+        .update_job
+        .as_ref()
+        .filter(|j| !j.is_finished())
+        .map(|_| ("Aktif", BadgeVariant::Warning));
 
     let alarm_cnt = s.alarm_ids().len();
     let alarm_badge = (alarm_cnt > 0).then_some(("Alarm", BadgeVariant::Danger));

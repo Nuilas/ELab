@@ -797,8 +797,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         && !s.is_banner_dismissed("update-banner")
     {
         has_banners = true;
-        let cancel_btn = Button::new("İptal et")
-            .variant(ButtonVariant::Danger)
+        let finished = job.is_finished();
+        let cancel_btn = Button::new(if finished { "Kapat" } else { "İptal et" })
+            .variant(if finished { ButtonVariant::Neutral } else { ButtonVariant::Danger })
             .control_size(ControlSize::Small)
             .on_press(AppState::cancel_update_job)
             .build(k)
