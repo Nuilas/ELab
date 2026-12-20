@@ -4449,6 +4449,103 @@ mod win_impl {
         });
     }
 
+    /// Places the `Öğrenci Klasörü (O)` desktop shortcut at the bottom-right corner of the
+    /// primary monitor work area via the official Windows Shell COM API (`IFolderView`).
+    /// Best-effort: silently no-ops if `O:\` is absent, Explorer is not ready, or Auto Arrange is on.
+    fn position_student_folder_shortcut_bottom_right() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::System::Com::{
+            CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize, IServiceProvider,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Shell::Common::STRRET;
+        use windows::Win32::UI::Shell::{
+            CSIDL_DESKTOP, IFolderView, IShellBrowser, IShellFolder, IShellWindows,
+            SHGDN_INFOLDER, SID_STopLevelBrowser, SVGIO_ALLVIEW, SVSI_POSITIONITEM, SWC_DESKTOP,
+            SWFO_NEEDDISPATCH, ShellWindows, StrRetToBufW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+        use windows::core::Interface;
+
+        if !std::path::Path::new(r"C:\Users\Public\Desktop\Öğrenci Klasörü (O).lnk").exists() {
+            return;
+        }
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let result: windows::core::Result<()> = (|| {
+                let mut work = RECT::default();
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )?;
+                let target_pt = POINT {
+                    x: (work.right - 96).max(work.left),
+                    y: (work.bottom - 110).max(work.top),
+                };
+
+                let shell_windows: IShellWindows =
+                    CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+                let loc = VARIANT::from(CSIDL_DESKTOP as i32);
+                let empty = VARIANT::default();
+                let mut hwnd = 0i32;
+                let disp = shell_windows.FindWindowSW(
+                    &loc,
+                    &empty,
+                    SWC_DESKTOP,
+                    &mut hwnd,
+                    SWFO_NEEDDISPATCH,
+                )?;
+                let sp: IServiceProvider = disp.cast()?;
+                let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+                let shell_view = browser.QueryActiveShellView()?;
+                let folder_view: IFolderView = shell_view.cast()?;
+                let folder: IShellFolder = folder_view.GetFolder()?;
+                let count = folder_view.ItemCount(SVGIO_ALLVIEW)?;
+                for i in 0..count {
+                    let pidl = match folder_view.Item(i) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    let mut strret = STRRET::default();
+                    let matched = if folder.GetDisplayNameOf(pidl, SHGDN_INFOLDER, &mut strret).is_ok() {
+                        let mut buf = [0u16; 260];
+                        if StrRetToBufW(&mut strret, Some(pidl), &mut buf).is_ok() {
+                            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                            let name = String::from_utf16_lossy(&buf[..len]);
+                            name.contains("Öğrenci Klasörü (O)")
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if matched {
+                        let pidls = [pidl as *const _];
+                        let _ = folder_view.SelectAndPositionItems(
+                            1,
+                            pidls.as_ptr(),
+                            Some(&target_pt),
+                            SVSI_POSITIONITEM.0 as u32,
+                        );
+                        CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+                        break;
+                    }
+                    CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+                }
+                Ok(())
+            })();
+            let _ = result;
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    }
+
     pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         unsafe {
             // Single-instance session mutex: never allow duplicate helper processes in the same session.
@@ -4465,6 +4562,11 @@ mod win_impl {
                 }
                 Err(_) => None,
             };
+            // Position the `O:\` desktop shortcut at the bottom-right once Explorer is ready.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                position_student_folder_shortcut_bottom_right();
+            });
             // Clear any leftover SAS policy from an abruptly killed previous helper session.
             set_sas_policies(false);
             // Opt into Per-Monitor V2 DPI awareness before any GetSystemMetrics / GetDC /

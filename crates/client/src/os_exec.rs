@@ -384,14 +384,39 @@ fn student_vhdx_path(store_dir: &Path) -> std::path::PathBuf {
     store_dir.join("ogrenci.vhdx")
 }
 
+/// Creates a Public Desktop shortcut to `O:\` (`Öğrenci Klasörü (O).lnk`) when `O:\` is mounted.
+/// Idempotent; uses fixed literal strings only (no user input).
+pub fn ensure_student_folder_shortcut() -> Result<(), String> {
+    if !Path::new(r"O:\").exists() {
+        return Ok(());
+    }
+    let lnk = Path::new(r"C:\Users\Public\Desktop\Öğrenci Klasörü (O).lnk");
+    if lnk.exists() {
+        return Ok(());
+    }
+    const SCRIPT: &str = r#"$ErrorActionPreference='Stop'
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut('C:\Users\Public\Desktop\Öğrenci Klasörü (O).lnk')
+$sc.TargetPath = 'O:\'
+$sc.WorkingDirectory = 'O:\'
+$sc.IconLocation = 'shell32.dll,3'
+$sc.Description = 'Öğrenci Klasörü (O:)'
+$sc.Save()"#;
+    run_ps(SCRIPT).map(|_| ())
+}
+
 /// Re-attaches the `O:` VHDX after every boot (diskpart attachments do not survive a restart).
 pub fn ensure_student_vhdx_attached(store_dir: &Path) -> Result<(), String> {
     let vhdx = student_vhdx_path(store_dir);
-    if !vhdx.exists() || Path::new(r"O:\").exists() {
+    if !vhdx.exists() {
         return Ok(());
     }
-    let body = format!("select vdisk file=\"{}\"\r\nattach vdisk\r\n", vhdx.display());
-    diskpart_script(store_dir, "attach-o.txt", &body)
+    if !Path::new(r"O:\").exists() {
+        let body = format!("select vdisk file=\"{}\"\r\nattach vdisk\r\n", vhdx.display());
+        diskpart_script(store_dir, "attach-o.txt", &body)?;
+    }
+    let _ = ensure_student_folder_shortcut();
+    Ok(())
 }
 
 /// Automated default `freeze setup` used by `ELab-Setup.exe` during student installation:
@@ -533,6 +558,7 @@ New-ItemProperty -Path $k -Name NoDrives -PropertyType DWord -Value ($cur -bor $
                 } else {
                     ensure_student_vhdx_attached(store_dir)?;
                 }
+                let _ = ensure_student_folder_shortcut();
             }
             FreezePlanStep::ApplyNoExecuteAclToOAndProgramData => {
                 apply_student_folder_acl(Path::new(r"O:\"))?;
