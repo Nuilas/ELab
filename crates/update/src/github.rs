@@ -6,8 +6,6 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-/// The only repository the updater ever queries.
-pub const REPO: &str = "Nuilas/ELab";
 /// `GET` this (newest first, includes pre-releases); the channel filters locally.
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Nuilas/ELab/releases?per_page=20";
 /// Asset downloads must come from GitHub (they redirect to its CDN, which WinHTTP follows).
@@ -84,10 +82,6 @@ pub struct ReleaseChoice {
 
 pub fn server_asset_name(version: &str) -> String {
     format!("ELab-{version}.epkg")
-}
-
-pub fn client_asset_name(version: &str) -> String {
-    format!("ELab-Client-{version}.epkg")
 }
 
 pub fn parse_releases(json: &[u8]) -> Result<Vec<GhRelease>, String> {

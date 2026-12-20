@@ -888,7 +888,6 @@ version = "0.1.0-beta.3"
 dependencies = [
  "clap",
  "elab-proto",
- "serde",
  "serde_json",
 ]
 
