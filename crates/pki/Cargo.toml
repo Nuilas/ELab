@@ -1,0 +1,22 @@
+[package]
+name = "elab-pki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+elab-proto = { path = "../proto" }
+rcgen.workspace = true
+spake2.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true

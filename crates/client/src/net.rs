@@ -1,0 +1,1927 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Live client networking:
+//! - UDP `7444` discovery (enrollment listing & pinned-CA server lookup)
+//! - TLS 1.3 ALPN `elab-enroll` channel-bound SPAKE2 -> CSR -> CA pin
+//! - TLS 1.3 ALPN `elab-v1` mTLS persistent session with 1..30s exponential backoff,
+//!   15s telemetry (`Ping`, `FgApp`, `FreezeState`), and `Cmd` dispatch to OS & UI helper.
+
+#![forbid(unsafe_code)]
+
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use elab_pki::tls::{
+    build_client_enroll_config, build_client_mtls_config, cert_channel_binding_sha256,
+};
+use elab_pki::{SpakeSide, generate_client_csr, pem_cert_sha256_hex};
+use elab_proto::messages::{
+    ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
+    FreezeStateEvent, FxFileMeta, FxGetHeader, FxManifestHeader, FxPutHeader, HelloMsg, PingMsg,
+    RestrictEventMsg, ShowStartMsg,
+};
+use elab_proto::validate::ensure_not_system_folder;
+use elab_proto::{
+    Frame, FrameKind, MAX_ENROLL_FRAME_BYTES, MAX_SESSION_FRAME_BYTES, PORT_DISCOVER_UDP,
+    PORT_TLS_TCP, PROTOCOL_VERSION, decode_frame, encode_frame,
+};
+use elab_update::{
+    Component, MAX_PACKAGE_BYTES, UpdateManifest, check_upgrade_version, embedded_release_pubkey,
+};
+use sha2::{Digest, Sha256};
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{Mutex, mpsc};
+use tokio_rustls::TlsConnector;
+use zeroize::Zeroize;
+
+use crate::os_exec;
+use crate::reconnect_backoff_secs;
+use crate::state::{ClientConfig, ClientStore, PipeCommand};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EnrollClientStep1 {
+    lab_name: String,
+    spake_msg_b64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EnrollServerStep1 {
+    spake_msg_b64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EnrollClientStep2 {
+    key_confirm_hex: String,
+    csr_pem: String,
+    hostname: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnrolledCredentials {
+    pub host_id: String,
+    pub ca_cert_pem: String,
+    pub client_cert_pem: String,
+    pub client_key_pem: String,
+    pub serial_hex: String,
+    pub ca_sha256: String,
+    pub uninstall_secret: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EnrollServerStep2 {
+    key_confirm_hex: String,
+    host_id: String,
+    ca_cert_pem: String,
+    client_cert_pem: String,
+    serial_hex: String,
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    max_frame_bytes: usize,
+) -> std::io::Result<Frame> {
+    let mut len_buf = [0u8; 4];
+    rd.read_exact(&mut len_buf).await?;
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if body_len > max_frame_bytes || body_len < 3 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame out of bounds: {body_len}"),
+        ));
+    }
+    let mut raw = vec![0u8; 4 + body_len];
+    raw[..4].copy_from_slice(&len_buf);
+    rd.read_exact(&mut raw[4..]).await?;
+    decode_frame(&raw, max_frame_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    frame: &Frame,
+    max_frame_bytes: usize,
+) -> std::io::Result<()> {
+    let bytes = encode_frame(frame, max_frame_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    wr.write_all(&bytes).await?;
+    wr.flush().await
+}
+
+/// Discovers open-enrollment labs or our pinned-CA teacher server on UDP `7444`.
+pub async fn discover_servers(query: DiscoverQuery, wait: Duration) -> std::io::Result<Vec<(SocketAddr, DiscoverReply)>> {
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+    sock.set_broadcast(true)?;
+    let bytes = serde_json::to_vec(&query).map_err(std::io::Error::other)?;
+    sock.send_to(&bytes, SocketAddrV4::new(Ipv4Addr::BROADCAST, PORT_DISCOVER_UDP))
+        .await?;
+
+    let mut found = Vec::new();
+    let mut buf = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, peer))) => {
+                if let Ok(rep) = serde_json::from_slice::<DiscoverReply>(&buf[..n]) {
+                    found.push((peer, rep));
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(found)
+}
+
+/// Runs channel-bound SPAKE2 enrollment over TLS 1.3 ALPN `elab-enroll`.
+pub async fn enroll_over_stream<IO>(
+    stream: IO,
+    server_sni: &str,
+    lab_name: &str,
+    code: &str,
+    hostname: &str,
+) -> Result<EnrolledCredentials, String>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let cfg = build_client_enroll_config().map_err(|e| e.to_string())?;
+    let sni = ServerName::try_from(server_sni.to_owned())
+        .unwrap_or_else(|_| ServerName::try_from("localhost").unwrap());
+    let mut tls = TlsConnector::from(cfg)
+        .connect(sni, stream)
+        .await
+        .map_err(|e| format!("TLS kayıt el sıkışması başarısız: {e}"))?;
+
+    let peer_der = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| "sunucu sertifikası alınamadı".to_owned())?
+        .as_ref()
+        .to_vec();
+    let binding = cert_channel_binding_sha256(&peer_der);
+
+    let spake = SpakeSide::start_client(code, lab_name, &binding);
+    let step1 = Frame {
+        kind: FrameKind::Enroll,
+        header_json: serde_json::to_string(&EnrollClientStep1 {
+            lab_name: lab_name.to_owned(),
+            spake_msg_b64: B64.encode(&spake.outbound_msg),
+        })
+        .map_err(|e| e.to_string())?,
+        payload: Vec::new(),
+    };
+    write_frame(&mut tls, &step1, MAX_ENROLL_FRAME_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let f1 = read_frame(&mut tls, MAX_ENROLL_FRAME_BYTES)
+        .await
+        .map_err(|e| format!("kayıt yanıtı alınamadı: {e}"))?;
+    let srv1: EnrollServerStep1 = serde_json::from_str(&f1.header_json).map_err(|e| e.to_string())?;
+    let peer_spake = B64
+        .decode(srv1.spake_msg_b64.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let shared = spake.finish(&peer_spake).map_err(|e| e.to_string())?;
+
+    // The client proves the code first; the server only answers with its own confirmation
+    // (and the certificate) after that check, so wrong guesses are always counted server-side.
+    let cli_confirm = elab_pki::enroll_confirm_hex(&shared, false);
+    let (csr_pem, client_key_pem) = generate_client_csr(hostname).map_err(|e| e.to_string())?;
+    let step2 = Frame {
+        kind: FrameKind::Enroll,
+        header_json: serde_json::to_string(&EnrollClientStep2 {
+            key_confirm_hex: cli_confirm,
+            csr_pem,
+            hostname: hostname.to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+        payload: Vec::new(),
+    };
+    write_frame(&mut tls, &step2, MAX_ENROLL_FRAME_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let f2 = read_frame(&mut tls, MAX_ENROLL_FRAME_BYTES)
+        .await
+        .map_err(|_| "kayıt reddedildi: kod yanlış, süresi dolmuş veya kayıt modu kapalı".to_owned())?;
+    let srv2: EnrollServerStep2 = serde_json::from_str(&f2.header_json).map_err(|e| e.to_string())?;
+    let expected_srv = elab_pki::enroll_confirm_hex(&shared, true);
+    if !elab_pki::constant_time_eq(srv2.key_confirm_hex.as_bytes(), expected_srv.as_bytes()) {
+        return Err("sunucu kimliği doğrulanamadı (MITM şüphesi) — sertifika kaydedilmedi".into());
+    }
+    let ca_sha256 = pem_cert_sha256_hex(&srv2.ca_cert_pem).map_err(|e| e.to_string())?;
+
+    Ok(EnrolledCredentials {
+        host_id: srv2.host_id,
+        ca_cert_pem: srv2.ca_cert_pem,
+        client_cert_pem: srv2.client_cert_pem,
+        client_key_pem,
+        serial_hex: srv2.serial_hex,
+        ca_sha256,
+        uninstall_secret: elab_pki::derive_uninstall_secret_hex(&shared),
+    })
+}
+
+/// Discovers the teacher PC for `lab_name` (or connects to `explicit_server`), runs SPAKE2,
+/// and persists pinned CA + client certificate/key to `%ProgramData%\ELabIstemci\`.
+pub async fn enroll_and_save(
+    store: &ClientStore,
+    lab_name: &str,
+    code: &str,
+    explicit_server: Option<&str>,
+) -> Result<ClientConfig, String> {
+    let target_addr: SocketAddr = if let Some(s) = explicit_server {
+        if s.contains(':') {
+            s.parse().map_err(|e| format!("geçersiz sunucu adresi: {e}"))?
+        } else {
+            format!("{s}:{PORT_TLS_TCP}")
+                .parse()
+                .map_err(|e| format!("geçersiz sunucu IP: {e}"))?
+        }
+    } else {
+        let found = discover_servers(DiscoverQuery::EnrollOpen, Duration::from_secs(3))
+            .await
+            .map_err(|e| format!("UDP keşif hatası: {e}"))?;
+        let (peer, rep) = found
+            .into_iter()
+            .find(|(_, r)| r.enroll_open && r.lab_name.eq_ignore_ascii_case(lab_name))
+            .ok_or_else(|| format!("'{lab_name}' laboratuvarı ağda açık kayıt modunda bulunamadı"))?;
+        SocketAddr::new(peer.ip(), rep.tls_port)
+    };
+
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "OGRENCI-PC".into());
+    let tcp = TcpStream::connect(target_addr)
+        .await
+        .map_err(|e| format!("sunucuya bağlanılamadı ({target_addr}): {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let creds = tokio::time::timeout(
+        Duration::from_secs(60),
+        enroll_over_stream(tcp, "localhost", lab_name, code, &hostname),
+    )
+    .await
+    .map_err(|_| "kayıt zaman aşımına uğradı".to_owned())??;
+    store
+        .save_certs(&creds.ca_cert_pem, &creds.client_cert_pem, &creds.client_key_pem)
+        .map_err(|e| format!("sertifikalar kaydedilemedi: {e}"))?;
+
+    let cfg = ClientConfig {
+        lab_name: lab_name.to_owned(),
+        room: lab_name.to_owned(),
+        host_id: creds.host_id,
+        ca_sha256: creds.ca_sha256,
+        serial_hex: creds.serial_hex,
+        server_hint: Some(target_addr.ip().to_string()),
+        uninstall_secret: creds.uninstall_secret,
+        ..ClientConfig::default()
+    };
+    store.save_config(&cfg).map_err(|e| format!("yapılandırma kaydedilemedi: {e}"))?;
+    Ok(cfg)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestrictionFlag {
+    Usb,
+    Internet,
+    Sites,
+}
+
+/// Persisted restriction flags whose OS effect must follow `ClientAction::Config`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestrictionState {
+    usb_blocked: bool,
+    internet_blocked: bool,
+    sites_enabled: bool,
+}
+
+/// Pure diff between the previously persisted flags and the incoming `Config` snapshot.
+fn restriction_diff(old: RestrictionState, new: RestrictionState) -> Vec<RestrictionFlag> {
+    let mut changed = Vec::with_capacity(3);
+    if old.usb_blocked != new.usb_blocked {
+        changed.push(RestrictionFlag::Usb);
+    }
+    if old.internet_blocked != new.internet_blocked {
+        changed.push(RestrictionFlag::Internet);
+    }
+    if old.sites_enabled != new.sites_enabled {
+        changed.push(RestrictionFlag::Sites);
+    }
+    changed
+}
+
+/// Dispatches an incoming `CommandMsg` from the teacher server to local OS/UI executors.
+pub fn execute_command(
+    store: &ClientStore,
+    cfg: &mut ClientConfig,
+    cmd: CommandMsg,
+    ui_pipe: &crate::win::UiPipeHandle,
+) -> CommandResultMsg {
+    let outcome: Result<String, String> = match cmd.action {
+        ClientAction::Lock { text } => {
+            ui_pipe.send(&PipeCommand::Lock { text });
+            Ok("kilitlendi".into())
+        }
+        ClientAction::Unlock => {
+            ui_pipe.send(&PipeCommand::Unlock);
+            Ok("kilit açıldı".into())
+        }
+        ClientAction::Message { text, timeout_s } => {
+            ui_pipe.send(&PipeCommand::ShowMessage { text, timeout_s });
+            Ok("mesaj gösterildi".into())
+        }
+        ClientAction::Screenshot => {
+            ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 1920 });
+            Ok("ekran görüntüsü istendi".into())
+        }
+        ClientAction::Stream { .. } => Ok("akış ayarı alındı".into()),
+        ClientAction::Power { kind } => crate::win::initiate_forced_power(kind).map(|()| "güç komutu uygulandı".into()),
+        ClientAction::WolRelay { .. } => Ok("wol yönlendirildi".into()),
+        ClientAction::FreezeSetup { volumes, folder_size_mb } => {
+            os_exec::execute_freeze_setup(&volumes, folder_size_mb, &store.dir)
+        }
+        ClientAction::FreezeSet { enabled, reboot } => {
+            os_exec::set_uwf_enabled(enabled, reboot).and_then(|()| {
+                cfg.freeze_intent_next = Some(enabled);
+                store
+                    .save_config(cfg)
+                    .map_err(|e| format!("UWF güncellendi fakat yapılandırma kaydedilemedi: {e}"))?;
+                Ok("UWF güncellendi".into())
+            })
+        }
+        ClientAction::FreezeVolumes { volumes } => os_exec::apply_uwf_volumes(&volumes),
+        ClientAction::FreezeServicing => {
+            // Servicing re-enables the filter itself afterwards; don't flag that as unauthorized.
+            cfg.freeze_intent_next = None;
+            let _ = store.save_config(cfg);
+            os_exec::run_uwf_servicing().map(|()| "bakım modu başlatıldı".into())
+        }
+        ClientAction::FreezeCommit { path, reg_key } => {
+            os_exec::commit_uwf_target(path.as_deref(), reg_key.as_deref()).map(|()| "kalıcı kaydedildi".into())
+        }
+        ClientAction::FreezeExclude { add, path } => os_exec::apply_uwf_exclusion(add, &path),
+        ClientAction::FreezeTeardown => {
+            let msg = os_exec::execute_freeze_teardown(store);
+            if let Ok(ref ok_msg) = msg {
+                cfg.freeze_intent_next = Some(false);
+                cfg.usb_blocked = false;
+                cfg.internet_blocked = false;
+                cfg.sites_enabled = false;
+                if let Err(e) = store.save_config(cfg) {
+                    return CommandResultMsg {
+                        request_id: cmd.request_id,
+                        ok: false,
+                        message: format!("{ok_msg} fakat yapılandırma kaydedilemedi: {e}"),
+                    };
+                }
+            }
+            msg
+        }
+        ClientAction::FolderClear => os_exec::clear_student_folder().map(|()| "O: temizlendi".into()),
+        ClientAction::UsbSet { blocked } => {
+            os_exec::set_usb_storage_blocked(blocked).and_then(|()| {
+                cfg.usb_blocked = blocked;
+                store.save_config(cfg).map_err(|e| format!("yapılandırma kaydedilemedi: {e}"))?;
+                Ok("USB politikası uygulandı".into())
+            })
+        }
+        ClientAction::InternetSet { blocked, teacher_ip, proxy_addr } => {
+            let res = if blocked {
+                os_exec::apply_wan_block_rules(&teacher_ip, proxy_addr.as_deref())
+            } else {
+                os_exec::remove_wan_block_rules()
+            };
+            res.and_then(|()| {
+                cfg.internet_blocked = blocked;
+                cfg.teacher_ip = teacher_ip.clone();
+                cfg.proxy_addr = proxy_addr.clone();
+                store.save_config(cfg).map_err(|e| format!("yapılandırma kaydedilemedi: {e}"))?;
+                Ok(if blocked { "WAN engellendi".into() } else { "internet açıldı".into() })
+            })
+        }
+        ClientAction::SitesSet { enabled, version, domains } => {
+            os_exec::apply_blocked_sites(store, enabled, &domains).and_then(|()| {
+                cfg.sites_enabled = enabled;
+                cfg.sites_version = version;
+                cfg.blocked_sites = domains.clone();
+                store.save_config(cfg).map_err(|e| format!("yapılandırma kaydedilemedi: {e}"))?;
+                Ok("site engeli uygulandı".into())
+            })
+        }
+        ClientAction::SitesCheck => {
+            let clean = os_exec::verify_and_restore_hosts_if_tampered(store, cfg);
+            Ok(if clean { "hosts temiz".into() } else { "hosts geri yüklendi".into() })
+        }
+        ClientAction::Update { version, .. } => {
+            // Handled in the session reader (it must arm the receiver before `UpdateData`
+            // arrives); reaching this arm means the command came through another path.
+            Err(format!("güncelleme {version}: paket akışı olmadan uygulanamaz; sistem değiştirilmedi"))
+        }
+        ClientAction::Uninstall { restore } => {
+            os_exec::uninstall_cleanup(store, restore).map(|()| "kaldırma uygulandı".into())
+        }
+        ClientAction::Config {
+            emergency_hotkey,
+            emergency_hash,
+            unlock_on_disconnect,
+            usb_blocked,
+            internet_blocked,
+            sites_enabled,
+            sites_version,
+        } => {
+            let old_state = RestrictionState {
+                usb_blocked: cfg.usb_blocked,
+                internet_blocked: cfg.internet_blocked,
+                sites_enabled: cfg.sites_enabled,
+            };
+            let new_state = RestrictionState {
+                usb_blocked,
+                internet_blocked,
+                sites_enabled,
+            };
+            let changes = restriction_diff(old_state, new_state);
+            let meta_changed = cfg.emergency_hotkey != emergency_hotkey
+                || cfg.emergency_hash != emergency_hash
+                || cfg.unlock_on_disconnect != unlock_on_disconnect
+                || cfg.sites_version != sites_version;
+            cfg.emergency_hotkey = emergency_hotkey;
+            cfg.emergency_hash = emergency_hash;
+            cfg.unlock_on_disconnect = unlock_on_disconnect;
+            cfg.sites_version = sites_version;
+            let mut failures: Vec<String> = Vec::new();
+            let mut applied = false;
+            for change in changes {
+                match change {
+                    RestrictionFlag::Usb => {
+                        match os_exec::set_usb_storage_blocked(usb_blocked) {
+                            Ok(()) => {
+                                cfg.usb_blocked = usb_blocked;
+                                applied = true;
+                            }
+                            Err(e) => failures.push(format!("USB kısıtı uygulanamadı: {e}")),
+                        }
+                    }
+                    RestrictionFlag::Internet => {
+                        let result = if internet_blocked {
+                            let resolved_ip = if !cfg.teacher_ip.trim().is_empty() {
+                                cfg.teacher_ip.trim().to_owned()
+                            } else {
+                                cfg.server_hint.as_deref().unwrap_or("").trim().to_owned()
+                            };
+                            if resolved_ip.is_empty() {
+                                Err("öğretmen IP adresi yok".to_owned())
+                            } else {
+                                if cfg.teacher_ip.trim().is_empty() {
+                                    cfg.teacher_ip = resolved_ip.clone();
+                                }
+                                os_exec::apply_wan_block_rules(&resolved_ip, cfg.proxy_addr.as_deref())
+                            }
+                        } else {
+                            os_exec::remove_wan_block_rules()
+                        };
+                        match result {
+                            Ok(()) => {
+                                cfg.internet_blocked = internet_blocked;
+                                applied = true;
+                            }
+                            Err(e) => failures.push(format!("internet kısıtı uygulanamadı: {e}")),
+                        }
+                    }
+                    RestrictionFlag::Sites => {
+                        let result = if sites_enabled {
+                            os_exec::apply_blocked_sites(store, true, &cfg.blocked_sites)
+                        } else {
+                            os_exec::apply_blocked_sites(store, false, &[])
+                        };
+                        match result {
+                            Ok(()) => {
+                                cfg.sites_enabled = sites_enabled;
+                                applied = true;
+                            }
+                            Err(e) => failures.push(format!("site kısıtı uygulanamadı: {e}")),
+                        }
+                    }
+                }
+            }
+            if (meta_changed || applied)
+                && let Err(e) = store.save_config(cfg)
+            {
+                failures.push(format!("yapılandırma kaydedilemedi: {e}"));
+            }
+            if failures.is_empty() {
+                Ok("yapılandırma uygulandı".into())
+            } else {
+                Err(failures.join("; "))
+            }
+        }
+    };
+
+    match outcome {
+        Ok(message) => CommandResultMsg { request_id: cmd.request_id, ok: true, message },
+        Err(message) => CommandResultMsg { request_id: cmd.request_id, ok: false, message },
+    }
+}
+
+const UPDATE_RX_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Deserialize)]
+struct UpdateDataHeader {
+    request_id: String,
+    offset: u64,
+}
+
+struct ActiveUpdateRx {
+    request_id: String,
+    manifest: UpdateManifest,
+    total_bytes: u64,
+    woken_by_wol: bool,
+    received: u64,
+    staging_path: PathBuf,
+    started_at: Instant,
+}
+
+impl ActiveUpdateRx {
+    fn cleanup(&self) {
+        let _ = std::fs::remove_file(&self.staging_path);
+    }
+}
+
+// Mirrors the fields of `ClientAction::Update` one-to-one; a wrapper struct would only rename them.
+#[allow(clippy::too_many_arguments)]
+fn begin_update_rx(
+    store: &ClientStore,
+    request_id: String,
+    version: String,
+    sha256: String,
+    signature: String,
+    total_bytes: u64,
+    woken_by_wol: bool,
+    requires_unfreeze: bool,
+) -> Result<ActiveUpdateRx, String> {
+    // Fail closed before writing a single byte if this build has no embedded key,
+    // if the declared size is out of bounds, or if the target version is not newer.
+    let _ = embedded_release_pubkey().map_err(|e| format!("güncelleme kapalı: {e}"))?;
+    if total_bytes == 0 || total_bytes > MAX_PACKAGE_BYTES as u64 {
+        return Err(format!("geçersiz güncelleme paketi boyutu: {total_bytes}"));
+    }
+    check_upgrade_version(env!("CARGO_PKG_VERSION"), &version)
+        .map_err(|e| format!("sürüm reddedildi: {e}"))?;
+
+    std::fs::create_dir_all(&store.dir).map_err(|e| format!("dizin açılamadı: {e}"))?;
+    let staging_path = store.dir.join("update-staging.bin");
+    std::fs::write(&staging_path, []).map_err(|e| format!("geçici dosya açılamadı: {e}"))?;
+
+    Ok(ActiveUpdateRx {
+        request_id,
+        manifest: UpdateManifest {
+            component: Component::Client,
+            version,
+            sha256_hex: sha256,
+            sig_hex: signature,
+            requires_unfreeze,
+        },
+        total_bytes,
+        woken_by_wol,
+        received: 0,
+        staging_path,
+        started_at: Instant::now(),
+    })
+}
+
+fn append_update_chunk(rx: &mut ActiveUpdateRx, offset: u64, payload: &[u8]) -> Result<bool, String> {
+    if rx.started_at.elapsed() > UPDATE_RX_TIMEOUT {
+        rx.cleanup();
+        return Err("güncelleme paket alımı zaman aşımına uğradı".into());
+    }
+    if offset != rx.received {
+        rx.cleanup();
+        return Err(format!("sıra dışı güncelleme parçası (beklenen {}, gelen {offset})", rx.received));
+    }
+    let next = rx
+        .received
+        .checked_add(payload.len() as u64)
+        .ok_or_else(|| "boyut taşması".to_owned())?;
+    if next > rx.total_bytes {
+        rx.cleanup();
+        return Err("güncelleme paketi bildirilen boyutu aştı".into());
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rx.staging_path)
+        .map_err(|e| {
+            rx.cleanup();
+            format!("geçici dosya yazılamadı: {e}")
+        })?;
+    f.write_all(payload).map_err(|e| {
+        rx.cleanup();
+        format!("güncelleme parçası yazılamadı: {e}")
+    })?;
+    rx.received = next;
+    Ok(rx.received == rx.total_bytes)
+}
+
+fn finalize_and_trigger_update(store: &ClientStore, rx: ActiveUpdateRx) -> Result<String, String> {
+    let bytes = std::fs::read(&rx.staging_path).map_err(|e| {
+        rx.cleanup();
+        format!("geçici paket okunamadı: {e}")
+    })?;
+    rx.cleanup();
+    if bytes.len() as u64 != rx.total_bytes {
+        return Err("eksik güncelleme paketi".into());
+    }
+
+    // Re-verifies locally, writes `pending.epkg` + `update.json`, then either reboots with
+    // UWF off or spawns a detached `update-apply` (plan.md §8.1). Never run `update-apply`
+    // synchronously here: it stops this very service.
+    crate::update_flow::start_update(store, &rx.manifest, &bytes, rx.woken_by_wol)
+}
+
+fn frame_of<T: Serialize>(kind: FrameKind, msg: &T) -> Frame {
+    Frame { kind, header_json: serde_json::to_string(msg).unwrap_or_default(), payload: Vec::new() }
+}
+
+/// One telemetry round (all blocking OS queries): Ping, FgApp, Thumb, FreezeState and the
+/// tamper watchdogs. Runs on a blocking thread so it can never stall command handling.
+/// Deduplicates consecutive identical thumbnails within a session to avoid idle LAN traffic.
+fn collect_telemetry(
+    store: &ClientStore,
+    cfg: &ClientConfig,
+    ui_pipe: &crate::win::UiPipeHandle,
+    last_thumb_hash: &mut Option<[u8; 32]>,
+) -> Vec<Frame> {
+    let mut out = Vec::new();
+    let (service_ram_mb, helper_ram_mb, cpu_percent) =
+        crate::win::sample_process_metrics(ui_pipe.expected_helper_pid());
+    let cur = os_exec::query_freeze_summary(cfg.freeze_intent_next);
+    out.push(frame_of(
+        FrameKind::Ping,
+        &PingMsg {
+            service_ram_mb,
+            helper_ram_mb,
+            cpu_percent,
+            overlay_used_mb: cur.overlay_used_mb,
+        },
+    ));
+
+    ui_pipe.send(&PipeCommand::GetForegroundApp);
+    ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 480 });
+    let fg_name = ui_pipe.latest_fg_app().unwrap_or_else(crate::win::query_foreground_app_name);
+    out.push(frame_of(FrameKind::FgApp, &FgAppMsg { display_name: fg_name, has_icon_png: false }));
+    if let Some(jpg) = ui_pipe.take_thumb_jpeg() {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&jpg));
+        if *last_thumb_hash != Some(digest) {
+            *last_thumb_hash = Some(digest);
+            out.push(Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: jpg });
+        }
+    }
+
+    out.push(frame_of(
+        FrameKind::FreezeState,
+        &FreezeStateEvent {
+            current_enabled: cur.current_enabled,
+            next_enabled: cur.next_enabled,
+            protected_volumes: cur.protected_volumes,
+            authorized: cur.authorized,
+            persistent_overlay: false,
+            canary: cur.canary,
+        },
+    ));
+
+    let _ = os_exec::verify_and_restore_hosts_if_tampered(store, cfg);
+    if !os_exec::verify_and_restore_usb_if_tampered(cfg) {
+        out.push(frame_of(FrameKind::RestrictEvent, &RestrictEventMsg::UsbTamperRestored));
+    }
+    if !os_exec::verify_and_restore_wfp_if_tampered(cfg) {
+        out.push(frame_of(FrameKind::RestrictEvent, &RestrictEventMsg::InternetTamperRestored));
+    }
+    out
+}
+
+/// Processes a local Emergency Panel request inside Session 0 service (works fully offline).
+/// Verifies Argon2id hash, enforces persistent exponential lockout (5 wrong -> 5m -> 10m -> ...),
+/// zeroizes password memory, and executes unlock / restriction removal only after authentication.
+pub fn handle_emergency_request(
+    store: &ClientStore,
+    cfg: &mut ClientConfig,
+    ui_pipe: &crate::win::UiPipeHandle,
+    mut password: String,
+    action: &str,
+    now_unix: i64,
+) -> (bool, String) {
+    if cfg.emergency_hash.trim().is_empty() {
+        password.zeroize();
+        let msg = "Acil durum parolası tanımlı değil.".to_owned();
+        ui_pipe.send(&PipeCommand::EmergencyResult { ok: false, message: msg.clone() });
+        return (false, msg);
+    }
+
+    if cfg.emergency_lockout.is_locked(now_unix) {
+        password.zeroize();
+        let rem_secs = cfg.emergency_lockout.locked_until_unix.saturating_sub(now_unix);
+        let rem_mins = (rem_secs + 59) / 60;
+        let msg = format!("Çok fazla hatalı deneme: {rem_mins} dk sonra tekrar deneyin.");
+        ui_pipe.send(&PipeCommand::EmergencyResult { ok: false, message: msg.clone() });
+        return (false, msg);
+    }
+
+    let valid = elab_pki::verify_emergency_password(&password, &cfg.emergency_hash);
+    password.zeroize();
+
+    if !valid {
+        let locked_now = cfg.emergency_lockout.record_failure(now_unix);
+        let _ = store.save_config(cfg);
+        let msg = if locked_now {
+            let rem_mins = (cfg.emergency_lockout.locked_until_unix.saturating_sub(now_unix) + 59) / 60;
+            format!("5 hatalı deneme: Acil panel {rem_mins} dk kilitlendi.")
+        } else {
+            let left = 5u32.saturating_sub(cfg.emergency_lockout.consecutive_failures);
+            format!("Parola yanlış (kalan deneme: {left}).")
+        };
+        ui_pipe.send(&PipeCommand::EmergencyResult { ok: false, message: msg.clone() });
+        return (false, msg);
+    }
+
+    cfg.emergency_lockout.record_success();
+    ui_pipe.send(&PipeCommand::Unlock);
+
+    let msg = match action {
+        "unlock_and_unblock" => {
+            cfg.usb_blocked = false;
+            cfg.internet_blocked = false;
+            cfg.sites_enabled = false;
+            let _ = store.save_config(cfg);
+            let _ = os_exec::set_usb_storage_blocked(false);
+            let _ = os_exec::remove_wan_block_rules();
+            let _ = os_exec::restore_original_hosts(store);
+            "Kilit, USB, internet ve site kısıtlamaları kaldırıldı.".to_owned()
+        }
+        _ => {
+            let _ = store.save_config(cfg);
+            "Ekran kilidi açıldı.".to_owned()
+        }
+    };
+    ui_pipe.send(&PipeCommand::EmergencyResult { ok: true, message: msg.clone() });
+    (true, msg)
+}
+
+/// Persistent student mTLS service loop (only executed inside `elab-client.exe service` at school).
+///
+/// Structure per session (cancel-safe, never blocks on OS work):
+/// - reader task: owns the read half, forwards frames to `in_rx`
+/// - command worker: executes `Cmd` frames one at a time on a blocking thread
+/// - telemetry task: 15 s round on a blocking thread
+/// - main loop: the only writer; forwards `out_rx` frames and handles inbound frames
+pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::UiPipeHandle>) {
+    // Safety net: recover Winlogon\Shell if a prior update crashed or timed out >10 min
+    os_exec::check_and_rollback_stale_update(&store, chrono::Utc::now().timestamp());
+    {
+        let st = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            os_exec::canary_boot_check();
+            let _ = os_exec::ensure_student_vhdx_attached(&st.dir);
+        })
+        .await;
+    }
+
+    let cfg = Arc::new(Mutex::new(store.load_config().unwrap_or_default()));
+    {
+        let st = store.clone();
+        let initial_cfg = cfg.lock().await.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            os_exec::reapply_persisted_restrictions(&st, &initial_cfg);
+        })
+        .await;
+    }
+
+    // Independent offline-capable Emergency Panel watcher (runs even while disconnected from server)
+    {
+        let (emg_store, emg_cfg, emg_pipe) = (store.clone(), cfg.clone(), ui_pipe.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(150));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let reqs = emg_pipe.drain_emergency_requests();
+                for (password, action) in reqs {
+                    let snapshot = emg_cfg.lock().await.clone();
+                    let (st, ui) = (emg_store.clone(), emg_pipe.clone());
+                    let joined = tokio::task::spawn_blocking(move || {
+                        let mut c = snapshot;
+                        let now = chrono::Utc::now().timestamp();
+                        let _ = handle_emergency_request(&st, &mut c, &ui, password, &action, now);
+                        c
+                    })
+                    .await;
+                    if let Ok(updated) = joined {
+                        let mut g = emg_cfg.lock().await;
+                        g.emergency_lockout = updated.emergency_lockout;
+                        g.usb_blocked = updated.usb_blocked;
+                        g.internet_blocked = updated.internet_blocked;
+                        g.sites_enabled = updated.sites_enabled;
+                    }
+                }
+            }
+        });
+    }
+
+    let mut attempt = 0u32;
+
+    while !crate::win::is_service_stopping() {
+        let (ca_sha256, server_hint) = {
+            let c = cfg.lock().await;
+            (c.ca_sha256.clone(), c.server_hint.clone())
+        };
+
+        let Ok((ca_pem, crt_pem, key_pem)) = store.load_certs() else {
+            sleep_unless_stopping(Duration::from_secs(5)).await;
+            continue;
+        };
+        let Ok(tls_cfg) = build_client_mtls_config(&ca_pem, &crt_pem, &key_pem) else {
+            sleep_unless_stopping(Duration::from_secs(10)).await;
+            continue;
+        };
+
+        // Resolve teacher server via UDP 7444 pinned-CA lookup, trying all unique candidates
+        // before falling back to last known IP (prevents spoofed UDP reply DoS).
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        if let Ok(list) = discover_servers(
+            DiscoverQuery::ByCaHash { ca_sha256: ca_sha256.clone() },
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            for (peer, rep) in list {
+                let sa = SocketAddr::new(peer.ip(), rep.tls_port);
+                if !candidates.contains(&sa) {
+                    candidates.push(sa);
+                }
+            }
+        }
+        if let Some(hint_addr) = server_hint
+            .as_deref()
+            .and_then(|ip| format!("{ip}:{PORT_TLS_TCP}").parse::<SocketAddr>().ok())
+            && !candidates.contains(&hint_addr)
+        {
+            candidates.push(hint_addr);
+        }
+
+        if candidates.is_empty() {
+            sleep_unless_stopping(Duration::from_secs(reconnect_backoff_secs(attempt))).await;
+            attempt = attempt.saturating_add(1);
+            continue;
+        }
+
+        for addr in candidates {
+            if crate::win::is_service_stopping() {
+                break;
+            }
+            let Ok(Ok(tcp)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await else {
+                continue;
+            };
+            let _ = tcp.set_nodelay(true);
+            let local_ip = tcp.local_addr().ok().map(|a| a.ip());
+            let sni = ServerName::try_from("localhost").unwrap();
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(10), TlsConnector::from(tls_cfg.clone()).connect(sni, tcp))
+                    .await
+            else {
+                continue;
+            };
+            attempt = 0;
+            {
+                let mut c = cfg.lock().await;
+                c.server_hint = Some(addr.ip().to_string());
+                let _ = store.save_config(&c);
+            }
+            run_session(tls, local_ip, &store, &cfg, &ui_pipe).await;
+
+            // Connection dropped: optionally auto-unlock student PC (plan.md §6)
+            if !crate::win::is_service_stopping() && cfg.lock().await.unlock_on_disconnect {
+                ui_pipe.send(&PipeCommand::Unlock);
+            }
+            break;
+        }
+
+        if crate::win::is_service_stopping() {
+            break;
+        }
+        sleep_unless_stopping(Duration::from_secs(reconnect_backoff_secs(attempt))).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+async fn sleep_unless_stopping(total: Duration) {
+    let deadline = tokio::time::Instant::now() + total;
+    while !crate::win::is_service_stopping() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(250))).await;
+    }
+}
+
+async fn run_session<IO>(
+    tls: IO,
+    local_ip: Option<std::net::IpAddr>,
+    store: &Arc<ClientStore>,
+    cfg: &Arc<Mutex<ClientConfig>>,
+    ui_pipe: &Arc<crate::win::UiPipeHandle>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(tls);
+
+    let inv = tokio::task::spawn_blocking(move || os_exec::detect_hello_inventory(local_ip))
+        .await
+        .unwrap_or_default();
+    let intent = cfg.lock().await.freeze_intent_next;
+    let freeze = tokio::task::spawn_blocking(move || os_exec::query_freeze_summary(intent))
+        .await
+        .unwrap_or_default();
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "OGRENCI-PC".into());
+    let account = inv.user.rsplit('\\').next().unwrap_or_default().to_owned();
+    let mb = |b: i64| u32::try_from(b.max(0) / (1024 * 1024)).unwrap_or(u32::MAX);
+    let hello = HelloMsg {
+        protocol_version: PROTOCOL_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        hostname,
+        account_name: account,
+        os_version: inv.os_version(),
+        os_edition: inv.edition.clone(),
+        os_build: inv.build,
+        is_win10: inv.is_win10(),
+        room: cfg.lock().await.room.clone(),
+        locked: ui_pipe.is_locked(),
+        mac: inv.mac.clone(),
+        ip: local_ip.map(|i| i.to_string()).unwrap_or_default(),
+        netmask: inv.netmask(),
+        freeze,
+        folder_used_mb: mb(inv.o_total - inv.o_free),
+        folder_total_mb: mb(inv.o_total),
+    };
+    if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
+        return;
+    }
+
+    let (in_tx, mut in_rx) = mpsc::channel::<std::io::Result<Frame>>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(64);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<CommandMsg>(32);
+
+    let reader = tokio::spawn(async move {
+        loop {
+            let r = read_frame(&mut rd, MAX_SESSION_FRAME_BYTES).await;
+            let end = r.is_err();
+            if in_tx.send(r).await.is_err() || end {
+                break;
+            }
+        }
+    });
+
+    let worker = {
+        let (store, cfg, ui_pipe, out_tx) = (store.clone(), cfg.clone(), ui_pipe.clone(), out_tx.clone());
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let snapshot = cfg.lock().await.clone();
+                let (st, ui) = (store.clone(), ui_pipe.clone());
+                let joined = tokio::task::spawn_blocking(move || {
+                    let mut c = snapshot;
+                    let res = execute_command(&st, &mut c, cmd, &ui);
+                    (c, res)
+                })
+                .await;
+                let Ok((mut new_cfg, res)) = joined else { continue };
+                {
+                    // Preserve concurrent emergency-panel lockout updates (prevents race wipe).
+                    let mut g = cfg.lock().await;
+                    new_cfg.emergency_lockout = g.emergency_lockout.clone();
+                    *g = new_cfg;
+                }
+                if out_tx.send(frame_of(FrameKind::Result, &res)).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    let telemetry = {
+        let (store, cfg, ui_pipe, out_tx) = (store.clone(), cfg.clone(), ui_pipe.clone(), out_tx.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_thumb_hash: Option<[u8; 32]> = None;
+            loop {
+                tick.tick().await;
+                let snapshot = cfg.lock().await.clone();
+                let (st, ui) = (store.clone(), ui_pipe.clone());
+                let prev_hash = last_thumb_hash;
+                let Ok((frames, next_hash)) = tokio::task::spawn_blocking(move || {
+                    let mut h = prev_hash;
+                    let frames = collect_telemetry(&st, &snapshot, &ui, &mut h);
+                    (frames, h)
+                })
+                .await
+                else {
+                    continue;
+                };
+                last_thumb_hash = next_hash;
+                for f in frames {
+                    if out_tx.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    };
+    let fx_out_tx = out_tx.clone();
+    drop(out_tx);
+
+    const MAX_PUT_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+    const MAX_PUT_FILES: usize = 500;
+    let mut active_put: Option<(FxPutHeader, String)> = None;
+    let mut put_buffers: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut put_buffered_bytes: u64 = 0;
+    let mut active_update: Option<ActiveUpdateRx> = None;
+    let mut broadcast_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut fx_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut remote_state = crate::remote::RemoteClientState::new();
+    let mut remote_tick = tokio::time::interval(Duration::from_millis(16));
+    remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stop_tick = tokio::time::interval(Duration::from_millis(250));
+    stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if crate::win::is_service_stopping() {
+            break;
+        }
+        tokio::select! {
+            _ = stop_tick.tick() => {
+                if crate::win::is_service_stopping() {
+                    break;
+                }
+            }
+            Some(f) = out_rx.recv() => {
+                if write_frame(&mut wr, &f, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    break;
+                }
+            }
+            _ = remote_tick.tick(), if remote_state.is_active() => {
+                let mut write_failed = false;
+                for out in remote_state.drain_outbound(ui_pipe) {
+                    if write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
+                    break;
+                }
+            }
+            incoming = in_rx.recv() => {
+                let f = match incoming {
+                    Some(Ok(f)) => f,
+                    _ => break,
+                };
+                match f.kind {
+                    FrameKind::Cmd => {
+                        if let Ok(cmd) = serde_json::from_str::<CommandMsg>(&f.header_json) {
+                            if let ClientAction::Update {
+                                version,
+                                sha256,
+                                signature,
+                                total_bytes,
+                                woken_by_wol,
+                                requires_unfreeze,
+                            } = cmd.action
+                            {
+                                if let Some(prev) = active_update.take() {
+                                    prev.cleanup();
+                                }
+                                let req_id = cmd.request_id;
+                                match begin_update_rx(
+                                    store,
+                                    req_id.clone(),
+                                    version,
+                                    sha256,
+                                    signature,
+                                    total_bytes,
+                                    woken_by_wol,
+                                    requires_unfreeze,
+                                ) {
+                                    Ok(rx) => {
+                                        active_update = Some(rx);
+                                    }
+                                    Err(message) => {
+                                        let err = CommandResultMsg { request_id: req_id, ok: false, message };
+                                        if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if let Err(mpsc::error::TrySendError::Full(cmd)) = cmd_tx.try_send(cmd) {
+                                let busy = CommandResultMsg {
+                                    request_id: cmd.request_id,
+                                    ok: false,
+                                    message: "istemci meşgul (komut kuyruğu dolu)".into(),
+                                };
+                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &busy), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::UpdateData => {
+                        let Ok(hdr) = serde_json::from_str::<UpdateDataHeader>(&f.header_json) else {
+                            continue;
+                        };
+                        let Some(rx) = active_update.as_mut() else {
+                            continue;
+                        };
+                        if rx.request_id != hdr.request_id {
+                            continue;
+                        }
+                        match append_update_chunk(rx, hdr.offset, &f.payload) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                if let Some(done_rx) = active_update.take() {
+                                    let req_id = done_rx.request_id.clone();
+                                    let st = store.clone();
+                                    let outcome = tokio::task::spawn_blocking(move || {
+                                        finalize_and_trigger_update(&st, done_rx)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| Err("güncelleme doğrulama görevi çöktü".into()));
+                                    let res = match outcome {
+                                        Ok(message) => CommandResultMsg { request_id: req_id, ok: true, message },
+                                        Err(message) => CommandResultMsg { request_id: req_id, ok: false, message },
+                                    };
+                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                let req_id = hdr.request_id;
+                                if let Some(bad) = active_update.take() {
+                                    bad.cleanup();
+                                }
+                                let err = CommandResultMsg { request_id: req_id, ok: false, message };
+                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::ShowStart => {
+                        if let Ok(start) = serde_json::from_str::<ShowStartMsg>(&f.header_json) {
+                            if let Some(prev) = broadcast_task.take() {
+                                prev.abort();
+                                let _ = prev.await;
+                            }
+                            ui_pipe.send(&PipeCommand::ShowStart {
+                                width: start.width,
+                                height: start.height,
+                                windowed: start.windowed,
+                            });
+                            let bind_v4 = match local_ip {
+                                Some(std::net::IpAddr::V4(v4)) => v4,
+                                _ => Ipv4Addr::UNSPECIFIED,
+                            };
+                            broadcast_task = Some(tokio::spawn(run_multicast_receiver(
+                                start,
+                                bind_v4,
+                                ui_pipe.clone(),
+                            )));
+                        }
+                    }
+                    FrameKind::ShowStop => {
+                        if let Some(prev) = broadcast_task.take() {
+                            prev.abort();
+                            let _ = prev.await;
+                        }
+                        ui_pipe.send(&PipeCommand::ShowStop);
+                        ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
+                    }
+                    FrameKind::FxPut => {
+                        if let Ok(hdr) = serde_json::from_str::<FxPutHeader>(&f.header_json) {
+                            let profile_root = resolve_active_profile_root();
+                            let resolved = crate::files::resolve_local_profile_path(&profile_root, &hdr.target_dir)
+                                .and_then(|p| ensure_not_system_folder(&p).map(|()| p));
+                            match resolved {
+                                Ok(target_dir) if hdr.files.len() <= MAX_PUT_FILES => {
+                                    put_buffers.clear();
+                                    put_buffered_bytes = 0;
+                                    active_put = Some((hdr, target_dir));
+                                }
+                                Ok(_) => {
+                                    let res = CommandResultMsg {
+                                        request_id: hdr.job_id,
+                                        ok: false,
+                                        message: "fx_put: dosya sayısı sınırı aşıldı".into(),
+                                    };
+                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let res = CommandResultMsg {
+                                        request_id: hdr.job_id,
+                                        ok: false,
+                                        message: format!("fx_put: hedef dizin reddedildi: {e}"),
+                                    };
+                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::FxData => {
+                        if let Some((put, target_dir)) = &active_put
+                            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&f.header_json)
+                            && meta.get("job_id").and_then(|v| v.as_str()) == Some(put.job_id.as_str())
+                            && let Some(rel) = meta.get("rel_path").and_then(|v| v.as_str())
+                            && let Some(expected) = put.files.iter().find(|m| m.rel_path == rel)
+                        {
+                            let chunk_len = f.payload.len() as u64;
+                            if expected.size > MAX_PUT_TOTAL_BYTES
+                                || put_buffered_bytes.saturating_add(chunk_len) > MAX_PUT_TOTAL_BYTES
+                                || (!put_buffers.contains_key(rel) && put_buffers.len() >= MAX_PUT_FILES)
+                            {
+                                if let Some(old) = put_buffers.remove(rel) {
+                                    put_buffered_bytes = put_buffered_bytes.saturating_sub(old.len() as u64);
+                                }
+                                let res = CommandResultMsg {
+                                    request_id: put.job_id.clone(),
+                                    ok: false,
+                                    message: format!("fx_put:{rel}: boyut sınırı aşıldı"),
+                                };
+                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let buf = put_buffers.entry(rel.to_owned()).or_default();
+                            buf.extend_from_slice(&f.payload);
+                            put_buffered_bytes = put_buffered_bytes.saturating_add(chunk_len);
+                            if buf.len() as u64 >= expected.size {
+                                let Some(done) = put_buffers.remove(rel) else {
+                                    continue;
+                                };
+                                put_buffered_bytes = put_buffered_bytes.saturating_sub(done.len() as u64);
+                                let exp_size = expected.size;
+                                let exp_sha = expected.sha256.clone();
+                                let tdir = target_dir.clone();
+                                let rel_owned = rel.to_owned();
+                                let job_id_owned = put.job_id.clone();
+                                let ok = tokio::task::spawn_blocking(move || {
+                                    let actual = hex::encode(Sha256::digest(&done));
+                                    done.len() as u64 == exp_size
+                                        && actual.eq_ignore_ascii_case(&exp_sha)
+                                        && os_exec::write_received_file(&tdir, &rel_owned, &done).is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
+                                let res = CommandResultMsg {
+                                    request_id: job_id_owned,
+                                    ok,
+                                    message: format!("fx_put:{rel}"),
+                                };
+                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::FxGet => {
+                        if let Ok(req) = serde_json::from_str::<FxGetHeader>(&f.header_json) {
+                            fx_tasks.retain(|h| !h.is_finished());
+                            let ui_pipe_c = ui_pipe.clone();
+                            let tx_c = fx_out_tx.clone();
+                            fx_tasks.push(tokio::spawn(async move {
+                                if req.save_warning_s > 0 {
+                                    let wait_s = req.save_warning_s.min(300);
+                                    ui_pipe_c.send(&PipeCommand::ShowSaveCountdown { seconds: wait_s });
+                                    sleep_unless_stopping(Duration::from_secs(u64::from(wait_s))).await;
+                                    if crate::win::is_service_stopping() {
+                                        return;
+                                    }
+                                }
+                                let req_c = req.clone();
+                                let sent_ok = tokio::task::spawn_blocking(move || {
+                                    stream_fx_get_frames(&req_c, &tx_c)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if sent_ok && req.lock_after {
+                                    ui_pipe_c.send(&PipeCommand::Lock { text: Some("Dosyalar toplandı.".into()) });
+                                }
+                            }));
+                        }
+                    }
+                    FrameKind::RemoteCtl => {
+                        if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
+                            && let Some(out) = remote_state.handle_ctl(msg, ui_pipe)
+                            && write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    FrameKind::Input => {
+                        if let Ok(inp) = serde_json::from_str::<elab_proto::remote::RemoteInputFrame>(&f.header_json) {
+                            remote_state.handle_input(inp, chrono::Utc::now().timestamp_millis(), ui_pipe);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    reader.abort();
+    worker.abort();
+    telemetry.abort();
+    for h in fx_tasks {
+        h.abort();
+    }
+    remote_state.on_disconnect(ui_pipe);
+    if let Some(prev) = active_update.take() {
+        prev.cleanup();
+    }
+    if let Some(prev) = broadcast_task.take() {
+        prev.abort();
+        ui_pipe.send(&PipeCommand::ShowStop);
+        ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
+    }
+}
+
+/// Teacher `--pattern` filter (e.g. `*.docx`): only `*`/`?` wildcards survive and the result is
+/// capped. Path separators are stripped so a pattern can never widen the scan root.
+fn normalize_collect_pattern(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | '<' | '>' | '"' | '|' | ':'))
+        .take(64)
+        .collect()
+}
+
+/// True when the teacher actually asked for a filter (empty, `*` and `*.*` mean "everything").
+fn pattern_applies(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern != "*" && pattern != "*.*"
+}
+
+/// Case-insensitive glob match supporting `*` and `?` (iterative, no recursion — plan.md §13).
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut resume = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            resume = ni;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            resume += 1;
+            ni = resume;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+/// Resolves the interactive student user's real profile directory (works under Session 0
+/// `LocalSystem`, where `USERPROFILE` points to `C:\Windows\system32\config\systemprofile`).
+fn resolve_active_profile_root() -> String {
+    if let Ok(dir) = crate::win::active_user_profile_dir() {
+        return dir.to_string_lossy().into_owned();
+    }
+    std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())
+}
+
+/// Scans a teacher-requested local directory within quota & safety limits, returning
+/// `FxManifest` followed by `FxData` chunks ready for the mTLS writer.
+fn collect_fx_get_frames(req: &FxGetHeader) -> Vec<Frame> {
+    use std::io::Read as _;
+
+    let profile_root = resolve_active_profile_root();
+    let Ok(root_str) = crate::files::resolve_local_profile_path(&profile_root, &req.source_dir) else {
+        return Vec::new();
+    };
+    if crate::files::is_reparse_or_symlink(std::path::Path::new(&root_str)) {
+        return Vec::new();
+    }
+    let Ok(root) = std::fs::canonicalize(&root_str) else {
+        return Vec::new();
+    };
+    if !root.is_dir()
+        || crate::files::verify_final_path(None, &root.to_string_lossy(), &root.to_string_lossy())
+            .is_err()
+    {
+        return Vec::new();
+    }
+    let pattern = normalize_collect_pattern(&req.pattern);
+
+    let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut stack = vec![root.clone()];
+
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if collected.len() as u32 >= req.max_files {
+                break 'walk;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if crate::os_exec::is_reparse_point(&path) {
+                continue;
+            }
+            if meta.is_dir() {
+                let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else {
+                    continue;
+                };
+                stack.push(real);
+                continue;
+            }
+            if pattern_applies(&pattern)
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob_matches(&pattern, name))
+            {
+                continue;
+            }
+            if !req.allow_executables
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(elab_proto::validate::is_blocked_collect_extension)
+            {
+                continue;
+            }
+            let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else { continue };
+            let rem = req.max_bytes.saturating_sub(total_bytes);
+            let Ok(file) = std::fs::File::open(&real) else { continue };
+            if file.metadata().map_or(true, |m| m.len() > rem) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let sz = bytes.len() as u64;
+            if sz > rem || total_bytes.saturating_add(sz) > req.max_bytes {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&root) else { continue };
+            let rel_str = rel.to_string_lossy().replace('/', "\\");
+            if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
+                continue;
+            }
+            total_bytes += sz;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
+        }
+    }
+
+    let manifest = FxManifestHeader {
+        job_id: req.job_id.clone(),
+        files: collected.iter().map(|(m, _)| m.clone()).collect(),
+        total_bytes,
+    };
+    let mut frames = Vec::with_capacity(1 + collected.len());
+    frames.push(Frame {
+        kind: FrameKind::FxManifest,
+        header_json: serde_json::to_string(&manifest).unwrap_or_default(),
+        payload: Vec::new(),
+    });
+    for (meta, bytes) in collected {
+        let hdr = serde_json::json!({
+            "job_id": req.job_id,
+            "rel_path": meta.rel_path,
+        })
+        .to_string();
+        if bytes.is_empty() {
+            frames.push(Frame {
+                kind: FrameKind::FxData,
+                header_json: hdr,
+                payload: Vec::new(),
+            });
+        } else {
+            for chunk in bytes.chunks(elab_proto::BULK_CHUNK_BYTES) {
+                frames.push(Frame {
+                    kind: FrameKind::FxData,
+                    header_json: hdr.clone(),
+                    payload: chunk.to_vec(),
+                });
+            }
+        }
+    }
+    frames
+}
+
+/// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
+/// dropping each file's buffer immediately after chunking so peak RAM stays 1× instead of 2×.
+fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
+    use std::io::Read as _;
+
+    let profile_root = resolve_active_profile_root();
+    let Ok(root_str) = crate::files::resolve_local_profile_path(&profile_root, &req.source_dir) else {
+        return false;
+    };
+    if crate::files::is_reparse_or_symlink(std::path::Path::new(&root_str)) {
+        return false;
+    }
+    let Ok(root) = std::fs::canonicalize(&root_str) else {
+        return false;
+    };
+    if !root.is_dir()
+        || crate::files::verify_final_path(None, &root.to_string_lossy(), &root.to_string_lossy())
+            .is_err()
+    {
+        return false;
+    }
+    let pattern = normalize_collect_pattern(&req.pattern);
+
+    let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut stack = vec![root.clone()];
+
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if collected.len() as u32 >= req.max_files {
+                break 'walk;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if crate::os_exec::is_reparse_point(&path) {
+                continue;
+            }
+            if meta.is_dir() {
+                let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else {
+                    continue;
+                };
+                stack.push(real);
+                continue;
+            }
+            if pattern_applies(&pattern)
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob_matches(&pattern, name))
+            {
+                continue;
+            }
+            if !req.allow_executables
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(elab_proto::validate::is_blocked_collect_extension)
+            {
+                continue;
+            }
+            let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else { continue };
+            let rem = req.max_bytes.saturating_sub(total_bytes);
+            let Ok(file) = std::fs::File::open(&real) else { continue };
+            if file.metadata().map_or(true, |m| m.len() > rem) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let sz = bytes.len() as u64;
+            if sz > rem || total_bytes.saturating_add(sz) > req.max_bytes {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&root) else { continue };
+            let rel_str = rel.to_string_lossy().replace('/', "\\");
+            if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
+                continue;
+            }
+            total_bytes += sz;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
+        }
+    }
+
+    let manifest = FxManifestHeader {
+        job_id: req.job_id.clone(),
+        files: collected.iter().map(|(m, _)| m.clone()).collect(),
+        total_bytes,
+    };
+    if tx
+        .blocking_send(Frame {
+            kind: FrameKind::FxManifest,
+            header_json: serde_json::to_string(&manifest).unwrap_or_default(),
+            payload: Vec::new(),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    for (meta, bytes) in collected {
+        let hdr = serde_json::json!({
+            "job_id": req.job_id,
+            "rel_path": meta.rel_path,
+        })
+        .to_string();
+        if bytes.is_empty() {
+            if tx
+                .blocking_send(Frame {
+                    kind: FrameKind::FxData,
+                    header_json: hdr,
+                    payload: Vec::new(),
+                })
+                .is_err()
+            {
+                return false;
+            }
+        } else {
+            for chunk in bytes.chunks(elab_proto::BULK_CHUNK_BYTES) {
+                if tx
+                    .blocking_send(Frame {
+                        kind: FrameKind::FxData,
+                        header_json: hdr.clone(),
+                        payload: chunk.to_vec(),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Scans a teacher-requested local directory within quota & safety limits, then sends
+/// `FxManifest` followed by `FxData` chunks over the mTLS stream (Phase 4).
+pub async fn handle_fx_get<W: AsyncWrite + Unpin>(wr: &mut W, req: &FxGetHeader) -> std::io::Result<()> {
+    for frame in collect_fx_get_frames(req) {
+        write_frame(wr, &frame, MAX_SESSION_FRAME_BYTES).await?;
+    }
+    Ok(())
+}
+
+/// Phase 1b UDP `7445` multicast receiver decrypting AES-256-GCM + replay-checked stream packets
+/// and forwarding decoded 64x64 BGRA tiles to the user-session broadcast display window.
+async fn run_multicast_receiver(
+    start: ShowStartMsg,
+    local_v4: Ipv4Addr,
+    ui_pipe: Arc<crate::win::UiPipeHandle>,
+) {
+    let Ok(mcast) = start.multicast_group.parse::<Ipv4Addr>() else { return };
+    let Ok(raw_key) = B64.decode(start.session_key_b64.as_bytes()) else { return };
+    let digest = Sha256::digest(&raw_key);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    let tag_digest = Sha256::digest(start.session_id.as_bytes());
+    let session_tag: [u8; 4] = [tag_digest[0], tag_digest[1], tag_digest[2], tag_digest[3]];
+
+    let mut sock_opt = None;
+    for attempt in 0..4u8 {
+        match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, start.udp_port)).await {
+            Ok(s) => {
+                sock_opt = Some(s);
+                break;
+            }
+            Err(_) if attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(_) => return,
+        }
+    }
+    let Some(sock) = sock_opt else { return };
+    crate::win::set_udp_rcvbuf(&sock, 4 * 1024 * 1024);
+    // Multicast join is best-effort: for 1..=6 students the teacher sends UDP unicast directly
+    // to this PC, and right after a Wi-Fi reboot the multicast route may not be ready yet.
+    if sock.join_multicast_v4(mcast, local_v4).is_err() && !local_v4.is_unspecified() {
+        let _ = sock.join_multicast_v4(mcast, Ipv4Addr::UNSPECIFIED);
+    }
+
+    let Ok(mut opener) = elab_stream::StreamOpener::new(&key, session_tag) else {
+        return;
+    };
+    let mut h264_reasm = elab_stream::H264Reassembler::new();
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, _)) => {
+                if let Ok(ev) = opener.open_packet_event(&buf[..n], start.width, start.height) {
+                    match ev {
+                        elab_stream::StreamEvent::H264Chunk {
+                            frame_id,
+                            chunk_idx,
+                            chunk_total,
+                            is_keyframe,
+                            data,
+                            ..
+                        } => {
+                            if let Some((kf, full_au)) =
+                                h264_reasm.push(frame_id, chunk_idx, chunk_total, is_keyframe, data)
+                            {
+                                ui_pipe.send(&PipeCommand::ShowH264 {
+                                    is_keyframe: kf,
+                                    data: full_au,
+                                });
+                            }
+                        }
+                        elab_stream::StreamEvent::EndOfFrame { .. } => {
+                            ui_pipe.send(&PipeCommand::ShowCommit);
+                        }
+                        elab_stream::StreamEvent::Tile(tile) => {
+                            ui_pipe.send(&PipeCommand::ShowTile {
+                                x: tile.x,
+                                y: tile.y,
+                                w: tile.w,
+                                h: tile.h,
+                                bgra: tile.bgra,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) || e.raw_os_error() == Some(10040) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod collect_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn restriction_diff_reports_only_changed_flags() {
+        let base = RestrictionState {
+            usb_blocked: false,
+            internet_blocked: false,
+            sites_enabled: false,
+        };
+        assert!(restriction_diff(base, base).is_empty());
+        assert_eq!(
+            restriction_diff(
+                base,
+                RestrictionState {
+                    usb_blocked: true,
+                    internet_blocked: false,
+                    sites_enabled: false,
+                }
+            ),
+            vec![RestrictionFlag::Usb]
+        );
+        assert_eq!(
+            restriction_diff(
+                RestrictionState {
+                    usb_blocked: true,
+                    internet_blocked: true,
+                    sites_enabled: true,
+                },
+                base
+            ),
+            vec![RestrictionFlag::Usb, RestrictionFlag::Internet, RestrictionFlag::Sites]
+        );
+        assert_eq!(
+            restriction_diff(
+                base,
+                RestrictionState {
+                    usb_blocked: false,
+                    internet_blocked: true,
+                    sites_enabled: true,
+                }
+            ),
+            vec![RestrictionFlag::Internet, RestrictionFlag::Sites]
+        );
+    }
+
+    #[test]
+    fn teacher_pattern_filter_is_case_insensitive_and_redos_free() {
+        assert!(glob_matches("*.docx", "Sinav.DOCX"));
+        assert!(glob_matches("*.docx", "sinav.docx"));
+        assert!(!glob_matches("*.docx", "sinav.pdf"));
+        assert!(glob_matches("rapor?.txt", "rapor1.txt"));
+        assert!(!glob_matches("rapor?.txt", "rapor12.txt"));
+        assert!(glob_matches("*", "her sey.exe"));
+        assert!(glob_matches("*.*", "a.b"));
+        assert!(glob_matches("a*b*c", "aXXbYYc"));
+        assert!(!glob_matches("a*b*c", "aXXbYY"));
+        assert!(!pattern_applies(""));
+        assert!(!pattern_applies("*"));
+        assert!(!pattern_applies("*.*"));
+        assert!(pattern_applies("*.docx"));
+        assert_eq!(normalize_collect_pattern(r"..\..\Windows\*.docx"), "....Windows*.docx");
+    }
+
+    #[test]
+    fn emergency_panel_verifies_argon2_enforces_lockout_and_unlocks_offline() {
+        let dir = std::env::temp_dir().join(format!("elab-emg-test-{}", std::process::id()));
+        let store = ClientStore::new(dir.clone());
+        let pipe = crate::win::UiPipeHandle::new();
+        pipe.send(&PipeCommand::Lock { text: Some("Sınav".into()) });
+        let _ = pipe.drain_queued();
+
+        // Unconfigured emergency hash must fail closed.
+        let mut cfg = ClientConfig::default();
+        let (ok0, msg0) = handle_emergency_request(&store, &mut cfg, &pipe, "DenemeParola123!".into(), "unlock", 1000);
+        assert!(!ok0);
+        assert!(msg0.contains("tanımlı değil"));
+
+        // Configure Argon2id hash and trigger 5 consecutive wrong attempts -> 5-minute lockout.
+        cfg.emergency_hash = elab_pki::hash_emergency_password("OgretmenAcil2026!").unwrap();
+        for i in 0..4 {
+            let (ok, _) = handle_emergency_request(&store, &mut cfg, &pipe, "YanlisParola123".into(), "unlock", 1000 + i);
+            assert!(!ok);
+            assert!(!cfg.emergency_lockout.is_locked(1000 + i));
+        }
+        let (ok5, msg5) = handle_emergency_request(&store, &mut cfg, &pipe, "YanlisParola123".into(), "unlock", 1004);
+        assert!(!ok5);
+        assert!(msg5.contains("kilitlendi"));
+        assert!(cfg.emergency_lockout.is_locked(1100));
+
+        // Even the real password must be rejected while locked out.
+        let (ok_locked, _) = handle_emergency_request(&store, &mut cfg, &pipe, "OgretmenAcil2026!".into(), "unlock", 1100);
+        assert!(!ok_locked);
+
+        // Once lockout expires, the real password unlocks and resets lockout counters.
+        let _ = pipe.drain_queued();
+        let (ok_after, _) = handle_emergency_request(&store, &mut cfg, &pipe, "OgretmenAcil2026!".into(), "unlock", 1004 + 301);
+        assert!(ok_after);
+        assert!(!pipe.is_locked());
+        assert_eq!(cfg.emergency_lockout.consecutive_failures, 0);
+        let queued = pipe.drain_queued();
+        assert!(queued.contains(&PipeCommand::Unlock));
+        assert!(queued.iter().any(|c| matches!(c, PipeCommand::EmergencyResult { ok: true, .. })));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_update_chunk_enforces_sequence_order_and_total_bytes() {
+        let dir = std::env::temp_dir().join(format!("elab-updrx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join("stage.bin");
+        std::fs::write(&staging, []).unwrap();
+
+        let mut rx = ActiveUpdateRx {
+            request_id: "req-1".into(),
+            manifest: UpdateManifest {
+                component: Component::Client,
+                version: "0.2.0".into(),
+                sha256_hex: "00".into(),
+                sig_hex: "00".into(),
+                requires_unfreeze: false,
+            },
+            total_bytes: 10,
+            woken_by_wol: false,
+            received: 0,
+            staging_path: staging.clone(),
+            started_at: Instant::now(),
+        };
+
+        // Out-of-order offset must fail and clean up staging file.
+        assert!(append_update_chunk(&mut rx, 4, b"abcd").is_err());
+        assert!(!staging.exists());
+
+        // Valid sequential delivery completes at exact `total_bytes` and rejects overflow.
+        std::fs::write(&staging, []).unwrap();
+        assert_eq!(append_update_chunk(&mut rx, 0, b"12345"), Ok(false));
+        assert!(append_update_chunk(&mut rx, 5, b"678901").is_err());
+        assert!(!staging.exists());
+
+        std::fs::write(&staging, []).unwrap();
+        rx.received = 0;
+        assert_eq!(append_update_chunk(&mut rx, 0, b"12345"), Ok(false));
+        assert_eq!(append_update_chunk(&mut rx, 5, b"67890"), Ok(true));
+        assert_eq!(std::fs::read(&staging).unwrap(), b"1234567890");
+        rx.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

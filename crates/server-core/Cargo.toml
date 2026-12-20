@@ -1,0 +1,28 @@
+[package]
+name = "elab-server-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+elab-proto = { path = "../proto" }
+elab-pki = { path = "../pki" }
+elab-update = { path = "../update" }
+elab-stream = { path = "../stream" }
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+axum.workspace = true
+rand.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,127 @@
+# ELab
+
+Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, hafif, ücretsiz ve açık kaynak (**GPL-3.0-or-later**) sınıf yönetim aracı.
+
+## Mimari ve Aşamalar
+- **Dil:** Rust (MSVC `x86_64-pc-windows-msvc`).
+- **Sunucu Arayüzü:** [anomalyco/rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit-core` + `procwatch`, sabitlenmiş `dev` commit `rev` ve kök `[patch.crates-io]`).
+- **Desteklenen OS:** Windows 11 (24H2, 25H2, 26H2+) ve Windows 10 (22H2), x64.
+- **Kapsam ve kararlar:** [plan.md](plan.md) (özellikle §13 kararlar) ve [roadmap.md](roadmap.md).
+
+## Yayınlanan İkililer (5)
+`build.ps1 -SkipTests` çıktısı `dist/` klasörüne yazılır; `SHA256SUMS` her başarılı derlemede yeniden üretilir.
+
+| İkili | Rol | Ne yapar |
+|---|---|---|
+| `ELab.exe` | Öğretmen | Rune masaüstü arayüzü; hub, REST API (`127.0.0.1:7080`), mTLS sunucusu (`7443/tcp`) ve ekran yayını göndericisi (`7445/udp`) aynı süreçte |
+| `elab-client.exe` | Öğrenci | Windows servisi (Session 0) + oturum yardımcısı; kilit, dondurma, kısıtlamalar, ekran |
+| `elabctl.exe` | Öğretmen/otomasyon | CLI (`--json`, `--dry-run`, çıkış kodları `0/1/2/3/4`) ve `elabctl mcp` (stdio JSON-RPC 2.0) |
+| `netcheck.exe` | Aşama 0 | Okul ağı ve donanım envanteri (port, çok noktaya yayın, güvenlik duvarı) |
+| `epkg.exe` | Yayın | Güncelleme paketi imzalama/doğrulama (`keygen`, `sign`, `verify`) |
+
+`installer/ELab.iss` (Inno Setup) tek kurulum dosyası üretir: `ELab-Setup.exe`. Öğretmen ve öğrenci rolleri aynı pakette bileşen olarak seçilir.
+
+## Ağ ve Portlar
+| Port | Yön | Amaç |
+|---|---|---|
+| `7443/tcp` | öğrenci → öğretmen | mTLS oturumu (ALPN `elab-v1`, kayıt için `elab-enroll`) |
+| `7445/udp` | öğretmen → öğrenci | AES-256-GCM ekran yayını; güvenlik duvarı kuralı **yalnız yerel alt ağ** (`remoteip=LocalSubnet`) |
+| `7080/tcp` | yalnız `127.0.0.1` | REST API + MCP onay kuyruğu |
+
+İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
+
+## Güncelleme (otomatik, GitHub'dan)
+- Öğretmen PC'deki **ELabGuncelleyici** servisi GitHub Releases'ı açılıştan 30 dk sonra ve günde bir yoklar; yeni sürümü indirir, Ed25519 imzasını doğrular ve hazır bekletir.
+- En üst barda **"↻ ELab X hazır — Yeniden başlat"** düğmesi çıkar. Tıklayınca kurulum UAC sormadan yapılır ve ELab yeni sürümle açılır (10–20 sn; bilgisayar yeniden başlamaz).
+- Öğretmen ELab'ı güncellenince öğrenci PC'leri **kendiliğinden ve yeniden başlatmadan** güncellenir: yeni `elab-client.exe` yerine konur, dondurma açıksa `uwfmgr file commit` ile kalıcı yapılır; 2 dk içinde bağlanmazsa eski sürüme dönülür. Öğrencinin açık çalışması etkilenmez.
+- **Ayarlar → Bakım → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**).
+- GitHub'a yalnız sürüm sorgusu gider; okul, PC veya öğrenci bilgisi gönderilmez. Öğrenci PC'leri internete çıkmaz, paketi öğretmen PC'sinden alır.
+
+**Güvenlik (fail-closed):** paketler (`.epkg`) yalnız GitHub Actions'ta Ed25519 ile imzalanır; açık anahtar derleme anında exe'lere gömülür. Gömülü anahtar olmayan (yerel) derleme hiçbir güncellemeyi kabul etmez. Sürüm geri düşürme, bileşen takası (istemci↔sunucu) ve bozuk paket reddedilir.
+
+> **İlk kurulum:** GitHub'dan çıkan ilk sürüm her PC'ye bir kez elle kurulur (`ELab-Setup.exe`); sonrası otomatiktir.
+
+Dallar, ön sürümler ve sürüm çıkarma: [docs/GELISTIRME.md](docs/GELISTIRME.md).
+
+## Acil Durum Paneli
+Öğrenci ekranında kilit açma için yerel panel: **`Ctrl+Shift+F7`** (kilitliyken de çalışır).
+- Parola **en az 10 karakter**, Argon2id (PHC) olarak saklanır; düz metin hiçbir yerde tutulmaz.
+- Parola yalnız sunucudan yayınlanan PHC özetiyle **çevrimdışı** doğrulanır.
+- Ayar: `elabctl emergency-password --password-stdin` (parola süreç listesinde görünmesin diye argüman kabul edilmez) veya arayüzdeki Ayarlar kartı.
+- **Kaldırma kodu** PC'ye özel sırdan türetilir ve 10 dakikalık pencerede geçerlidir; REST/MCP'ye açılmaz.
+
+## Dondurma (UWF) ve Kurtarma
+- Dondurma **yalnız UWF** ile: Windows Education / Enterprise / IoT Enterprise. Pro ve Pro Education'da UWF yoktur → dondurma çalışmaz, uygulamanın geri kalanı çalışır (plan §13).
+- `C:\` her zaman korunur; ek iç birimler kurulumda tek tek sorulur, USB diskler atlanır.
+- Overlay **Disk** tipinde **8 GB**; eşikler **%70 (5734 MB)** ve **%90 (7372 MB)**. Dolarsa zorla yeniden başlatma yapılmaz, yalnız uyarı gösterilir.
+- Hazırda bekletme ve Hızlı Başlatma kapatılır (kapatmanın gerçek olması için).
+- Durum **WMI** üzerinden okunur (`root\standardcimv2\embedded`: `UWF_Filter`, `UWF_Overlay`, `UWF_OverlayConfig`); Türkçe Windows'ta `uwfmgr` metnine bağımlı değildir.
+
+**Kurtarma prosedürü (dondurma açılmıyorsa):**
+1. Öğretmen arayüzünden `Dondurma → Kapat` (`elabctl freeze off --host PC-01`).
+2. Önyükleme sırasında `Shift` basılı tutup gelişmiş başlatma → Komut İstemi → `uwfmgr filter disable`, yeniden başlat.
+3. UWF sürücüsü önyüklemeyi engelliyorsa kurtarma USB'sinden önyükle ve `uwfmgr filter disable` (gerekirse `uwfmgr servicing enable`) çalıştır.
+4. Son çare: kurtarma ortamında filtre sürücüsünü devre dışı bırak (`dism /image:D:\ /disable-feature:Client-UnifiedWriteFilter`).
+5. Dondurma çözüldükten sonra `elabctl freeze teardown --host PC-01` ile WFP/hosts/USB/Winlogon kalıntılarını temizle.
+
+## BitLocker ve Öğrenci Yönetici Sınırı (dürüst not)
+- Kurulum **BitLocker'ı sorulmadan çözer** ve **VSS gölge kopyalarını siler** (plan §13 kararı). Gerekçe: UWF ile BitLocker birlikte kurtarma anahtarı döngüsüne girebiliyor, gölge kopyalar overlay'i şişiriyor.
+- Öğrenci hesabının mevcut türüne dokunulmaz (yönetici kalabilir, plan §6); UWF `C:\`'yi yeniden başlatmada sıfırlar. Fiziksel erişimi olan bir öğrenci USB'den önyükleyebilir — bunu **Secure Boot + BIOS parolası + USB depolama engeli** ile kurum ayarlarında kapatmak gerekir; yazılım tek başına fiziksel saldırıyı engelleyemez.
+- Disk şifrelenmemişse sökülerek okunabilir; kurum politikası şifreleme gerektiriyorsa BitLocker'ı UWF'yi kapatarak ayrı bir imajda kullanın.
+
+## Geliştirme ve Doğrulama (geliştirme PC'sinde)
+Geliştirme bilgisayarı kişisel PC'dir: servis, UWF, disk, hesap veya ağ denemesi yapılmaz. İzinli olanlar:
+
+```powershell
+cargo check --workspace
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+# cargo test yalnız GitHub Actions'ta (CI) koşar
+powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
+```
+
+`build.ps1` derleme başarısızsa **hata verir ve `dist/`'e hiçbir şey kopyalamaz** (sahte başarı yok). `ci.yml` `dev`/`main` push'larında ve her PR'da test, clippy ve Rune `rev` tutarlılığını doğrular.
+
+## Okul Saha Testi Kontrol Listesi
+> Bu adımlar **yalnız okul laboratuvarında** yapılır (geliştirme PC'sinde çalıştırılmaz).
+
+**A. Kurulum ve kayıt**
+1. `ELab-Setup.exe` öğretmen PC'sine kurulur (bileşen: Öğretmen) → `ELab.exe` açılır, CA üretilir.
+2. Öğrenci PC'sine aynı paket (bileşen: Öğrenci) kurulur → `elab-client.exe service` servisi başlar.
+3. Kayıt modu açılır (`elabctl enroll on`), öğrenci PC'si kaydolur; `elabctl hosts` PC'yi **çevrimiçi** gösterir.
+4. Eski kayıtlı PC'ler **yeniden kaydedilir** (iş 7): eski kayıtlarda `cert_sha256` ve kaldırma sırrı yoktur.
+
+**B. mTLS ve temel kontroller**
+5. `elabctl info`, `elabctl hosts`, `elabctl bench lock --all` → p50/p95 mantıklı.
+6. `elabctl lock --all` / `unlock`, `message --text "..." --all`, `power reboot --all`.
+7. `Ctrl+Shift+F7` acil panosu: doğru parola açar, yanlış parola reddeder (çevrimdışı Argon2id).
+8. `elabctl emergency-password --password-stdin` → tüm PC'lere yayılır.
+
+**C. Dondurma ve O:**
+9. `elabctl freeze setup --all --dondur D: --folder-size 1GB` → UWF kurulur, O: oluşur; yeniden başlatma sonrası canary temiz.
+10. Dondurulmuş PC'de `C:\`'ye dosya yaz → yeniden başlat → dosya **gitmiş** olmalı (canary).
+11. `elabctl freeze volumes --all --acik D:`, `freeze exclude --add --path C:\Veri`, `freeze commit --path C:\Veri`.
+12. `elabctl freeze servicing --host PC-01` → bakım modu; `elabctl freeze teardown --host PC-01` → WFP/hosts/USB/Winlogon temiz.
+
+**D. Kısıtlamalar**
+13. `usb block --all`, `usb allow --for 30m --all` → 30 dk sonra USB kendiliğinden yeniden kilitlenir.
+14. `internet off --all` → yalnız öğretmen IP'sine erişim; `internet on --all` geri açar.
+15. `sites add <alan>` + `sites on --all` → hosts engeli; `sites export yedek.json` / `sites import yedek.json`.
+
+**E. Ekran yayını, uzaktan kontrol ve dosya**
+16. `show start --all` → öğrenci ekranında öğretmen ekranı (7445/udp, yerel alt ağ).
+17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
+18. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması.
+19. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır.
+
+**F. Kaldırma**
+20. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
+
+## Güvenlik ve KVKK Notları
+- Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.
+- Ekran akışı AES-256-GCM ile şifrelenir; anahtar her oturumda 32 rastgele bayttır, UDP TTL=1 (yönlendiriciyi geçmez).
+- REST API yalnız `127.0.0.1`'i dinler; yönetim işlemleri Admin token'ı ister. MCP araçları **izin listesi** (`MCP_ALLOWED_ACTIONS`) ile sınırlıdır; yasak listesi yaklaşımı kullanılmaz.
+- İlk sürümler kod imzasızdır; indirmeleri yalnız GitHub Releases'tan yapıp `SHA256SUMS` ve GitHub derleme kanıtı (`gh attestation verify`) ile doğrulayın.
+- Dondurma (UWF) yalnız Windows Education / Enterprise / IoT Enterprise baskılarında çalışır (Pro'da yoktur). KMS etkinleştirmesi kullanan okullar 180 günlük yenileme süresini UWF ile birlikte dikkate almalıdır.
+
+## Lisans
+GPL-3.0-or-later.

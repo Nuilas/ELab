@@ -1,0 +1,15 @@
+[package]
+name = "elab-netcheck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "netcheck"
+path = "src/main.rs"
+
+[dependencies]
+elab-proto = { path = "../../crates/proto" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

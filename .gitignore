@@ -1,0 +1,7 @@
+/target/
+/dist/*.exe
+/dist/*.epkg
+/dist/SHA256SUMS
+*.lktmp
+.ortak/
+.yedek/

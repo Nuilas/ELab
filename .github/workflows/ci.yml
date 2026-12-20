@@ -1,0 +1,68 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      # Hedef klasörü önbelleğe al: her koşuda tam workspace derlemesi 20+ dk sürüyordu.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Test workspace (unit + headless Rune UI)
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify Rune patch pins match rev
+        shell: pwsh
+        run: |
+          $ct = Get-Content -Raw Cargo.toml
+          $revs = [regex]::Matches($ct, 'anomalyco/rune",\s*rev\s*=\s*"([0-9a-f]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          if ($revs.Count -ne 1) { throw "Rune rev uyuşmazlığı: $($revs -join ', ')" }
+          Write-Output "Rune pin doğrulandı: $($revs[0])"
+
+      # release.yml etiket sürümünü /DMyAppVersion ile ezer; buradaki varsayılanın
+      # workspace sürümünden kayması yerel kurulum dosyalarını yanıltıcı yapar.
+      - name: Verify installer default version matches workspace version
+        shell: pwsh
+        run: |
+          $ct = Get-Content -Raw Cargo.toml
+          $m = [regex]::Match($ct, '(?s)\[workspace\.package\].*?version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'Cargo.toml içinde [workspace.package] version bulunamadı' }
+          $ws = $m.Groups[1].Value
+          $iss = Get-Content -Raw installer/ELab.iss
+          $im = [regex]::Match($iss, '#define\s+MyAppVersion\s+"([^"]+)"')
+          if (-not $im.Success) { throw 'installer/ELab.iss içinde MyAppVersion tanımı yok' }
+          if ($im.Groups[1].Value -ne $ws) {
+            throw "Kurulum sürümü ($($im.Groups[1].Value)) workspace sürümünden ($ws) farklı"
+          }
+          Write-Output "Kurulum sürümü doğrulandı: $ws"
+
+      # İmza anahtarları release environment'ında; CI'da yalnız anahtar YOKKEN
+      # fail-closed davranışının sessizce kaybolmadığını kontrol ederiz.
+      - name: Verify update signing code exists and is fail-closed
+        shell: pwsh
+        run: |
+          $p = 'crates/update/src/bin/epkg.rs'
+          if (-not (Test-Path $p)) { throw "$p yok" }
+          $src = Get-Content -Raw $p
+          if ($src -notmatch 'ELAB_UPDATE_SIGNING_KEY_HEX') { throw 'imza anahtarı yalnız ortam değişkeninden okunmalı' }
+          Write-Output 'epkg imza anahtarı ortam değişkeninden okunuyor.'

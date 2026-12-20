@@ -1,0 +1,24 @@
+[package]
+name = "elab-server-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ELab"
+path = "src/main.rs"
+
+[dependencies]
+elab-proto = { path = "../proto" }
+elab-pki = { path = "../pki" }
+elab-update = { path = "../update" }
+elab-server-core = { path = "../server-core" }
+rune.workspace = true
+rune-kit-core.workspace = true
+procwatch.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "elab-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+zstd.workspace = true
+jpeg-encoder.workspace = true
+zune-core.workspace = true
+zune-jpeg.workspace = true
+thiserror.workspace = true

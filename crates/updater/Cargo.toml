@@ -1,0 +1,19 @@
+[package]
+name = "elab-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ELab öğretmen PC güncelleyici servisi (ELabGuncelleyici)"
+
+[[bin]]
+name = "elab-updater"
+path = "src/main.rs"
+
+[dependencies]
+elab-update = { path = "../update" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

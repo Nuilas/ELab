@@ -1,0 +1,1568 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Live server runtime bridge (`ServerHub` + `LiveSessions` + `ServerStore`) and
+//! Rune built-in system tray (`rune::tray::Tray`) for `ELab.exe`.
+//! Never invoked during headless `cargo test` runs on the developer PC.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use elab_proto::messages::{CanaryStatus, ClientAction, PowerKind, RemoteInputMsg};
+use elab_proto::{Frame, FrameKind};
+use elab_server_core::hub::{HostRecord, ServerHub, TargetSelector};
+use elab_server_core::store::{ServerStore, default_data_dir};
+use elab_server_core::transport::{
+    LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop,
+    send_wol_packet, start_live_server_tasks, stop_live_broadcast,
+};
+use elab_update::HostUpdateStatus;
+use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::{AppHandle, Image, ImageCache};
+use tokio::sync::{Mutex, mpsc as tokio_mpsc};
+
+use crate::model::{
+    AppState, CollectStatusSummary, FreezeStatus, PcEntry, PcStatus, RemoteSessionSummary,
+    UpdateHostItem, UpdateJobSummary,
+};
+
+#[derive(Clone, Debug)]
+pub enum UiCommand {
+    SetLock { host_id: String, locked: bool },
+    LockAll,
+    UnlockAll,
+    RefreezeAllAlarms,
+    WakeHost { host_id: String },
+    PowerHost { host_id: String, kind: PowerKind },
+    SendMessage { target_host_id: Option<String>, text: String, timeout_s: Option<u32> },
+    FreezeHost { host_id: String, enabled: bool, reboot: bool },
+    FreezeServicing { host_id: String },
+    FolderClear { host_id: String },
+    IssueUninstallCode { host_id: String },
+    ExportBackup { path: String, password: String },
+    ImportBackup { path: String, password: String },
+    SetGlobalUsb { blocked: bool },
+    SetGlobalWan { blocked: bool },
+    SetGlobalSites { enabled: bool },
+    ReplaceSites { domains: Vec<String> },
+    SetBroadcast {
+        active: bool,
+        target_host_ids: Option<Vec<String>>,
+        source_host_id: Option<String>,
+    },
+    ToggleEnroll { open: bool },
+    RotateEnrollCode,
+    DecideMcpApproval { approval_id: String, approved: bool },
+    SetSettings { unlock_on_disconnect: bool, mcp_screenshot: bool },
+    SetEmergencyPassword { password: String },
+    StartClientUpdate,
+    CheckUpdates,
+    SetUpdateChannel { channel: elab_update::github::Channel },
+    RestartForUpdate,
+    CancelUpdateJob,
+    RemoteStart { host_id: String, control: bool, max_fps: u8 },
+    RemoteStop { host_id: String },
+    RemoteInput { host_id: String, event: RemoteInputMsg },
+    PickSendFiles,
+    SendFiles { to: String, paths: Vec<String>, target_host_ids: Vec<String> },
+    CollectFiles {
+        from: String,
+        pattern: String,
+        out_dir: Option<String>,
+        by_student_folder: bool,
+        save_warning: bool,
+        lock_after: bool,
+        target_host_ids: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct LiveBridge {
+    tx: tokio_mpsc::UnboundedSender<UiCommand>,
+}
+
+impl LiveBridge {
+    pub fn send(&self, cmd: UiCommand) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+/// Generates a crisp 32x32 RGBA ELab monitor-badge icon matching `assets/elab.ico` for `rune::tray`.
+pub fn build_tray_icon() -> TrayIcon {
+    let w = 32u32;
+    let h = 32u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            // Rounded square badge (r = 6)
+            let dx = (fx - 16.0).abs() - 9.0;
+            let dy = (fy - 16.0).abs() - 9.0;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 6.0;
+            if dist > 0.0 {
+                continue;
+            }
+            // Monitor bezel (x: 7..25, y: 7..19, 2px stroke)
+            let in_mon_outer = (7..25).contains(&x) && (7..19).contains(&y);
+            let in_mon_inner = (9..23).contains(&x) && (9..17).contains(&y);
+            let on_stand = ((15..17).contains(&x) && (19..24).contains(&y))
+                || ((11..21).contains(&x) && (23..25).contains(&y));
+            let on_dot = (fx - 16.0).hypot(fy - 13.0) <= 2.2;
+            if (in_mon_outer && !in_mon_inner) || on_stand {
+                rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else if on_dot {
+                rgba[idx..idx + 4].copy_from_slice(&[96, 218, 255, 255]);
+            } else {
+                // Navy-to-blue gradient
+                let t = ((fx + fy) / 64.0).clamp(0.0, 1.0);
+                let r = (37.0 * (1.0 - t) + 17.0 * t) as u8;
+                let g = (99.0 * (1.0 - t) + 37.0 * t) as u8;
+                let b = (235.0 * (1.0 - t) + 99.0 * t) as u8;
+                rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    TrayIcon::rgba(w, h, rgba)
+}
+
+pub fn build_tray_menu() -> Vec<TrayItem> {
+    vec![
+        TrayItem::Action { id: "open".into(), label: "ELab'u Göster".into(), enabled: true },
+        TrayItem::Separator,
+        TrayItem::Action { id: "lock_all".into(), label: "Tüm Ekranları Kilitle".into(), enabled: true },
+        TrayItem::Action { id: "unlock_all".into(), label: "Tüm Kilitleri Aç".into(), enabled: true },
+        TrayItem::Action { id: "broadcast".into(), label: "Ekranımı Göster / Durdur".into(), enabled: true },
+        TrayItem::Separator,
+        TrayItem::Action { id: "quit".into(), label: "Çıkış".into(), enabled: true },
+    ]
+}
+
+/// Spawns Rune's native Windows system tray (`Shell_NotifyIcon`) wired to `AppHandle` + `LiveBridge`.
+pub fn spawn_system_tray(handle: AppHandle<AppState>, bridge: LiveBridge) -> Option<Tray> {
+    let spec = TraySpec::new("tr.meb.elab", "ELab", build_tray_icon())
+        .tooltip("ELab — Öğretmen Konsolu")
+        .menu(build_tray_menu());
+
+    Tray::new(spec, move |ev| match ev {
+        TrayEvent::Activate { .. } => handle.open(),
+        TrayEvent::Menu(id) => match id.as_str() {
+            "open" => handle.open(),
+            "lock_all" => {
+                bridge.send(UiCommand::LockAll);
+                handle.update(|s, _| {
+                    for p in &mut s.pcs {
+                        if p.status == PcStatus::Online {
+                            p.status = PcStatus::Locked;
+                        }
+                    }
+                    s.status_banner = Some("Tüm çevrimiçi PC'ler kilitlendi.".into());
+                });
+            }
+            "unlock_all" => {
+                bridge.send(UiCommand::UnlockAll);
+                handle.update(|s, _| {
+                    for p in &mut s.pcs {
+                        if p.status == PcStatus::Locked {
+                            p.status = PcStatus::Online;
+                        }
+                    }
+                    s.status_banner = Some("Tüm ekran kilitleri açıldı.".into());
+                });
+            }
+            "broadcast" => {
+                let b = bridge.clone();
+                handle.update(move |s, _| {
+                    s.broadcast_active = !s.broadcast_active;
+                    s.broadcast_targets.clear();
+                    s.broadcast_source_host = None;
+                    b.send(UiCommand::SetBroadcast {
+                        active: s.broadcast_active,
+                        target_host_ids: None,
+                        source_host_id: None,
+                    });
+                });
+            }
+            "quit" => handle.quit(),
+            _ => {}
+        },
+        _ => {}
+    })
+    .ok()
+}
+
+async fn poll_updater(handle: &AppHandle<AppState>) {
+    let r = elab_server_core::rest::updater_call(elab_update::ipc::UpdaterRequest::Status).await;
+    apply_updater_reply(handle, r, false);
+}
+
+/// Stores the updater answer in the UI; `announce` also shows its message as a toast.
+fn apply_updater_reply(
+    handle: &AppHandle<AppState>,
+    r: Result<elab_update::ipc::UpdaterResponse, String>,
+    announce: bool,
+) {
+    handle.update(move |ui, _| match r {
+        Ok(resp) => {
+            if announce && !resp.message.is_empty() {
+                ui.status_banner = Some(resp.message.clone());
+            }
+            if ui.updater.as_ref() != Some(&resp.status) {
+                ui.updater = Some(resp.status);
+            }
+            ui.updater_error = None;
+        }
+        Err(e) => {
+            if announce {
+                ui.status_banner = Some(format!("Güncelleme servisi: {e}"));
+            }
+            if ui.updater_error.as_deref() != Some(e.as_str()) {
+                ui.updater_error = Some(e);
+            }
+        }
+    });
+}
+
+/// "Yeniden başlat": hands the staged package to the updater service, starts the relaunch
+/// helper and exits. On any error ELab keeps running and says why.
+async fn run_restart_for_update(
+    handle: &AppHandle<AppState>,
+    store: &Arc<ServerStore>,
+    hub: &Arc<Mutex<ServerHub>>,
+) {
+    let status = elab_server_core::rest::updater_call(elab_update::ipc::UpdaterRequest::Status).await;
+    let target = match status {
+        Ok(r) if r.status.state == elab_update::ipc::UpdaterState::Ready => r.status.ready_version.clone(),
+        Ok(_) => None,
+        Err(e) => {
+            let msg = format!("Güncelleme kurulamadı: {e}");
+            handle.update(move |ui, _| {
+                ui.restart_pending = false;
+                ui.status_banner = Some(msg);
+            });
+            return;
+        }
+    };
+    let Some(target) = target else {
+        handle.update(|ui, _| {
+            ui.restart_pending = false;
+            ui.status_banner = Some("Kurulmaya hazır güncelleme yok.".into());
+        });
+        return;
+    };
+    {
+        let mut h = hub.lock().await;
+        h.audit.record("app", "update.server_restart", vec![], target.clone());
+        persist_hub_and_audit(store, &h);
+    }
+    let t = target.clone();
+    match tokio::task::spawn_blocking(move || crate::self_update::restart_into_update(&t)).await {
+        Ok(Ok(())) => std::process::exit(0),
+        Ok(Err(e)) => {
+            let msg = format!("ELab {target} kurulamadı: {e}");
+            handle.update(move |ui, _| {
+                ui.restart_pending = false;
+                ui.status_banner = Some(msg);
+            });
+        }
+        Err(_) => handle.update(|ui, _| ui.restart_pending = false),
+    }
+}
+
+fn host_to_pc_entry(
+    h: &HostRecord,
+    thumb: Option<Image>,
+    update_status: Option<HostUpdateStatus>,
+) -> PcEntry {
+    let freeze = if !h.freeze.supported {
+        FreezeStatus::UnsupportedPro
+    } else if !h.freeze.authorized || h.freeze.canary == CanaryStatus::Fail {
+        FreezeStatus::TamperedAlarm
+    } else if h.freeze.current_enabled && h.freeze.next_enabled {
+        FreezeStatus::Frozen
+    } else {
+        FreezeStatus::ThawedByTeacher
+    };
+
+    let status = if !h.online {
+        PcStatus::Offline
+    } else if h.locked {
+        PcStatus::Locked
+    } else {
+        PcStatus::Online
+    };
+
+    PcEntry {
+        id: h.id.clone(),
+        account: h.account_name.clone(),
+        fg_app: h.fg_app.clone(),
+        app_hue: 235.0,
+        os_label: format!("{} {}", h.os_version, h.os_edition).trim().to_owned(),
+        status,
+        freeze,
+        alarm_note: if freeze == FreezeStatus::TamperedAlarm {
+            Some("Dondurma izinsiz kapatıldı veya kanarya başarısız".into())
+        } else {
+            None
+        },
+        overlay_gb: h.freeze.overlay_used_mb as f32 / 1024.0,
+        folder_mb: h.folder_used_mb,
+        usb_blocked: h.usb_blocked,
+        wan_blocked: h.internet_blocked,
+        sites_blocked: h.sites_enabled,
+        usb_event: None,
+        ram_label: if h.online {
+            format!("{:.0}+{:.0} MB", h.service_ram_mb, h.helper_ram_mb)
+        } else {
+            "—".into()
+        },
+        thumb,
+        update_status,
+        last_result: h.last_result.clone(),
+        app_version: h.app_version.clone(),
+    }
+}
+
+/// Starts the background Tokio runtime (TLS 7443, UDP 7444, REST 127.0.0.1:7080) and bridges
+/// live state back into Rune's `AppHandle`. Returns `LiveBridge` for UI command dispatch.
+pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
+    let viewer_bridge = LiveBridge { tx: tx.clone() };
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            let store = Arc::new(ServerStore::new(default_data_dir()));
+            let initial_hub = store.load_or_init("BT Lab 1").unwrap_or_else(|_| {
+                // Never fall back to predictable static tokens if disk init fails (OWASP A02).
+                let fallback_admin = elab_server_core::rest::new_show_session_key_b64();
+                let fallback_mcp = elab_server_core::rest::new_show_session_key_b64();
+                ServerHub::new("BT Lab 1", fallback_admin, fallback_mcp)
+            });
+            let hub = Arc::new(Mutex::new(initial_hub));
+            let mut initial_sessions = LiveSessions::default();
+            initial_sessions.frame_capturer =
+                Some(Arc::new(crate::capture::capture_primary_screen_bgra));
+            initial_sessions.h264_encoder_factory =
+                Some(crate::h264_enc::make_h264_encoder_factory());
+            initial_sessions
+                .remote
+                .set_h264_decoder_factory(crate::h264_enc::make_h264_decoder_factory());
+            // Signed client package shipped next to ELab.exe by the GitHub release: older PCs
+            // are updated automatically on connect (plan.md §8.1).
+            let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+            if let Some(dir) = &exe_dir {
+                match elab_server_core::update_job::load_bundled_client_package(dir) {
+                    Ok(pkg) => initial_sessions.bundled_client = pkg,
+                    Err(e) => {
+                        let mut h = hub.lock().await;
+                        h.audit.record("app", "update.bundled_invalid", vec![], e);
+                        persist_hub_and_audit(&store, &h);
+                    }
+                }
+            }
+            crate::self_update::cleanup_old_relaunchers();
+            let sessions = Arc::new(Mutex::new(initial_sessions));
+
+            let _tasks = start_live_server_tasks(store.clone(), hub.clone(), sessions.clone()).await;
+
+            // Dedicated ~30 Hz poller for open remote viewer windows; sleeps 250 ms when idle.
+            let remote_sessions_arc = sessions.clone();
+            tokio::spawn(async move {
+                let mut open_hosts: Vec<String> = Vec::new();
+                loop {
+                    let sleep_ms = if open_hosts.is_empty() { 250 } else { 33 };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    let now = chrono::Utc::now().timestamp();
+                    let active_hosts: Vec<String> = {
+                        let s = remote_sessions_arc.lock().await;
+                        s.remote.active_hosts()
+                    };
+                    // Close viewer windows for sessions that ended on the server/client side.
+                    for old in &open_hosts {
+                        if !active_hosts.iter().any(|h| h == old) {
+                            crate::remote_viewer::close_viewer(old);
+                        }
+                    }
+                    open_hosts = active_hosts.clone();
+                    if active_hosts.is_empty() {
+                        continue;
+                    }
+                    let s = remote_sessions_arc.lock().await;
+                    for host_id in &active_hosts {
+                        let known_gen = crate::remote_viewer::known_frame_gen(host_id).unwrap_or(0);
+                        if let Some(view) = s.remote.view_if_changed(host_id, known_gen, now) {
+                            crate::remote_viewer::push_view(host_id, view);
+                        }
+                    }
+                }
+            });
+
+            let wake_handle = handle.clone();
+            let image_cache = ImageCache::new(Arc::new(move || wake_handle.wake()));
+
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let mut last_digest: Option<u64> = None;
+            let mut thumb_cache: std::collections::HashMap<String, (u64, Image)> =
+                std::collections::HashMap::new();
+            let mut seen_real_hosts = false;
+            let mut synced_initial_online = false;
+            let mut rss_tick: u8 = 0;
+            let mut updater_tick: u32 = 0;
+            let toast_timers: Arc<
+                std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+            > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break };
+                        apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, cmd).await;
+                        while let Ok(more) = rx.try_recv() {
+                            apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, more).await;
+                        }
+                        continue;
+                    }
+                    _ = tick.tick() => {}
+                }
+
+                // Updater service status every ~10 s (first poll right away); a REST
+                // `POST /api/update/restart` is picked up here as well.
+                if updater_tick.is_multiple_of(20) {
+                    poll_updater(&handle).await;
+                }
+                updater_tick = updater_tick.wrapping_add(1);
+                if std::mem::take(&mut sessions.lock().await.restart_for_update) {
+                    run_restart_for_update(&handle, &store, &hub).await;
+                }
+
+                // Refresh process working-set RAM at ~0.5 Hz instead of on every 60fps UI frame.
+                rss_tick = rss_tick.wrapping_add(1);
+                if rss_tick.is_multiple_of(4) {
+                    let rss_mb = crate::remote_viewer::current_process_working_set_mb();
+                    handle.update(move |ui, _| {
+                        if ui.server_rss_mb != rss_mb {
+                            ui.server_rss_mb = rss_mb;
+                        }
+                    });
+                }
+
+                // Auto-dismiss every toast notification in `toast-stack` after 3 seconds.
+                {
+                    let tt = toast_timers.clone();
+                    handle.update(move |ui, _| {
+                        let Ok(mut timers) = tt.lock() else { return };
+                        let now = std::time::Instant::now();
+                        let mut active: Vec<(String, String)> = Vec::new();
+
+                        let alarms = ui.alarm_ids();
+                        if !alarms.is_empty() {
+                            active.push(("alarm-banner".into(), alarms.join(",")));
+                        }
+                        if let Some(mcp_desc) = &ui.mcp_pending_approval {
+                            active.push(("mcp-banner".into(), mcp_desc.clone()));
+                        }
+                        if ui.broadcast_active {
+                            active.push((
+                                "broadcast-banner".into(),
+                                format!("{:?}", ui.broadcast_source_host),
+                            ));
+                        }
+                        for rs in &ui.remote_sessions {
+                            // Keep the signature independent of `stalled` so idle-frame flips
+                            // never repeatedly re-pop the banner during an active remote session.
+                            active.push((
+                                format!("remote-banner-{}", rs.host_id),
+                                rs.control.to_string(),
+                            ));
+                        }
+                        if let Some(job) = &ui.update_job {
+                            active.push((
+                                "update-banner".into(),
+                                format!("{}:{}", job.version, job.failed_count()),
+                            ));
+                        }
+                        if let Some(msg) = &ui.status_banner {
+                            active.push(("status-banner".into(), msg.clone()));
+                        }
+
+                        let active_keys: std::collections::HashSet<&str> =
+                            active.iter().map(|(k, _)| k.as_str()).collect();
+                        timers.retain(|k, _| active_keys.contains(k.as_str()));
+                        ui.dismissed_banners
+                            .retain(|k| active_keys.contains(k.as_str()));
+
+                        for (key, sig) in active {
+                            match timers.get(&key) {
+                                Some((prev_sig, shown_at)) if *prev_sig == sig => {
+                                    if key != "status-banner" && ui.is_banner_dismissed(&key) {
+                                        continue;
+                                    }
+                                    if now.saturating_duration_since(*shown_at)
+                                        >= Duration::from_secs(3)
+                                    {
+                                        ui.dismiss_banner(&key);
+                                        // Keep the entry in `timers` while this exact `(key, sig)`
+                                        // remains active; removing it would hit `_ =>` next tick
+                                        // and un-dismiss the banner in an infinite 3s blink loop.
+                                        if key == "status-banner" {
+                                            timers.remove(&key);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    // Content/state changed (e.g. new alarm or new MCP approval):
+                                    // allow the updated toast to show once.
+                                    if key != "status-banner" {
+                                        ui.dismissed_banners.remove(&key);
+                                    }
+                                    timers.insert(key, (sig, now));
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Zero-allocation u64 digest first: avoid cloning JPEG thumbnails or building
+                // PcEntry vecs when nothing changed.
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+
+                fn hash_bytes(bytes: &[u8]) -> u64 {
+                    let mut h = DefaultHasher::new();
+                    bytes.len().hash(&mut h);
+                    bytes.hash(&mut h);
+                    h.finish()
+                }
+
+                let now_unix = chrono::Utc::now().timestamp();
+                let mut hasher = DefaultHasher::new();
+                let (update_view, mut remote_summaries, collect_status, broadcast_source_host) = {
+                    let s = sessions.lock().await;
+                    let bcast_src = s.broadcast.as_ref().and_then(|b| b.source_host_id.clone());
+                    bcast_src.hash(&mut hasher);
+                    let view = s.client_update.as_ref().map(|j| j.view(now_unix));
+                    let mut remotes = Vec::new();
+                    for hid in s.remote.active_hosts() {
+                        if let Some(rs) = s.remote.get(&hid) {
+                            remotes.push(RemoteSessionSummary {
+                                host_id: hid,
+                                control: rs.control,
+                                stalled: now_unix.saturating_sub(rs.last_frame_unix)
+                                    >= elab_server_core::remote::REMOTE_STALL_SECS,
+                                width: rs.screen_w,
+                                height: rs.screen_h,
+                            });
+                        }
+                    }
+                    let collect_summary = s.collect_job_id.as_ref().map(|jid| {
+                        let saved_count = s.collect_saved.iter().filter(|r| r.write_error.is_none()).count();
+                        let failed_count = s.collect_saved.iter().filter(|r| r.write_error.is_some()).count();
+                        let total_bytes: u64 = s.collect_saved.iter().map(|r| r.bytes as u64).sum();
+                        let out_dir = match (&s.collect_dir, &s.collect_folder_name) {
+                            (Some(d), Some(f)) => d.join(f).to_string_lossy().into_owned(),
+                            (Some(d), None) => d.to_string_lossy().into_owned(),
+                            _ => String::new(),
+                        };
+                        let recent_items: Vec<String> = s
+                            .collect_saved
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .map(|r| {
+                                if let Some(err) = &r.write_error {
+                                    format!("{} · {} (HATA: {err})", r.host_id, r.rel_path)
+                                } else {
+                                    format!("{} · {} ({} KB)", r.host_id, r.rel_path, (r.bytes as u64).div_ceil(1024))
+                                }
+                            })
+                            .collect();
+                        CollectStatusSummary {
+                            job_id: jid.clone(),
+                            out_dir,
+                            saved_count,
+                            failed_count,
+                            total_bytes,
+                            recent_items,
+                        }
+                    });
+                    if let Some(cs) = &collect_summary {
+                        cs.job_id.hash(&mut hasher);
+                        cs.saved_count.hash(&mut hasher);
+                        cs.failed_count.hash(&mut hasher);
+                        cs.total_bytes.hash(&mut hasher);
+                    }
+                    // Order-independent XOR/sum over per-host thumbnail hashes.
+                    let mut thumb_fold: u64 = s.thumbs.len() as u64;
+                    for (hid, bytes) in &s.thumbs {
+                        let mut th = DefaultHasher::new();
+                        hid.hash(&mut th);
+                        hash_bytes(bytes).hash(&mut th);
+                        thumb_fold ^= th.finish();
+                    }
+                    thumb_fold.hash(&mut hasher);
+                    (view, remotes, collect_summary, bcast_src)
+                };
+                remote_summaries.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+                for r in &remote_summaries {
+                    r.host_id.hash(&mut hasher);
+                    r.control.hash(&mut hasher);
+                    r.stalled.hash(&mut hasher);
+                    r.width.hash(&mut hasher);
+                    r.height.hash(&mut hasher);
+                }
+                if let Some(v) = &update_view {
+                    v.version.hash(&mut hasher);
+                    (v.package_bytes / 1024).hash(&mut hasher);
+                    for (id, e) in &v.hosts {
+                        id.hash(&mut hasher);
+                        std::mem::discriminant(&e.status).hash(&mut hasher);
+                        e.message.hash(&mut hasher);
+                    }
+                }
+
+                {
+                    let mut h = hub.lock().await;
+                    h.hosts.len().hash(&mut hasher);
+                    h.sites_version.hash(&mut hasher);
+                    h.enroll.active_code().hash(&mut hasher);
+                    h.approvals.pending().into_iter().next().map(|a| a.id).hash(&mut hasher);
+                    h.broadcast_active.hash(&mut hasher);
+                    (!h.emergency_hash.is_empty()).hash(&mut hasher);
+                    h.unlock_on_disconnect.hash(&mut hasher);
+                    h.mcp_screenshot_enabled.hash(&mut hasher);
+                    h.alerts.len().hash(&mut hasher);
+                    if let Some(e) = h.audit.recent(1).last() {
+                        e.timestamp.hash(&mut hasher);
+                        e.action.hash(&mut hasher);
+                        e.result.hash(&mut hasher);
+                    }
+                    for p in h.hosts.values() {
+                        p.id.hash(&mut hasher);
+                        p.alias.hash(&mut hasher);
+                        p.online.hash(&mut hasher);
+                        p.locked.hash(&mut hasher);
+                        p.freeze.supported.hash(&mut hasher);
+                        p.freeze.current_enabled.hash(&mut hasher);
+                        p.freeze.next_enabled.hash(&mut hasher);
+                        std::mem::discriminant(&p.freeze.canary).hash(&mut hasher);
+                        p.freeze.authorized.hash(&mut hasher);
+                        p.freeze.overlay_used_mb.hash(&mut hasher);
+                        p.usb_blocked.hash(&mut hasher);
+                        p.internet_blocked.hash(&mut hasher);
+                        p.sites_enabled.hash(&mut hasher);
+                        p.fg_app.hash(&mut hasher);
+                        p.account_name.hash(&mut hasher);
+                        p.folder_used_mb.hash(&mut hasher);
+                        p.service_ram_mb.to_bits().hash(&mut hasher);
+                        p.helper_ram_mb.to_bits().hash(&mut hasher);
+                        if let Some(r) = &p.last_result {
+                            r.request_id.hash(&mut hasher);
+                            r.ok.hash(&mut hasher);
+                            r.at_unix.hash(&mut hasher);
+                        }
+                    }
+                }
+                let quick_digest = hasher.finish();
+
+                if last_digest != Some(quick_digest) {
+                    last_digest = Some(quick_digest);
+                    {
+                        let s = sessions.lock().await;
+                        thumb_cache.retain(|k, _| s.thumbs.contains_key(k));
+                        for (hid, bytes) in &s.thumbs {
+                            if bytes.is_empty() {
+                                thumb_cache.remove(hid);
+                                continue;
+                            }
+                            let h = hash_bytes(bytes);
+                            if thumb_cache.get(hid).is_some_and(|(old_h, _)| *old_h == h) {
+                                continue;
+                            }
+                            let img = image_cache.load(bytes.as_slice());
+                            thumb_cache.insert(hid.clone(), (h, img));
+                        }
+                    }
+                    let update_summary: Option<UpdateJobSummary> = update_view.as_ref().map(|v| UpdateJobSummary {
+                        version: v.version.clone(),
+                        package_kb: v.package_bytes / 1024,
+                        hosts: v
+                            .hosts
+                            .iter()
+                            .map(|(id, e)| UpdateHostItem {
+                                host_id: id.clone(),
+                                status: e.status,
+                                message: e.message.clone(),
+                                woken_by_wol: e.woken_by_wol,
+                            })
+                            .collect(),
+                    });
+                    let (
+                        pcs,
+                        sites,
+                        sites_ver,
+                        enroll_open,
+                        enroll_code,
+                        pending_approval,
+                        broadcast,
+                        emergency_configured,
+                        unlock_on_disconnect,
+                        mcp_screenshot_enabled,
+                        audit_snap,
+                    ) = {
+                        let mut h = hub.lock().await;
+                        let pcs: Vec<PcEntry> = h
+                            .hosts
+                            .values()
+                            .map(|host| {
+                                let img = thumb_cache.get(&host.id).map(|(_, img)| img.clone());
+                                let u_st = update_view
+                                    .as_ref()
+                                    .and_then(|v| v.hosts.get(&host.id))
+                                    .map(|e| e.status);
+                                host_to_pc_entry(host, img, u_st)
+                            })
+                            .collect();
+                        let code = h.enroll.active_code().map(str::to_owned);
+                        let pending = h.approvals.pending().into_iter().next();
+                        (
+                            pcs,
+                            h.blocked_sites.clone(),
+                            h.sites_version,
+                            code.is_some(),
+                            code.unwrap_or_else(|| "------".into()),
+                            pending,
+                            h.broadcast_active,
+                            !h.emergency_hash.is_empty(),
+                            h.unlock_on_disconnect,
+                            h.mcp_screenshot_enabled,
+                            h.audit.clone(),
+                        )
+                    };
+                    let first_real_sync = !seen_real_hosts && !pcs.is_empty();
+                    let has_online_now = pcs.iter().any(|p| p.status != PcStatus::Offline);
+                    let first_online_sync = !synced_initial_online && has_online_now;
+                    if !pcs.is_empty() {
+                        seen_real_hosts = true;
+                    }
+                    if has_online_now {
+                        synced_initial_online = true;
+                    }
+                    let formatted_code = if enroll_code.len() == 6 {
+                        format!("{} {}", &enroll_code[..3], &enroll_code[3..])
+                    } else {
+                        enroll_code
+                    };
+                    handle.update(move |ui, _| {
+                        let prev_alarms: Vec<String> = ui.alarm_ids().into_iter().map(str::to_owned).collect();
+                        let all_filtered_were_selected = !first_real_sync && ui.all_filtered_selected();
+                        ui.pcs = pcs;
+                        if first_real_sync {
+                            ui.selected_ids.clear();
+                            ui.selected_id.clear();
+                            ui.select_all_filtered();
+                        } else {
+                            ui.selected_ids.retain(|id| ui.pcs.iter().any(|p| &p.id == id));
+                            if all_filtered_were_selected || (first_online_sync && ui.selected_ids.is_empty()) {
+                                ui.select_all_filtered();
+                            }
+                            if !ui.selected_id.is_empty() && !ui.pcs.iter().any(|p| p.id == ui.selected_id) {
+                                ui.selected_id = ui.selected_ids.iter().next().cloned().unwrap_or_default();
+                            }
+                        }
+                        let next_alarms: Vec<String> = ui.alarm_ids().into_iter().map(str::to_owned).collect();
+                        if next_alarms != prev_alarms && !next_alarms.is_empty() {
+                            ui.dismissed_banners.remove("alarm-banner");
+                        }
+                        ui.blocked_sites = sites;
+                        ui.sites_version = sites_ver;
+                        ui.enroll_open = enroll_open;
+                        ui.enroll_code = formatted_code;
+                        ui.collect_status = collect_status;
+                        if broadcast && !ui.broadcast_active {
+                            ui.dismissed_banners.remove("broadcast-banner");
+                        }
+                        if !broadcast {
+                            ui.broadcast_targets.clear();
+                            ui.broadcast_source_host = None;
+                        } else {
+                            ui.broadcast_source_host = broadcast_source_host;
+                        }
+                        ui.broadcast_active = broadcast;
+                        ui.remote_sessions = remote_summaries;
+                        ui.emergency_configured = emergency_configured;
+                        ui.unlock_on_disconnect = unlock_on_disconnect;
+                        ui.mcp_screenshot_enabled = mcp_screenshot_enabled;
+                        ui.audit = audit_snap;
+                        let new_upd_ver = update_summary.as_ref().map(|u| u.version.clone());
+                        let old_upd_ver = ui.update_job.as_ref().map(|u| u.version.clone());
+                        if new_upd_ver != old_upd_ver && new_upd_ver.is_some() {
+                            ui.dismissed_banners.remove("update-banner");
+                        }
+                        ui.update_job = update_summary;
+                        if let Some(p) = pending_approval {
+                            if ui.mcp_pending_id.as_deref() != Some(p.id.as_str()) {
+                                ui.dismissed_banners.remove("mcp-banner");
+                            }
+                            ui.mcp_pending_id = Some(p.id);
+                            ui.mcp_pending_approval =
+                                Some(format!("{} → {}: {}", p.actor, p.action, p.targets.join(", ")));
+                        } else {
+                            ui.mcp_pending_id = None;
+                            ui.mcp_pending_approval = None;
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    LiveBridge { tx }
+}
+
+fn persist_hub_and_audit(store: &ServerStore, hub: &ServerHub) {
+    let _ = store.save_state(hub);
+    if let Some(last) = hub.audit.recent(1).last() {
+        let _ = store.append_audit(last);
+    }
+}
+
+async fn apply_ui_command(
+    handle: &AppHandle<AppState>,
+    store: &Arc<ServerStore>,
+    hub: &Arc<Mutex<ServerHub>>,
+    sessions: &Arc<Mutex<LiveSessions>>,
+    viewer_bridge: &LiveBridge,
+    cmd: UiCommand,
+) {
+    match cmd {
+        UiCommand::SetLock { host_id, locked } => {
+            {
+                let mut h = hub.lock().await;
+                let _ = h.set_lock(
+                    "app",
+                    &TargetSelector { ids: vec![host_id.clone()], ..Default::default() },
+                    locked,
+                    false,
+                );
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let act = if locked {
+                    ClientAction::Lock { text: None }
+                } else {
+                    ClientAction::Unlock
+                };
+                let _ = tx.send_action(act).await;
+            }
+        }
+        UiCommand::LockAll | UiCommand::UnlockAll => {
+            let locked = matches!(cmd, UiCommand::LockAll);
+            {
+                let mut h = hub.lock().await;
+                let _ = h.set_lock("app", &TargetSelector { all: true, ..Default::default() }, locked, false);
+                persist_hub_and_audit(store, &h);
+            }
+            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
+            for tx in all_tx {
+                let act = if locked { ClientAction::Lock { text: None } } else { ClientAction::Unlock };
+                let _ = tx.send_action(act).await;
+            }
+        }
+        UiCommand::RefreezeAllAlarms => {
+            let alarm_ids: Vec<String> = {
+                let mut h = hub.lock().await;
+                let ids: Vec<String> = h.alerts.iter().map(|a| a.host_id.clone()).collect();
+                if !ids.is_empty() {
+                    h.audit.record("app", "freeze.refreeze", ids.clone(), "ok");
+                    persist_hub_and_audit(store, &h);
+                }
+                ids
+            };
+            let senders: Vec<_> = {
+                let s = sessions.lock().await;
+                alarm_ids.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+            };
+            for tx in senders {
+                let _ = tx.send_action(ClientAction::FreezeSet { enabled: true, reboot: true }).await;
+            }
+        }
+        UiCommand::WakeHost { host_id } => {
+            let mac = {
+                let mut h = hub.lock().await;
+                let mac = h.hosts.get(&host_id).map(|x| x.mac.clone());
+                h.audit.record("app", "wake", vec![host_id.clone()], "ok");
+                persist_hub_and_audit(store, &h);
+                mac
+            };
+            if let Some(mac) = mac.filter(|m| !m.is_empty()) {
+                let _ = send_wol_packet(&mac, None).await;
+            }
+        }
+        UiCommand::PowerHost { host_id, kind } => {
+            {
+                let mut h = hub.lock().await;
+                let act = match kind {
+                    PowerKind::Reboot => "reboot",
+                    PowerKind::Shutdown => "shutdown",
+                };
+                h.audit.record("app", act, vec![host_id.clone()], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let _ = tx.send_action(ClientAction::Power { kind }).await;
+            }
+        }
+        UiCommand::SendMessage { target_host_id, text, timeout_s } => {
+            {
+                let mut h = hub.lock().await;
+                let targets = target_host_id
+                    .clone()
+                    .map(|id| vec![id])
+                    .unwrap_or_else(|| vec!["all".into()]);
+                h.audit.record("app", "message", targets, "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            let senders: Vec<_> = {
+                let s = sessions.lock().await;
+                match &target_host_id {
+                    Some(id) => s.senders.get(id).cloned().into_iter().collect(),
+                    None => s.senders.values().cloned().collect(),
+                }
+            };
+            for tx in senders {
+                let _ = tx
+                    .send_action(ClientAction::Message {
+                        text: text.clone(),
+                        timeout_s,
+                    })
+                    .await;
+            }
+        }
+        UiCommand::FreezeHost { host_id, enabled, reboot } => {
+            {
+                let mut h = hub.lock().await;
+                let act = if enabled { "freeze_on" } else { "freeze_off" };
+                h.audit.record("app", act, vec![host_id.clone()], if reboot { "reboot" } else { "next-boot" });
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let _ = tx.send_action(ClientAction::FreezeSet { enabled, reboot }).await;
+            }
+        }
+        UiCommand::FreezeServicing { host_id } => {
+            {
+                let mut h = hub.lock().await;
+                h.audit.record("app", "freeze_servicing", vec![host_id.clone()], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let _ = tx.send_action(ClientAction::FreezeServicing).await;
+            }
+        }
+        UiCommand::FolderClear { host_id } => {
+            {
+                let mut h = hub.lock().await;
+                h.audit.record("app", "folder_clear", vec![host_id.clone()], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+                let _ = tx.send_action(ClientAction::FolderClear).await;
+            }
+        }
+        UiCommand::IssueUninstallCode { host_id } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let banner = {
+                let mut h = hub.lock().await;
+                match elab_server_core::rest::issue_uninstall_code_for_host(&shared, &mut h, "app", &host_id) {
+                    Ok((code, _)) => format!("{host_id} 10 dk kaldırma kodu: {code}"),
+                    Err(axum_code) if axum_code.as_u16() == 409 => {
+                        format!("{host_id}: eski kayıt (kaldırma sırrı yok — yeniden kaydedin).")
+                    }
+                    Err(_) => format!("{host_id}: kaldırma kodu üretilemedi (kayıtlı değil)."),
+                }
+            };
+            handle.update(move |ui, _| {
+                ui.status_banner = Some(banner);
+            });
+        }
+        UiCommand::ExportBackup { path, password } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let banner = match elab_server_core::rest::export_backup_to_path(&shared, "app", &path, password).await {
+                Ok(bytes) => format!("Şifreli yedek kaydedildi ({} KB): {path}", bytes / 1024),
+                Err(e) => format!("Yedek alınamadı: {e}"),
+            };
+            handle.update(move |ui, _| {
+                ui.status_banner = Some(banner);
+            });
+        }
+        UiCommand::ImportBackup { path, password } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let banner = match elab_server_core::rest::import_backup_from_path(&shared, "app", &path, password).await {
+                Ok(lab) => format!("Yedek geri yüklendi ({lab}). CA değişikliği için ELab'ü yeniden başlatın."),
+                Err(e) => format!("Yedek geri yüklenemedi: {e}"),
+            };
+            handle.update(move |ui, _| {
+                ui.status_banner = Some(banner);
+            });
+        }
+        UiCommand::SetGlobalUsb { blocked } => {
+            {
+                let mut h = hub.lock().await;
+                for host in h.hosts.values_mut() {
+                    host.usb_blocked = blocked;
+                }
+                h.audit.record("app", if blocked { "usb_block" } else { "usb_unblock" }, vec!["all".into()], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
+            for tx in all_tx {
+                let _ = tx.send_action(ClientAction::UsbSet { blocked }).await;
+            }
+        }
+        UiCommand::SetGlobalWan { blocked } => {
+            {
+                let mut h = hub.lock().await;
+                for host in h.hosts.values_mut() {
+                    host.internet_blocked = blocked;
+                }
+                h.audit.record("app", if blocked { "internet_off" } else { "internet_on" }, vec!["all".into()], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
+            for tx in all_tx {
+                let teacher_ip = if blocked && !tx.server_local_ip.is_empty() {
+                    tx.server_local_ip.clone()
+                } else {
+                    String::new()
+                };
+                let _ = tx
+                    .send_action(ClientAction::InternetSet {
+                        blocked,
+                        teacher_ip,
+                        proxy_addr: None,
+                    })
+                    .await;
+            }
+        }
+        UiCommand::SetGlobalSites { enabled } => {
+            let (ver, domains) = {
+                let mut h = hub.lock().await;
+                for host in h.hosts.values_mut() {
+                    host.sites_enabled = enabled;
+                }
+                h.audit.record("app", if enabled { "sites_on" } else { "sites_off" }, vec!["all".into()], "ok");
+                persist_hub_and_audit(store, &h);
+                (h.sites_version, h.blocked_sites.clone())
+            };
+            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
+            for tx in all_tx {
+                let _ = tx
+                    .send_action(ClientAction::SitesSet {
+                        enabled,
+                        version: ver,
+                        domains: domains.clone(),
+                    })
+                    .await;
+            }
+        }
+        UiCommand::ReplaceSites { domains } => {
+            let (ver, clean, active_hosts) = {
+                let mut h = hub.lock().await;
+                let _ = h.replace_blocked_sites("app", &domains);
+                persist_hub_and_audit(store, &h);
+                let active: Vec<String> = h
+                    .hosts
+                    .values()
+                    .filter(|host| host.sites_enabled)
+                    .map(|host| host.id.clone())
+                    .collect();
+                (h.sites_version, h.blocked_sites.clone(), active)
+            };
+            let senders: Vec<_> = {
+                let s = sessions.lock().await;
+                active_hosts.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+            };
+            for tx in senders {
+                let _ = tx
+                    .send_action(ClientAction::SitesSet {
+                        enabled: true,
+                        version: ver,
+                        domains: clean.clone(),
+                    })
+                    .await;
+            }
+        }
+        UiCommand::SetBroadcast { active, target_host_ids, source_host_id } => {
+            let prev_student_src = sessions
+                .lock()
+                .await
+                .broadcast
+                .as_ref()
+                .and_then(|b| b.source_host_id.clone());
+
+            if active && let Some(ref src_id) = source_host_id {
+                // Start controllable remote capture from the source student PC and open it in
+                // a separate windowed viewer on the teacher PC (not fullscreen).
+                if let Err(msg) =
+                    remote_start(hub, sessions, Some(store.as_ref()), src_id, "app", true, 30).await
+                {
+                    let banner = format!("{src_id} ekranı yayınlanamadı: {msg}");
+                    handle.update(move |ui, _| {
+                        ui.broadcast_active = false;
+                        ui.broadcast_source_host = None;
+                        ui.status_banner = Some(banner);
+                    });
+                    return;
+                }
+                crate::remote_viewer::open_or_update_viewer(
+                    src_id.clone(),
+                    true,
+                    viewer_bridge.clone(),
+                );
+            }
+
+            let student_capturer: Option<elab_server_core::broadcast::FrameCapturer> =
+                if active {
+                    source_host_id.as_ref().map(|src_id| {
+                        let sess_ref = sessions.clone();
+                        let src_key = src_id.clone();
+                        let cap: elab_server_core::broadcast::FrameCapturer =
+                            Arc::new(move |out: &mut elab_server_core::broadcast::CapturedFrame| {
+                                let Ok(s) = sess_ref.try_lock() else {
+                                    return !out.bgra.is_empty();
+                                };
+                                let Some(r) = s.remote.get(&src_key) else {
+                                    return false;
+                                };
+                                let fb = r.framebuffer();
+                                let sw = usize::from(r.screen_w);
+                                let sh = usize::from(r.screen_h);
+                                let ew = sw & !1;
+                                let eh = sh & !1;
+                                if ew < 64 || eh < 64 || fb.len() != sw * sh * 4 {
+                                    return false;
+                                }
+                                let needed = ew * eh * 4;
+                                if out.bgra.len() != needed {
+                                    out.bgra.resize(needed, 0);
+                                }
+                                if ew == sw && eh == sh {
+                                    out.bgra.copy_from_slice(fb);
+                                } else {
+                                    let src_stride = sw * 4;
+                                    let dst_stride = ew * 4;
+                                    for y in 0..eh {
+                                        out.bgra[y * dst_stride..(y + 1) * dst_stride]
+                                            .copy_from_slice(&fb[y * src_stride..y * src_stride + dst_stride]);
+                                    }
+                                }
+                                out.width = ew as u16;
+                                out.height = eh as u16;
+                                true
+                            });
+                        cap
+                    })
+                } else {
+                    None
+                };
+
+            let (frame, target_tx, stopped_src) = {
+                let mut h = hub.lock().await;
+                let mut s = sessions.lock().await;
+                let (frame, stopped_src) = if active {
+                    let msg = elab_server_core::transport::start_live_broadcast_with_source(
+                        &mut h,
+                        &mut s,
+                        false,
+                        None,
+                        target_host_ids.as_deref(),
+                        source_host_id.clone(),
+                        student_capturer,
+                    );
+                    (
+                        Frame {
+                            kind: FrameKind::ShowStart,
+                            header_json: serde_json::to_string(&msg).unwrap_or_default(),
+                            payload: Vec::new(),
+                        },
+                        prev_student_src.filter(|p| source_host_id.as_deref() != Some(p.as_str())),
+                    )
+                } else {
+                    let prev = stop_live_broadcast(&mut h, &mut s);
+                    (
+                        Frame {
+                            kind: FrameKind::ShowStop,
+                            header_json: "{}".into(),
+                            payload: Vec::new(),
+                        },
+                        prev,
+                    )
+                };
+                let (audit_targets, senders): (Vec<String>, Vec<_>) = match (active, target_host_ids) {
+                    (true, Some(ids)) if !ids.is_empty() => {
+                        let list: Vec<_> = ids
+                            .iter()
+                            .filter(|id| source_host_id.as_deref() != Some(id.as_str()))
+                            .filter_map(|id| s.senders.get(id).cloned())
+                            .collect();
+                        (ids, list)
+                    }
+                    _ => {
+                        let list: Vec<_> = s
+                            .senders
+                            .iter()
+                            .filter(|(id, _)| !active || source_host_id.as_deref() != Some(id.as_str()))
+                            .map(|(_, tx)| tx.clone())
+                            .collect();
+                        let targets = if let Some(ref src) = source_host_id {
+                            vec![format!("from:{src}")]
+                        } else {
+                            vec!["all".into()]
+                        };
+                        (targets, list)
+                    }
+                };
+                h.audit.record("app", if active { "show_start" } else { "show_stop" }, audit_targets, "ok");
+                persist_hub_and_audit(store, &h);
+                (frame, senders, stopped_src)
+            };
+            for tx in target_tx {
+                let _ = tx.control.send(frame.clone()).await;
+            }
+            if let Some(old_src) = stopped_src {
+                remote_stop(hub, sessions, Some(store.as_ref()), &old_src, "app").await;
+                crate::remote_viewer::close_viewer(&old_src);
+            }
+        }
+        UiCommand::ToggleEnroll { open } => {
+            let formatted = {
+                let mut h = hub.lock().await;
+                let code = if open {
+                    Some(h.enroll.open().to_owned())
+                } else {
+                    h.enroll.close();
+                    None
+                };
+                h.audit.record("app", if open { "enroll.open" } else { "enroll.close" }, vec![], "ok");
+                persist_hub_and_audit(store, &h);
+                match code {
+                    Some(c) if c.len() == 6 => format!("{} {}", &c[..3], &c[3..]),
+                    Some(c) => c,
+                    None => "------".into(),
+                }
+            };
+            handle.update(move |ui, _| {
+                ui.enroll_open = open;
+                ui.enroll_code = formatted;
+            });
+        }
+        UiCommand::RotateEnrollCode => {
+            let formatted = {
+                let mut h = hub.lock().await;
+                let c = h.enroll.open().to_owned();
+                h.audit.record("app", "enroll.rotate", vec![], "ok");
+                persist_hub_and_audit(store, &h);
+                if c.len() == 6 { format!("{} {}", &c[..3], &c[3..]) } else { c }
+            };
+            handle.update(move |ui, _| {
+                ui.enroll_open = true;
+                ui.enroll_code = formatted;
+            });
+        }
+        UiCommand::DecideMcpApproval { approval_id, approved } => {
+            // Must go through the shared path so an approved MCP request is actually dispatched
+            // (with its original parameters) instead of only being marked "approved".
+            let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+            let _ = elab_server_core::rest::decide_approval(&shared, "app", &approval_id, approved).await;
+        }
+        UiCommand::SetSettings { unlock_on_disconnect, mcp_screenshot } => {
+            {
+                let mut h = hub.lock().await;
+                h.unlock_on_disconnect = unlock_on_disconnect;
+                h.mcp_screenshot_enabled = mcp_screenshot;
+                h.audit.record(
+                    "app",
+                    "settings.update",
+                    vec![],
+                    format!("unlock_on_disconnect={unlock_on_disconnect} mcp_screenshot={mcp_screenshot}"),
+                );
+                persist_hub_and_audit(store, &h);
+            }
+            broadcast_client_config(hub, sessions).await;
+        }
+        UiCommand::SetEmergencyPassword { password } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let (ok, banner) = match elab_server_core::rest::update_emergency_settings(
+                &shared,
+                "app",
+                password,
+                None,
+            )
+            .await
+            {
+                Ok(()) => (true, "Acil durum parolası güncellendi (yalnız Argon2id özeti istemcilere dağıtıldı).".into()),
+                Err((_, msg)) => (false, format!("Acil durum parolası kaydedilemedi: {msg}")),
+            };
+            handle.update(move |ui, _| {
+                if ok {
+                    ui.emergency_configured = true;
+                }
+                ui.status_banner = Some(banner);
+            });
+        }
+        UiCommand::StartClientUpdate => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let selector = TargetSelector { all: true, ..Default::default() };
+            let banner = match elab_server_core::rest::start_client_update(&shared, "app", &selector, true, false)
+                .await
+            {
+                Ok(val) => {
+                    let ver = val["job"]["version"].as_str().unwrap_or("?");
+                    let woken = val["woken"].as_u64().unwrap_or(0);
+                    format!("İstemci güncellemesi v{ver} başlatıldı (WoL ile uyandırılan: {woken}).")
+                }
+                Err((_, msg)) => format!("İstemci güncellemesi reddedildi: {msg}"),
+            };
+            handle.update(move |ui, _| {
+                ui.status_banner = Some(banner);
+            });
+        }
+        UiCommand::CheckUpdates => {
+            let r = elab_server_core::rest::updater_call(elab_update::ipc::UpdaterRequest::Check).await;
+            apply_updater_reply(handle, r, true);
+        }
+        UiCommand::SetUpdateChannel { channel } => {
+            let r = elab_server_core::rest::updater_call(elab_update::ipc::UpdaterRequest::SetChannel { channel }).await;
+            if r.as_ref().is_ok_and(|r| r.ok) {
+                let mut h = hub.lock().await;
+                h.audit.record("app", "update.channel", vec![], channel.as_str().to_owned());
+                persist_hub_and_audit(store, &h);
+            }
+            apply_updater_reply(handle, r, true);
+        }
+        UiCommand::RestartForUpdate => run_restart_for_update(handle, store, hub).await,
+        UiCommand::CancelUpdateJob => {
+            if let Some(job) = sessions.lock().await.client_update.take() {
+                let mut h = hub.lock().await;
+                h.audit.record(
+                    "app",
+                    "update.clients_cancel",
+                    job.hosts.keys().cloned().collect(),
+                    job.version().to_owned(),
+                );
+                persist_hub_and_audit(store, &h);
+            }
+        }
+        UiCommand::RemoteStart { host_id, control, max_fps } => {
+            match remote_start(hub, sessions, Some(store.as_ref()), &host_id, "app", control, max_fps).await {
+                Ok(()) => {
+                    crate::remote_viewer::open_or_update_viewer(
+                        host_id.clone(),
+                        control,
+                        viewer_bridge.clone(),
+                    );
+                }
+                Err(msg) => {
+                    let banner = format!("{host_id} uzaktan oturum başlatılamadı: {msg}");
+                    handle.update(move |ui, _| ui.status_banner = Some(banner));
+                }
+            }
+        }
+        UiCommand::RemoteStop { host_id } => {
+            remote_stop(hub, sessions, Some(store.as_ref()), &host_id, "app").await;
+            crate::remote_viewer::close_viewer(&host_id);
+            // If this host was the active student-broadcast source, stop the broadcast too so
+            // other students are not left frozen on the last frame.
+            let stop_bcast_senders = {
+                let mut h = hub.lock().await;
+                let mut s = sessions.lock().await;
+                let is_src = s
+                    .broadcast
+                    .as_ref()
+                    .and_then(|b| b.source_host_id.as_deref())
+                    == Some(host_id.as_str());
+                if is_src {
+                    let _ = stop_live_broadcast(&mut h, &mut s);
+                    h.audit.record("app", "show_stop", vec![format!("from:{host_id}")], "ok");
+                    persist_hub_and_audit(store, &h);
+                    Some(s.senders.values().cloned().collect::<Vec<_>>())
+                } else {
+                    None
+                }
+            };
+            if let Some(senders) = stop_bcast_senders {
+                let stop_frame = Frame {
+                    kind: FrameKind::ShowStop,
+                    header_json: "{}".into(),
+                    payload: Vec::new(),
+                };
+                for tx in senders {
+                    let _ = tx.control.send(stop_frame.clone()).await;
+                }
+                handle.update(|ui, _| {
+                    ui.broadcast_active = false;
+                    ui.broadcast_source_host = None;
+                    ui.broadcast_targets.clear();
+                });
+            }
+        }
+        UiCommand::RemoteInput { host_id, event } => {
+            let _ = remote_input(sessions, &host_id, event).await;
+        }
+        UiCommand::PickSendFiles => {
+            let handle_c = handle.clone();
+            tokio::task::spawn_blocking(move || {
+                let picked = crate::capture::pick_files_dialog();
+                if !picked.is_empty() {
+                    handle_c.update(move |ui, _| {
+                        for p in picked {
+                            if !ui.send_file_paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                                ui.send_file_paths.push(p);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        UiCommand::SendFiles { to, paths, target_host_ids } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let selector = TargetSelector {
+                ids: target_host_ids,
+                ..Default::default()
+            };
+            let banner = match elab_server_core::rest::send_files_from_ui(&shared, to.clone(), paths, &selector).await {
+                Ok((sent_count, dispatched, errs)) if errs.is_empty() => {
+                    format!("{sent_count} dosya {dispatched} PC'ye ({to}) gönderildi.")
+                }
+                Ok((sent_count, dispatched, errs)) => {
+                    format!("{sent_count} dosya {dispatched} PC'ye gönderildi; atlanan: {}", errs.join(", "))
+                }
+                Err(e) => format!("Dosya gönderilemedi: {e}"),
+            };
+            handle.update(move |ui, _| ui.status_banner = Some(banner));
+        }
+        UiCommand::CollectFiles {
+            from,
+            pattern,
+            out_dir,
+            by_student_folder,
+            save_warning,
+            lock_after,
+            target_host_ids,
+        } => {
+            let shared = elab_server_core::rest::SharedHub::live(
+                hub.clone(),
+                sessions.clone(),
+                store.clone(),
+            );
+            let selector = TargetSelector {
+                ids: target_host_ids,
+                ..Default::default()
+            };
+            let banner = match elab_server_core::rest::collect_files_from_ui(
+                &shared,
+                from,
+                pattern,
+                out_dir,
+                by_student_folder,
+                save_warning,
+                lock_after,
+                &selector,
+            )
+            .await
+            {
+                Ok((_job_id, dispatched, full_out)) => {
+                    format!("{dispatched} PC'den dosya toplama başlatıldı → {full_out}")
+                }
+                Err(e) => format!("Dosya toplama başlatılamadı: {e}"),
+            };
+            handle.update(move |ui, _| ui.status_banner = Some(banner));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_and_turkish_menu_are_valid() {
+        let icon = build_tray_icon();
+        let menu = build_tray_menu();
+        assert_eq!(menu.len(), 7);
+        assert!(menu.iter().any(|item| format!("{item:?}").contains("Tüm Ekranları Kilitle")));
+        assert!(menu.iter().any(|item| format!("{item:?}").contains("Çıkış")));
+        let _ = icon;
+    }
+
+    #[test]
+    fn host_to_pc_entry_maps_freeze_tamper_pro_and_live_status() {
+        use elab_proto::messages::{CanaryStatus, FreezeSummary};
+
+        let mut host = HostRecord::enrolled("PC-09", "PC-09", "01", "deadbeef");
+        host.online = true;
+        host.locked = true;
+        host.service_ram_mb = 7.0;
+        host.helper_ram_mb = 14.0;
+        host.freeze = FreezeSummary {
+            supported: true,
+            current_enabled: false,
+            next_enabled: false,
+            authorized: false,
+            canary: CanaryStatus::Fail,
+            overlay_used_mb: 2048,
+            overlay_max_mb: 8192,
+            ..Default::default()
+        };
+        host.last_result = Some(elab_server_core::hub::LastCommandResult {
+            request_id: "req-41".into(),
+            action: "freeze_setup".into(),
+            ok: false,
+            message: "BitLocker açık".into(),
+            at_unix: 1_700_000_000,
+        });
+        let entry = host_to_pc_entry(&host, None, None);
+        assert_eq!(entry.status, PcStatus::Locked);
+        assert_eq!(entry.freeze, FreezeStatus::TamperedAlarm);
+        assert!(entry.alarm_note.is_some());
+        assert_eq!(entry.ram_label, "7+14 MB");
+        assert!((entry.overlay_gb - 2.0).abs() < 0.01);
+        let lr = entry.last_result.as_ref().expect("last_result mapped");
+        assert!(!lr.ok);
+        assert_eq!(lr.action, "freeze_setup");
+        assert_eq!(lr.message, "BitLocker açık");
+
+        host.online = false;
+        host.freeze.supported = false;
+        let pro_entry = host_to_pc_entry(&host, None, None);
+        assert_eq!(pro_entry.status, PcStatus::Offline);
+        assert_eq!(pro_entry.freeze, FreezeStatus::UnsupportedPro);
+        assert_eq!(pro_entry.ram_label, "—");
+    }
+}

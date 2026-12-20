@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Phase 1b teacher screen broadcast sender (`7445/udp`, TTL=1, AES-256-GCM + 64x64 zstd tiles).
+//! Pure safe Rust (`#![forbid(unsafe_code)]`): platform screen capture is injected via
+//! `FrameCapturer` from `server-ui` so `server-core` stays OS-agnostic and unit-testable.
+
+#![forbid(unsafe_code)]
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use elab_proto::messages::ShowStartMsg;
+use elab_stream::{StreamSealer, TILE_SIZE, multicast_group_from_ca};
+use sha2::{Digest, Sha256};
+use tokio::net::UdpSocket;
+
+/// Top-down 32-bit BGRA frame captured from the teacher display.
+#[derive(Clone, Debug, Default)]
+pub struct CapturedFrame {
+    pub width: u16,
+    pub height: u16,
+    pub bgra: Vec<u8>,
+}
+
+/// Pluggable screen capture callback (implemented via DXGI Desktop Duplication + GDI fallback in `server-ui`).
+/// Writes directly into the caller-owned `CapturedFrame` buffer so steady-state frames
+/// allocate zero heap memory.
+pub type FrameCapturer = Arc<dyn Fn(&mut CapturedFrame) -> bool + Send + Sync>;
+
+/// Single H.264 Annex-B access unit emitted by a hardware/Media Foundation encoder.
+#[derive(Clone, Debug, Default)]
+pub struct EncodedVideoFrame {
+    pub is_keyframe: bool,
+    pub annex_b: Vec<u8>,
+}
+
+/// Pluggable stateful H.264 video encoder instance: `(bgra, force_keyframe, out) -> produced`.
+pub type BoxedVideoEncoder =
+    Box<dyn FnMut(&[u8], bool, &mut EncodedVideoFrame) -> bool + Send>;
+
+/// Factory creating an H.264 encoder for `(width, height, fps)` (implemented via Windows Media
+/// Foundation `CLSID_CMSH264EncoderMFT` in `server-ui`, keeping `server-core` OS-agnostic).
+pub type VideoEncoderFactory =
+    Arc<dyn Fn(u16, u16, u32) -> Option<BoxedVideoEncoder> + Send + Sync>;
+
+/// Derives the lab's deterministic `239.255.x.y` multicast group from its CA SHA-256 hex digest.
+/// Shared by both REST (`rest.rs`) and UI (`bridge.rs`) so there is never a mismatch.
+pub fn multicast_group_for_ca(ca_sha256_hex: &str) -> Ipv4Addr {
+    let mut bytes = [0u8; 32];
+    if let Ok(decoded) = hex::decode(ca_sha256_hex.trim())
+        && decoded.len() == 32
+    {
+        bytes.copy_from_slice(&decoded);
+    } else {
+        bytes.copy_from_slice(&Sha256::digest(ca_sha256_hex.as_bytes()));
+    }
+    multicast_group_from_ca(&bytes)
+}
+
+/// Derives the exact 32-byte AES-256-GCM key and 4-byte session nonce tag used by
+/// `client/src/net.rs::run_multicast_receiver`.
+pub fn derive_stream_crypto(session_id: &str, session_key_b64: &str) -> Option<([u8; 32], [u8; 4])> {
+    let raw_key = B64.decode(session_key_b64.as_bytes()).ok()?;
+    let digest = Sha256::digest(&raw_key);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    let tag_digest = Sha256::digest(session_id.as_bytes());
+    let session_tag = [tag_digest[0], tag_digest[1], tag_digest[2], tag_digest[3]];
+    Some((key, session_tag))
+}
+
+/// Threshold below which the broadcaster sends UDP unicast directly to each target student PC
+/// instead of `239.255.x.y` multicast. Over Wi-Fi (802.11), multicast is throttled to the lowest
+/// basic rate (6-12 Mbps) with zero MAC-layer ACK/retransmit, whereas unicast runs at full link
+/// speed with hardware retransmission. Above this count (wired classroom), single-MTU multicast wins.
+pub const MAX_UNICAST_PEERS: usize = 6;
+
+/// Handle to a running UDP broadcast sender task. Dropping it stops the stream immediately.
+pub struct BroadcastSender {
+    stop: Arc<AtomicBool>,
+    force_full_refresh: Arc<AtomicBool>,
+    unicast_peers: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BroadcastSender {
+    /// Requests a full-frame tile refresh on the next capture tick so a newly joined or
+    /// reconnected student PC converges immediately instead of waiting for the rolling sweep.
+    pub fn request_full_refresh(&self) {
+        self.force_full_refresh.store(true, Ordering::Release);
+    }
+
+    /// Updates the active student IPv4 peer list (switches between UDP unicast and multicast
+    /// dynamically as students join or leave).
+    pub fn set_unicast_peers(&self, peers: Vec<Ipv4Addr>) {
+        if let Ok(mut g) = self.unicast_peers.lock() {
+            *g = peers;
+        }
+    }
+
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.abort();
+    }
+}
+
+impl Drop for BroadcastSender {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.abort();
+    }
+}
+
+/// Extracts a contiguous `w x h` BGRA tile from a top-down full-frame BGRA buffer.
+pub fn extract_tile_bgra(
+    frame: &CapturedFrame,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    out: &mut Vec<u8>,
+) -> bool {
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let (xu, yu, wu, hu) = (x as usize, y as usize, w as usize, h as usize);
+    if wu == 0 || hu == 0 || xu + wu > fw || yu + hu > fh {
+        return false;
+    }
+    if frame.bgra.len() != fw.saturating_mul(fh).saturating_mul(4) {
+        return false;
+    }
+    out.clear();
+    out.reserve(wu * hu * 4);
+    let stride = fw * 4;
+    let row_bytes = wu * 4;
+    for row in 0..hu {
+        let off = (yu + row) * stride + xu * 4;
+        out.extend_from_slice(&frame.bgra[off..off + row_bytes]);
+    }
+    true
+}
+
+struct TileJob {
+    seq: u64,
+    idx: usize,
+    tx: u16,
+    ty: u16,
+    tw: u16,
+    th: u16,
+    prefer_jpeg: bool,
+}
+
+struct TileWorker {
+    sealer: StreamSealer,
+    tile_buf: Vec<u8>,
+    pkt_buf: Vec<u8>,
+    pkt_ranges: Vec<std::ops::Range<usize>>,
+    jpeg_results: Vec<(usize, bool)>,
+}
+
+impl TileWorker {
+    fn new(key: &[u8; 32], session_tag: [u8; 4]) -> Result<Self, elab_stream::StreamError> {
+        Ok(Self {
+            sealer: StreamSealer::new(key, session_tag)?,
+            tile_buf: Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4),
+            pkt_buf: Vec::with_capacity(64 * 1024),
+            pkt_ranges: Vec::with_capacity(160),
+            jpeg_results: Vec::with_capacity(160),
+        })
+    }
+
+    fn run_batch(&mut self, frame: &CapturedFrame, jobs: &[TileJob], stop_flag: &AtomicBool) {
+        self.pkt_buf.clear();
+        self.pkt_ranges.clear();
+        self.jpeg_results.clear();
+        for job in jobs {
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            if !extract_tile_bgra(frame, job.tx, job.ty, job.tw, job.th, &mut self.tile_buf) {
+                continue;
+            }
+            let start = self.pkt_buf.len();
+            if let Ok(used_jpeg) = self.sealer.seal_tile_into_hint(
+                job.seq,
+                job.tx,
+                job.ty,
+                job.tw,
+                job.th,
+                &self.tile_buf,
+                job.prefer_jpeg,
+                &mut self.pkt_buf,
+            ) {
+                let end = self.pkt_buf.len();
+                self.pkt_ranges.push(start..end);
+                self.jpeg_results.push((job.idx, used_jpeg));
+            }
+        }
+    }
+}
+
+/// Persistent blocking-thread encoder state for teacher screen broadcast.
+/// Keeps 4 pre-warmed `StreamSealer` workers + reusable buffers alive across frames so
+/// multi-tile video frames encode in parallel across CPU cores with zero per-frame allocations.
+struct BroadcastEncoderState {
+    workers: Vec<TileWorker>,
+    h264_factory: Option<VideoEncoderFactory>,
+    h264_enc: Option<(u16, u16, BoxedVideoEncoder)>,
+    h264_frame: EncodedVideoFrame,
+    h264_frame_id: u16,
+    h264_ticks_since_kf: u32,
+    max_w: u16,
+    max_h: u16,
+    seq: u64,
+    frame_buf: CapturedFrame,
+    prev_frame: Vec<u8>,
+    prev_dims: (u16, u16),
+    has_prev: bool,
+    tile_prefer_jpeg: Vec<bool>,
+    jobs: Vec<TileJob>,
+    tick_idx: usize,
+}
+
+impl BroadcastEncoderState {
+    fn encode_next_frame(
+        &mut self,
+        capturer: &FrameCapturer,
+        stop_flag: &AtomicBool,
+        refresh_flag: &AtomicBool,
+    ) {
+        for w in &mut self.workers {
+            w.pkt_buf.clear();
+            w.pkt_ranges.clear();
+        }
+        self.jobs.clear();
+        if !capturer(&mut self.frame_buf) {
+            return;
+        }
+        let fw = self.frame_buf.width as usize;
+        let fh = self.frame_buf.height as usize;
+        let Some(frame_len) = fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if self.frame_buf.bgra.len() != frame_len {
+            return;
+        }
+        let w = self.frame_buf.width.min(self.max_w);
+        let h = self.frame_buf.height.min(self.max_h);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let force_full = refresh_flag.swap(false, Ordering::AcqRel);
+
+        // Preferred path: Media Foundation H.264 Low-Latency stream (single-MTU chunks, 0 tearing).
+        if let Some(factory) = &self.h264_factory
+            && w == self.frame_buf.width
+            && h == self.frame_buf.height
+            && (w & 1) == 0
+            && (h & 1) == 0
+        {
+            let dims_changed = self.prev_dims != (w, h) || self.prev_frame.len() != frame_len;
+            if dims_changed {
+                self.prev_dims = (w, h);
+                self.prev_frame.resize(frame_len, 0);
+                self.has_prev = false;
+                self.h264_enc = None;
+            }
+            if self.h264_enc.is_none()
+                && let Some(enc) = factory(w, h, 30)
+            {
+                self.h264_enc = Some((w, h, enc));
+                self.h264_ticks_since_kf = 30;
+            }
+            if let Some((_, _, enc)) = self.h264_enc.as_mut() {
+                let force_kf = force_full || !self.has_prev || self.h264_ticks_since_kf >= 30;
+                // Static desktop optimization: send 0 bytes when pixels did not change and no IDR is due.
+                if !force_kf && self.has_prev && self.frame_buf.bgra == self.prev_frame {
+                    self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
+                    return;
+                }
+                if enc(&self.frame_buf.bgra, force_kf, &mut self.h264_frame)
+                    && !self.h264_frame.annex_b.is_empty()
+                {
+                    let max_chunk = elab_stream::MAX_SINGLE_MTU_PAYLOAD;
+                    let total_chunks = self.h264_frame.annex_b.len().div_ceil(max_chunk);
+                    if total_chunks > 0
+                        && total_chunks <= usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME)
+                        && let Some(worker) = self.workers.first_mut()
+                    {
+                        let frame_id = self.h264_frame_id;
+                        self.h264_frame_id = self.h264_frame_id.wrapping_add(1);
+                        let is_kf = self.h264_frame.is_keyframe || force_kf;
+                        let chunk_total_u16 = total_chunks as u16;
+                        for (idx, chunk) in self.h264_frame.annex_b.chunks(max_chunk).enumerate() {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let Some(next_seq) = self.seq.checked_add(1) else {
+                                stop_flag.store(true, Ordering::Relaxed);
+                                return;
+                            };
+                            let start = worker.pkt_buf.len();
+                            if worker
+                                .sealer
+                                .seal_h264_chunk_into(
+                                    self.seq,
+                                    frame_id,
+                                    idx as u16,
+                                    chunk_total_u16,
+                                    is_kf,
+                                    chunk,
+                                    &mut worker.pkt_buf,
+                                )
+                                .is_ok()
+                            {
+                                let end = worker.pkt_buf.len();
+                                worker.pkt_ranges.push(start..end);
+                                self.seq = next_seq;
+                            }
+                        }
+                        self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
+                        self.has_prev = true;
+                        self.h264_ticks_since_kf = if is_kf {
+                            0
+                        } else {
+                            self.h264_ticks_since_kf.saturating_add(1)
+                        };
+                        return;
+                    } else if total_chunks > usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME) {
+                        // Oversized keyframe exceeds UDP reassembly limit: advance the tick counter
+                        // so we do not spin endlessly forcing keyframes every tick.
+                        self.h264_ticks_since_kf = 0;
+                        return;
+                    }
+                }
+                // Never mix tile fallback packets into an active H.264 stream when the encoder
+                // needs 1 warm-up frame; simply wait for the next tick.
+                return;
+            }
+        }
+        let cols = (w as usize).div_ceil(TILE_SIZE as usize);
+        let rows = (h as usize).div_ceil(TILE_SIZE as usize);
+        let total_tiles = cols * rows;
+        if self.prev_dims != (self.frame_buf.width, self.frame_buf.height)
+            || self.prev_frame.len() != frame_len
+        {
+            self.prev_dims = (self.frame_buf.width, self.frame_buf.height);
+            self.prev_frame.resize(frame_len, 0);
+            self.tile_prefer_jpeg.clear();
+            self.tile_prefer_jpeg.resize(total_tiles, false);
+            self.has_prev = false;
+        } else {
+            if self.tile_prefer_jpeg.len() != total_tiles {
+                self.tile_prefer_jpeg.resize(total_tiles, false);
+            }
+            if force_full {
+                self.has_prev = false;
+            }
+        }
+        // Fast initial sweep (every 2 ticks for ~2s) so newly joined students converge quickly,
+        // then calm rolling refresh (every 8 ticks, ~4.5s full sweep at 30 FPS).
+        let refresh_stride = if self.tick_idx < 60 { 2 } else { 8 };
+        let refresh_row = if rows > 0 && self.tick_idx.is_multiple_of(refresh_stride) {
+            Some((self.tick_idx / refresh_stride) % rows)
+        } else {
+            None
+        };
+        self.tick_idx = self.tick_idx.wrapping_add(1);
+
+        let stride = fw * 4;
+        for r in 0..rows {
+            let ty = (r as u16) * TILE_SIZE;
+            let th = TILE_SIZE.min(h - ty);
+            let force_refresh = refresh_row == Some(r);
+            for c in 0..cols {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let tx = (c as u16) * TILE_SIZE;
+                let tw = TILE_SIZE.min(w - tx);
+                let row_bytes = (tw as usize) * 4;
+                let x_off = (tx as usize) * 4;
+
+                if self.has_prev && !force_refresh {
+                    let mut changed = false;
+                    for row in 0..(th as usize) {
+                        let off = (ty as usize + row) * stride + x_off;
+                        if self.frame_buf.bgra[off..off + row_bytes]
+                            != self.prev_frame[off..off + row_bytes]
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if !changed {
+                        continue;
+                    }
+                }
+
+                let Some(next_seq) = self.seq.checked_add(1) else {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    return;
+                };
+                let idx = r * cols + c;
+                // Re-probe zstd on rolling refresh rows so regions that switched back to text/UI
+                // return to lossless zstd automatically.
+                let prefer_jpeg = !force_refresh && self.tile_prefer_jpeg[idx];
+                self.jobs.push(TileJob {
+                    seq: self.seq,
+                    idx,
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    prefer_jpeg,
+                });
+                self.seq = next_seq;
+                for row in 0..(th as usize) {
+                    let off = (ty as usize + row) * stride + x_off;
+                    self.prev_frame[off..off + row_bytes]
+                        .copy_from_slice(&self.frame_buf.bgra[off..off + row_bytes]);
+                }
+            }
+        }
+        self.has_prev = true;
+
+        if self.jobs.is_empty() {
+            return;
+        }
+        let frame = &self.frame_buf;
+        let jobs = &self.jobs;
+        if jobs.len() >= 32 && self.workers.len() > 1 {
+            let n = self.workers.len().min(jobs.len());
+            let chunk_sz = jobs.len().div_ceil(n);
+            std::thread::scope(|s| {
+                for (worker, slice) in self.workers.iter_mut().zip(jobs.chunks(chunk_sz)) {
+                    s.spawn(move || {
+                        worker.run_batch(frame, slice, stop_flag);
+                    });
+                }
+            });
+        } else if let Some(worker) = self.workers.first_mut() {
+            worker.run_batch(frame, jobs, stop_flag);
+        }
+
+        for worker in &self.workers {
+            for &(idx, used_jpeg) in &worker.jpeg_results {
+                if let Some(slot) = self.tile_prefer_jpeg.get_mut(idx) {
+                    *slot = used_jpeg;
+                }
+            }
+        }
+        // Append an authenticated `EndOfFrame` marker after the last tile of this frame so
+        // student viewers commit the full frame atomically (zero mid-frame tearing).
+        if let Some(next_seq) = self.seq.checked_add(1)
+            && let Some(last_worker) = self.workers.last_mut()
+        {
+            let start = last_worker.pkt_buf.len();
+            if last_worker.sealer.seal_eof_into(self.seq, &mut last_worker.pkt_buf).is_ok() {
+                let end = last_worker.pkt_buf.len();
+                last_worker.pkt_ranges.push(start..end);
+                self.seq = next_seq;
+            }
+        }
+    }
+}
+
+/// Spawns the live `7445/udp` (TTL=1) encrypted tile broadcaster.
+/// Static screen regions send 0 bytes; changed 64x64 tiles are hybrid-compressed in parallel
+/// across 4 worker threads (lossless zstd when <= 1320 B, else JPEG so every datagram fits
+/// in a single MTU without IP fragmentation) and sealed with AES-256-GCM at up to 30 FPS.
+/// Uses UDP unicast for 1..=6 peers (full Wi-Fi link speed + MAC ACK) and multicast above that.
+pub fn start_broadcast_sender(
+    msg: ShowStartMsg,
+    capturer: FrameCapturer,
+    h264_factory: Option<VideoEncoderFactory>,
+    initial_peers: Vec<Ipv4Addr>,
+) -> BroadcastSender {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let force_full_refresh = Arc::new(AtomicBool::new(false));
+    let refresh_flag = force_full_refresh.clone();
+    let unicast_peers = Arc::new(std::sync::Mutex::new(initial_peers));
+    let peers_ref = unicast_peers.clone();
+
+    let task = tokio::spawn(async move {
+        let Ok(mcast) = msg.multicast_group.parse::<Ipv4Addr>() else {
+            return;
+        };
+        let Some((key, session_tag)) = derive_stream_crypto(&msg.session_id, &msg.session_key_b64) else {
+            return;
+        };
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2);
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let Ok(w) = TileWorker::new(&key, session_tag) else {
+                return;
+            };
+            workers.push(w);
+        }
+        let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+            return;
+        };
+        let _ = sock.set_multicast_ttl_v4(1);
+        let mcast_dest = SocketAddrV4::new(mcast, msg.udp_port);
+
+        let mut encoder = Some(BroadcastEncoderState {
+            workers,
+            h264_factory,
+            h264_enc: None,
+            h264_frame: EncodedVideoFrame::default(),
+            h264_frame_id: 1,
+            h264_ticks_since_kf: 60,
+            max_w: msg.width,
+            max_h: msg.height,
+            seq: 1,
+            frame_buf: CapturedFrame::default(),
+            prev_frame: Vec::new(),
+            prev_dims: (0, 0),
+            has_prev: false,
+            tile_prefer_jpeg: Vec::new(),
+            jobs: Vec::with_capacity(512),
+            tick_idx: 0,
+        });
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            interval.tick().await;
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(mut enc) = encoder.take() else {
+                break;
+            };
+            let cap = capturer.clone();
+            let sf = stop_flag.clone();
+            let rf = refresh_flag.clone();
+            let Ok(enc) = tokio::task::spawn_blocking(move || {
+                enc.encode_next_frame(&cap, &sf, &rf);
+                enc
+            })
+            .await
+            else {
+                break;
+            };
+
+            let peers_snap: Vec<Ipv4Addr> = peers_ref.lock().map(|g| g.clone()).unwrap_or_default();
+            let use_unicast = !peers_snap.is_empty() && peers_snap.len() <= MAX_UNICAST_PEERS;
+            let mut sent = 0usize;
+            for worker in &enc.workers {
+                for range in &worker.pkt_ranges {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let pkt = &worker.pkt_buf[range.clone()];
+                    let sent_ok = if use_unicast {
+                        let mut any_ok = false;
+                        for &ip in &peers_snap {
+                            if sock.send_to(pkt, SocketAddrV4::new(ip, msg.udp_port)).await.is_ok() {
+                                any_ok = true;
+                            }
+                        }
+                        any_ok
+                    } else {
+                        sock.send_to(pkt, mcast_dest).await.is_ok()
+                    };
+                    if sent_ok {
+                        sent += 1;
+                        if sent.is_multiple_of(64) {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+            }
+            encoder = Some(enc);
+        }
+    });
+
+    BroadcastSender {
+        stop,
+        force_full_refresh,
+        unicast_peers,
+        task,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elab_stream::{ReplayWindow, StreamOpener, TilePacket, open_packet, try_seal_packet};
+
+    #[test]
+    fn ca_hex_multicast_group_is_deterministic_and_in_admin_scope() {
+        let hex_ca = "ab12".repeat(16);
+        let ip = multicast_group_for_ca(&hex_ca);
+        assert_eq!(ip.octets()[0], 239);
+        assert_eq!(ip.octets()[1], 255);
+        assert_eq!(ip.octets()[2], 0xab);
+        assert_eq!(ip.octets()[3], 0x12);
+    }
+
+    #[test]
+    fn broadcast_tile_roundtrip_matches_client_receiver_crypto() {
+        let key_b64 = crate::rest::new_show_session_key_b64();
+        let (key, tag) = derive_stream_crypto("sess-1", &key_b64).unwrap();
+        let frame = CapturedFrame {
+            width: 80,
+            height: 70,
+            bgra: vec![0x42; 80 * 70 * 4],
+        };
+        let mut tile = Vec::new();
+        assert!(extract_tile_bgra(&frame, 64, 64, 16, 6, &mut tile));
+        let pkt = TilePacket::encode_bgra(64, 64, 16, 6, &tile).unwrap();
+        let sealed = try_seal_packet(&key, tag, 7, &pkt.to_bytes()).unwrap();
+
+        let mut replay = ReplayWindow::default();
+        let (seq, plain) = open_packet(&key, tag, &mut replay, &sealed).unwrap();
+        assert_eq!(seq, 7);
+        let (x, y, w, h, decoded) = TilePacket::decode_bounded(&plain, 80, 70).unwrap();
+        assert_eq!((x, y, w, h), (64, 64, 16, 6));
+        assert_eq!(decoded, tile);
+
+        let mut sealer = StreamSealer::new(&key, tag).unwrap();
+        let mut opener = StreamOpener::new(&key, tag).unwrap();
+        let fast_sealed = sealer.seal_tile(8, 64, 64, 16, 6, &tile).unwrap();
+        let dt = opener.open_tile(&fast_sealed, 80, 70).unwrap();
+        assert_eq!((dt.seq, dt.x, dt.y, dt.w, dt.h), (8, 64, 64, 16, 6));
+        assert_eq!(dt.bgra, tile);
+    }
+}

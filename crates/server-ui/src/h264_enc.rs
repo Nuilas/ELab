@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Windows Media Foundation H.264 Low-Latency Encoder MFT (`CLSID_CMSH264EncoderMFT`) for
+//! teacher screen broadcast. Built exclusively on inbox Windows 10/11 Media Foundation COM APIs
+//! via `windows 0.59` — zero external DLLs or FFmpeg dependencies.
+
+use elab_server_core::broadcast::{EncodedVideoFrame, VideoEncoderFactory};
+use elab_server_core::remote::RemoteH264DecoderFactory;
+
+/// Fast integer BT.601 BGRA -> NV12 converter (requires even `w` and `h`).
+/// Writes directly into `nv12` (resized to `w * h * 3 / 2`) with zero per-frame allocation.
+pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut Vec<u8>) {
+    let y_len = w * h;
+    let total = y_len + y_len / 2;
+    if nv12.len() != total {
+        nv12.resize(total, 0);
+    }
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+    let stride = w * 4;
+
+    for row in 0..h {
+        let src_row = &bgra[row * stride..(row + 1) * stride];
+        let y_row = &mut y_plane[row * w..(row + 1) * w];
+        for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+            let b = i32::from(px[0]);
+            let g = i32::from(px[1]);
+            let r = i32::from(px[2]);
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            *y_out = y.clamp(16, 235) as u8;
+        }
+    }
+
+    for row in (0..h).step_by(2) {
+        let r0 = &bgra[row * stride..(row + 1) * stride];
+        let r1 = &bgra[(row + 1) * stride..(row + 2) * stride];
+        let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
+        for col in (0..w).step_by(2) {
+            let p0 = col * 4;
+            let p1 = p0 + 4;
+            let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]) + 2) >> 2;
+            let g = (i32::from(r0[p0 + 1]) + i32::from(r0[p1 + 1]) + i32::from(r1[p0 + 1]) + i32::from(r1[p1 + 1]) + 2) >> 2;
+            let r = (i32::from(r0[p0 + 2]) + i32::from(r0[p1 + 2]) + i32::from(r1[p0 + 2]) + i32::from(r1[p1 + 2]) + 2) >> 2;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            uv_row[col] = u.clamp(16, 240) as u8;
+            uv_row[col + 1] = v.clamp(16, 240) as u8;
+        }
+    }
+}
+
+/// Creates a `VideoEncoderFactory` backed by Windows Media Foundation `CLSID_CMSH264EncoderMFT`.
+#[cfg(windows)]
+pub fn make_h264_encoder_factory() -> VideoEncoderFactory {
+    std::sync::Arc::new(|w: u16, h: u16, fps: u32| {
+        let enc = win_impl::MfH264Encoder::new(w, h, fps)?;
+        let mut enc = enc;
+        Some(Box::new(move |bgra: &[u8], force_kf: bool, out: &mut EncodedVideoFrame| {
+            enc.encode(bgra, force_kf, out)
+        }))
+    })
+}
+
+#[cfg(not(windows))]
+pub fn make_h264_encoder_factory() -> VideoEncoderFactory {
+    std::sync::Arc::new(|_, _, _| None)
+}
+
+/// Creates a `RemoteH264DecoderFactory` backed by Windows Media Foundation `CLSID_MSH264DecoderMFT`
+/// for 1:1 remote view/control streams.
+#[cfg(windows)]
+pub fn make_h264_decoder_factory() -> RemoteH264DecoderFactory {
+    std::sync::Arc::new(|w: u16, h: u16| {
+        let mut dec = win_impl::MfH264Decoder::new(w, h)?;
+        Some(Box::new(move |annex_b: &[u8], is_kf: bool, out_bgra: &mut Vec<u8>| {
+            dec.decode(annex_b, is_kf, out_bgra)
+        }))
+    })
+}
+
+#[cfg(not(windows))]
+pub fn make_h264_decoder_factory() -> RemoteH264DecoderFactory {
+    std::sync::Arc::new(|_, _| None)
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use std::sync::Once;
+
+    use elab_server_core::broadcast::EncodedVideoFrame;
+    use windows::Win32::Media::MediaFoundation::{
+        CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+        eAVEncH264VProfile_Base,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::Interface;
+
+    use super::bgra_to_nv12;
+
+    static MF_INIT: Once = Once::new();
+
+    fn ensure_mf_started() {
+        MF_INIT.call_once(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        });
+    }
+
+    fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    pub struct MfH264Encoder {
+        mft: IMFTransform,
+        codec_api: Option<ICodecAPI>,
+        width: usize,
+        height: usize,
+        fps: u32,
+        frame_idx: u64,
+        nv12_buf: Vec<u8>,
+        mft_provides_samples: bool,
+        out_buf_size: u32,
+    }
+
+    // SAFETY: `MfH264Encoder` is created and exclusively owned by the single broadcast blocking
+    // worker task (never shared across threads concurrently). COM is initialized multithreaded.
+    unsafe impl Send for MfH264Encoder {}
+
+    impl MfH264Encoder {
+        pub fn new(w: u16, h: u16, fps: u32) -> Option<Self> {
+            let w_even = (w & !1) as u32;
+            let h_even = (h & !1) as u32;
+            if w_even < 64 || h_even < 64 {
+                return None;
+            }
+            ensure_mf_started();
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let mft: IMFTransform =
+                    CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
+
+                let codec_api: Option<ICodecAPI> = mft.cast().ok();
+                let target_bps = 6_000_000u32;
+                let gop_frames = fps.max(15);
+                let apply_low_latency = |api: &ICodecAPI| {
+                    let v_true = VARIANT::from(true);
+                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                    let v_cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_cbr);
+                    let v_bps = VARIANT::from(target_bps);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
+                    let v_zero = VARIANT::from(0u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_zero);
+                    let v_buf = VARIANT::from(300_000u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
+                    let v_gop = VARIANT::from(gop_frames);
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                };
+                if let Some(api) = &codec_api {
+                    apply_low_latency(api);
+                }
+
+                // 1) Set H.264 Baseline output media type first (Baseline forbids B-frames &
+                //    DPB reordering, eliminating multi-frame buffering latency in the decoder).
+                let out_type: IMFMediaType = MFCreateMediaType().ok()?;
+                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+                out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).ok()?;
+                out_type.SetUINT32(&MF_MT_AVG_BITRATE, target_bps).ok()?;
+                out_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .ok()?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w_even, h_even))
+                    .ok()?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(15), 1))
+                    .ok()?;
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
+                mft.SetOutputType(0, &out_type, 0).ok()?;
+
+                // 2) Set NV12 input media type.
+                let in_type: IMFMediaType = MFCreateMediaType().ok()?;
+                in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+                in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok()?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .ok()?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w_even, h_even))
+                    .ok()?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(15), 1))
+                    .ok()?;
+                mft.SetInputType(0, &in_type, 0).ok()?;
+
+                // Re-apply ICodecAPI low-latency settings AFTER SetOutputType/SetInputType:
+                // CLSID_MSH264EncoderMFT resets internal VBV/lookahead defaults on SetOutputType.
+                if let Some(api) = &codec_api {
+                    apply_low_latency(api);
+                }
+
+                let out_info = mft.GetOutputStreamInfo(0).ok()?;
+                let mft_provides_samples =
+                    (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+                let out_buf_size = out_info.cbSize.max(512 * 1024);
+
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+                Some(Self {
+                    mft,
+                    codec_api,
+                    width: w_even as usize,
+                    height: h_even as usize,
+                    fps: fps.max(15),
+                    frame_idx: 0,
+                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
+                    mft_provides_samples,
+                    out_buf_size,
+                })
+            }
+        }
+
+        pub fn encode(&mut self, bgra: &[u8], force_keyframe: bool, out: &mut EncodedVideoFrame) -> bool {
+            out.annex_b.clear();
+            out.is_keyframe = false;
+            let expected = self.width * self.height * 4;
+            if bgra.len() != expected {
+                return false;
+            }
+            bgra_to_nv12(bgra, self.width, self.height, &mut self.nv12_buf);
+
+            unsafe {
+                if force_keyframe
+                    && let Some(api) = &self.codec_api
+                {
+                    let v_one = VARIANT::from(1u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
+                }
+
+                let Ok(buf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(self.nv12_buf.len() as u32) else {
+                    return false;
+                };
+                let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+                if buf.Lock(&mut dst_ptr, None, None).is_err() || dst_ptr.is_null() {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                let _ = buf.Unlock();
+                if buf.SetCurrentLength(self.nv12_buf.len() as u32).is_err() {
+                    return false;
+                }
+
+                let Ok(sample): Result<IMFSample, _> = MFCreateSample() else {
+                    return false;
+                };
+                if sample.AddBuffer(&buf).is_err() {
+                    return false;
+                }
+                let dur = 10_000_000i64 / i64::from(self.fps);
+                let _ = sample.SetSampleTime((self.frame_idx as i64) * dur);
+                let _ = sample.SetSampleDuration(dur);
+                self.frame_idx = self.frame_idx.wrapping_add(1);
+
+                if self.mft.ProcessInput(0, &sample, 0).is_err() {
+                    let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    return false;
+                }
+
+                // Drain any produced H.264 access units immediately (low-latency: 1-in -> 1-out).
+                for _ in 0..4 {
+                    let mut out_sample: Option<IMFSample> = None;
+                    if !self.mft_provides_samples {
+                        let Ok(s) = MFCreateSample() else { break };
+                        let Ok(ob) = MFCreateMemoryBuffer(self.out_buf_size) else { break };
+                        if s.AddBuffer(&ob).is_err() {
+                            break;
+                        }
+                        out_sample = Some(s);
+                    }
+                    let mut odb = MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: std::mem::ManuallyDrop::new(out_sample),
+                        dwStatus: 0,
+                        pEvents: std::mem::ManuallyDrop::new(None),
+                    };
+                    let mut status = 0u32;
+                    let hr = self.mft.ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
+                    let returned_sample = std::mem::ManuallyDrop::into_inner(odb.pSample);
+                    let _events = std::mem::ManuallyDrop::into_inner(odb.pEvents);
+
+                    match hr {
+                        Ok(()) => {
+                            if let Some(s) = returned_sample {
+                                if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
+                                    out.is_keyframe = true;
+                                }
+                                if let Ok(cbuf) = s.ConvertToContiguousBuffer() {
+                                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                                    let mut len: u32 = 0;
+                                    if cbuf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+                                        if !ptr.is_null() && len > 0 {
+                                            out.annex_b.extend_from_slice(std::slice::from_raw_parts(
+                                                ptr,
+                                                len as usize,
+                                            ));
+                                        }
+                                        let _ = cbuf.Unlock();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => continue,
+                        Err(_) => break,
+                    }
+                }
+                !out.annex_b.is_empty()
+            }
+        }
+    }
+
+    fn unpack_u32_pair(v: u64) -> (u32, u32) {
+        ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
+    }
+
+    fn nv12_to_bgra(
+        nv12: &[u8],
+        stride: usize,
+        coded_h: usize,
+        w: usize,
+        h: usize,
+        out_bgra: &mut Vec<u8>,
+    ) -> bool {
+        let plane_h = coded_h.max(h);
+        let y_plane_size = stride.saturating_mul(plane_h);
+        let uv_plane_size = stride.saturating_mul(h / 2);
+        if w == 0
+            || h == 0
+            || stride < w
+            || nv12.len() < y_plane_size.saturating_add(uv_plane_size)
+        {
+            return false;
+        }
+        let out_len = w * h * 4;
+        if out_bgra.len() != out_len {
+            out_bgra.resize(out_len, 0);
+        }
+        let y_plane = &nv12[..y_plane_size];
+        let uv_plane = &nv12[y_plane_size..y_plane_size + uv_plane_size];
+        let row_bytes = w * 4;
+        let pairs = w / 2;
+
+        for by in 0..(h / 2) {
+            let y0_row = &y_plane[(by * 2) * stride..(by * 2) * stride + w];
+            let y1_row = &y_plane[(by * 2 + 1) * stride..(by * 2 + 1) * stride + w];
+            let uv_row = &uv_plane[by * stride..by * stride + w];
+            let (dst_top, dst_bot) = out_bgra[(by * 2) * row_bytes..(by * 2 + 2) * row_bytes]
+                .split_at_mut(row_bytes);
+
+            for bx in 0..pairs {
+                let x0 = bx * 2;
+                let u_val = i32::from(uv_row[x0]) - 128;
+                let v_val = i32::from(uv_row[x0 + 1]) - 128;
+                let r_add = 409 * v_val + 128;
+                let g_add = -100 * u_val - 208 * v_val + 128;
+                let b_add = 516 * u_val + 128;
+
+                let c00 = 298 * (i32::from(y0_row[x0]) - 16);
+                let p0 = x0 * 4;
+                dst_top[p0] = ((c00 + b_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 1] = ((c00 + g_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 2] = ((c00 + r_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 3] = 255;
+
+                let c01 = 298 * (i32::from(y0_row[x0 + 1]) - 16);
+                dst_top[p0 + 4] = ((c01 + b_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 5] = ((c01 + g_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 6] = ((c01 + r_add) >> 8).clamp(0, 255) as u8;
+                dst_top[p0 + 7] = 255;
+
+                let c10 = 298 * (i32::from(y1_row[x0]) - 16);
+                dst_bot[p0] = ((c10 + b_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 1] = ((c10 + g_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 2] = ((c10 + r_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 3] = 255;
+
+                let c11 = 298 * (i32::from(y1_row[x0 + 1]) - 16);
+                dst_bot[p0 + 4] = ((c11 + b_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 5] = ((c11 + g_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 6] = ((c11 + r_add) >> 8).clamp(0, 255) as u8;
+                dst_bot[p0 + 7] = 255;
+            }
+        }
+        true
+    }
+
+    pub struct MfH264Decoder {
+        mft: IMFTransform,
+        expected_w: usize,
+        expected_h: usize,
+        coded_w: usize,
+        coded_h: usize,
+        display_w: usize,
+        display_h: usize,
+        stride: usize,
+        mft_provides_samples: bool,
+        out_buf_size: u32,
+        seen_keyframe: bool,
+        sample_idx: i64,
+    }
+
+    // SAFETY: Exclusively owned by its single `RemoteSession` under the sessions mutex.
+    unsafe impl Send for MfH264Decoder {}
+
+    impl MfH264Decoder {
+        pub fn new(expected_w: u16, expected_h: u16) -> Option<Self> {
+            ensure_mf_started();
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let mft: IMFTransform =
+                    CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
+                if let Ok(attrs) = mft.GetAttributes() {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
+                if let Ok(api) = mft.cast::<ICodecAPI>() {
+                    let v_true = VARIANT::from(true);
+                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                }
+                let in_type: IMFMediaType = MFCreateMediaType().ok()?;
+                in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+                in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).ok()?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .ok()?;
+                if expected_w > 0 && expected_h > 0 {
+                    let _ = in_type
+                        .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(u32::from(expected_w), u32::from(expected_h)));
+                }
+                mft.SetInputType(0, &in_type, 0).ok()?;
+                if let Ok(attrs) = mft.GetAttributes() {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
+                if let Ok(api) = mft.cast::<ICodecAPI>() {
+                    let v_true = VARIANT::from(true);
+                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                }
+                let mut dec = Self {
+                    mft,
+                    expected_w: usize::from(expected_w),
+                    expected_h: usize::from(expected_h),
+                    coded_w: usize::from(expected_w),
+                    coded_h: usize::from(expected_h),
+                    display_w: usize::from(expected_w),
+                    display_h: usize::from(expected_h),
+                    stride: usize::from(expected_w),
+                    mft_provides_samples: false,
+                    out_buf_size: 4 * 1024 * 1024,
+                    seen_keyframe: false,
+                    sample_idx: 0,
+                };
+                let _ = dec.configure_nv12_output();
+                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                Some(dec)
+            }
+        }
+
+        fn configure_nv12_output(&mut self) -> bool {
+            unsafe {
+                for idx in 0..16u32 {
+                    match self.mft.GetOutputAvailableType(0, idx) {
+                        Ok(mt) => {
+                            if mt.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFVideoFormat_NV12)
+                                && self.mft.SetOutputType(0, &mt, 0).is_ok()
+                            {
+                                if let Ok(sz) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                                    let (w, h) = unpack_u32_pair(sz);
+                                    if w > 0 && h > 0 && w <= 3840 && h <= 2160 {
+                                        self.coded_w = w as usize;
+                                        self.coded_h = h as usize;
+                                        self.display_w = if self.expected_w > 0 && self.expected_w <= self.coded_w {
+                                            self.expected_w
+                                        } else {
+                                            self.coded_w
+                                        };
+                                        self.display_h = if self.expected_h > 0 && self.expected_h <= self.coded_h {
+                                            self.expected_h
+                                        } else {
+                                            self.coded_h
+                                        };
+                                    }
+                                }
+                                let s = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(self.coded_w as u32) as i32;
+                                self.stride = s.unsigned_abs().max(self.coded_w as u32) as usize;
+                                if let Ok(info) = self.mft.GetOutputStreamInfo(0) {
+                                    self.mft_provides_samples =
+                                        (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+                                    self.out_buf_size = info.cbSize.max(4 * 1024 * 1024);
+                                }
+                                return true;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                        Err(_) => break,
+                    }
+                }
+                false
+            }
+        }
+
+        pub fn decode(
+            &mut self,
+            annex_b: &[u8],
+            is_keyframe: bool,
+            out_bgra: &mut Vec<u8>,
+        ) -> Option<(u16, u16)> {
+            if annex_b.is_empty() {
+                return None;
+            }
+            if is_keyframe {
+                self.seen_keyframe = true;
+            } else if !self.seen_keyframe {
+                return None;
+            }
+            unsafe {
+                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(annex_b.len() as u32).ok()?;
+                let mut dst: *mut u8 = std::ptr::null_mut();
+                if buf.Lock(&mut dst, None, None).is_err() || dst.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), dst, annex_b.len());
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(annex_b.len() as u32).ok()?;
+
+                let sample: IMFSample = MFCreateSample().ok()?;
+                sample.AddBuffer(&buf).ok()?;
+                let dur = 333_333i64;
+                let _ = sample.SetSampleTime(self.sample_idx * dur);
+                let _ = sample.SetSampleDuration(dur);
+                self.sample_idx = self.sample_idx.wrapping_add(1);
+
+                if self.mft.ProcessInput(0, &sample, 0).is_err() {
+                    let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    self.seen_keyframe = false;
+                    return None;
+                }
+                let mut decoded_dims = None;
+                for _ in 0..4 {
+                    let mut out_sample: Option<IMFSample> = None;
+                    if !self.mft_provides_samples {
+                        let Ok(s) = MFCreateSample() else { break };
+                        let Ok(ob) = MFCreateMemoryBuffer(self.out_buf_size) else { break };
+                        if s.AddBuffer(&ob).is_err() {
+                            break;
+                        }
+                        out_sample = Some(s);
+                    }
+                    let mut odb = MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: std::mem::ManuallyDrop::new(out_sample),
+                        dwStatus: 0,
+                        pEvents: std::mem::ManuallyDrop::new(None),
+                    };
+                    let mut status = 0u32;
+                    let hr = self.mft.ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
+                    let returned_sample = std::mem::ManuallyDrop::into_inner(odb.pSample);
+                    let _events = std::mem::ManuallyDrop::into_inner(odb.pEvents);
+                    match hr {
+                        Ok(()) => {
+                            if let Some(s) = returned_sample
+                                && let Ok(cbuf) = s.ConvertToContiguousBuffer()
+                            {
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut len: u32 = 0;
+                                if cbuf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+                                    if !ptr.is_null() && len > 0 {
+                                        let slice = std::slice::from_raw_parts(ptr, len as usize);
+                                        if nv12_to_bgra(
+                                            slice,
+                                            self.stride,
+                                            self.coded_h,
+                                            self.display_w,
+                                            self.display_h,
+                                            out_bgra,
+                                        ) {
+                                            decoded_dims = Some((self.display_w as u16, self.display_h as u16));
+                                        }
+                                    }
+                                    let _ = cbuf.Unlock();
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if !self.configure_nv12_output() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(_) => break,
+                    }
+                }
+                decoded_dims
+            }
+        }
+    }
+}

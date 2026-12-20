@@ -1,0 +1,33 @@
+[package]
+name = "elab-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "elab-client"
+path = "src/main.rs"
+
+[dependencies]
+elab-proto = { path = "../proto" }
+elab-pki = { path = "../pki" }
+elab-update = { path = "../update" }
+elab-stream = { path = "../stream" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
+jpeg-encoder.workspace = true
+zstd.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
