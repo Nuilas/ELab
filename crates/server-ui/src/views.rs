@@ -74,24 +74,26 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 let id_off = pc.id.clone();
                 let id_srv = pc.id.clone();
                 let id_clr = pc.id.clone();
-                let needs_freeze = matches!(pc.freeze, FreezeStatus::TamperedAlarm | FreezeStatus::ThawedByTeacher);
-                actions = actions
-                    .child(
-                        Button::new("Dondur")
-                            .variant(if needs_freeze { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-                            .control_size(ControlSize::Small)
-                            .on_press(move |st: &mut AppState| st.freeze_host(id_on.clone(), true, true))
-                            .build(k)
-                            .key(format!("frz-on-{}", pc.id)),
-                    )
-                    .child(
+                if pc.freeze == FreezeStatus::Frozen {
+                    actions = actions.child(
                         Button::new("Çöz")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |st: &mut AppState| st.freeze_host(id_off.clone(), false, true))
                             .build(k)
                             .key(format!("frz-off-{}", pc.id)),
-                    )
+                    );
+                } else {
+                    actions = actions.child(
+                        Button::new("Dondur")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |st: &mut AppState| st.freeze_host(id_on.clone(), true, true))
+                            .build(k)
+                            .key(format!("frz-on-{}", pc.id)),
+                    );
+                }
+                actions = actions
                     .child(
                         Button::new("Bakım")
                             .variant(ButtonVariant::Ghost)
