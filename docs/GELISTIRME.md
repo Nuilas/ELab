@@ -77,7 +77,7 @@ gh run watch
    git tag -a v0.3.0-beta.1 -m "v0.3.0-beta.1"
    git push origin v0.3.0-beta.1
    ```
-4. `release.yml` başlar ve **`release` ortamı onayı** bekler: GitHub → Actions → çalışma → *Review deployments* → onayla (veya `gh run list` ile bul).
+4. `release.yml` **onay beklemeden** derler ve ön sürümü yayınlar (beta yalnız Test kanalındaki laba gider).
 5. Çıkan Release **ön sürüm** olarak işaretlenir. Pilot labdaki ELab (Test kanalı) 24 saat içinde ya da **Ayarlar → Bakım → Şimdi kontrol et** ile hemen indirir; üst barda "Yeniden başlat" çıkar.
 6. Okul saha testi kontrol listesi: `README.md` → "Okul Saha Testi". Sorun çıkarsa düzelt → `beta.2`.
 
@@ -98,7 +98,7 @@ gh run watch
    git push origin v0.3.0
    git switch dev
    ```
-4. `release` ortamını onayla. Release "latest" olur; tüm okullar 24 saat içinde alır.
+4. `release.yml` önce **`release-stable` onayı** bekler: GitHub → Actions → çalışma → *Review deployments* → `release-stable` → onayla. Onaydan sonra derlenir. Release "latest" olur; tüm okullar 24 saat içinde alır.
 
 > Kararlı etiket (`vX.Y.Z`) yalnız `main`'deki bir commit'e konabilir; `release.yml` etiketlenen commit
 > `origin/main` geçmişinde değilse durur. Beta etiketi her daldan konabilir.
@@ -144,7 +144,8 @@ git push
 | Görünürlük | Herkese açık |
 | Varsayılan dal | `dev` |
 | `main` koruması | PR zorunlu, `verify` kontrolü zorunlu, zorla push / silme kapalı |
-| Ortam `release` | Elle onay (repo sahibi); secret'lar burada |
+| Ortam `release` | İmza secret'ları burada; onay yok, yalnız `v*` etiketleri |
+| Ortam `release-stable` | Secret yok; yalnız kararlı etiketlerde elle onay (repo sahibi). Beta etiketlerinde bu iş atlanır |
 | Actions | `GITHUB_TOKEN` varsayılan salt okunur; `release.yml` kendi izinlerini ister |
 
 ## 12. Yapay zekâ ajanları sistemi nasıl kullanır?
@@ -152,7 +153,7 @@ git push
 Birden çok ajan (Claude Code, Codex, OpenCode, Gemini vb.) aynı repoda çalışabilir. Kurallar:
 
 1. **Önce oku:** `AGENTS.md` (değişmezler), `plan.md` §0 (kararlar), değiştireceğin modülün kodu. Kapanmış kararlar yeniden tartışılmaz.
-2. **Dal:** ajanlar yalnız `dev`'de (veya kendi `feature/<ajan>-<konu>` dalında) çalışır. `main`'e push, PR birleştirme, **etiket (tag) atma ve `release` onayı yalnız insan** (repo sahibi) tarafından yapılır.
+2. **Dal:** ajanlar yalnız `dev`'de (veya kendi `feature/<ajan>-<konu>` dalında) çalışır. `main`'e push, PR birleştirme, **etiket (tag) atma ve kararlı sürüm (`release-stable`) onayı yalnız insan** (repo sahibi) tarafından yapılır.
 3. **Kişisel PC kuralı:** geliştirme PC'sinde yalnız `cargo check`, `cargo clippy`, `cargo build`, `build.ps1 -SkipTests`. `cargo test`, kurulum, servis, UWF/ağ denemesi, ELab ikililerini çalıştırma yok. Test sonucu CI'dan okunur (`gh run view --log-failed`).
 4. **Doğrulama kapısı:** her teslimden önce `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` → 0 hata, 0 uyarı. Kanıtı (komut + çıktı özeti) raporla.
 5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma.

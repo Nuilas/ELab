@@ -10,7 +10,24 @@ permissions:
   attestations: write
 
 jobs:
+  # Kararlı sürüm (vX.Y.Z) bütün okullara kendiliğinden iner: derleme öncesi insan onayı ister.
+  # Bu iş secret taşımaz; yalnız `release-stable` ortamının onay kapısıdır. Beta (vX.Y.Z-beta.N)
+  # yalnız Test kanalındaki pilot laba gittiği için bu iş atlanır ve derleme onaysız başlar.
+  approve-stable:
+    if: ${{ !contains(github.ref_name, '-beta.') }}
+    runs-on: ubuntu-latest
+    environment: release-stable
+    steps:
+      - run: echo "Kararlı sürüm ${{ github.ref_name }} onaylandı."
+
   build-windows:
+    needs: approve-stable
+    # Beta: onay işi atlanmış olmalı. Kararlı: onay işi başarılı olmalı (red/iptal = derleme yok).
+    if: >-
+      ${{ always() && (
+        (contains(github.ref_name, '-beta.') && needs.approve-stable.result == 'skipped') ||
+        (!contains(github.ref_name, '-beta.') && needs.approve-stable.result == 'success')
+      ) }}
     runs-on: windows-latest
     environment: release
     steps:

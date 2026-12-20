@@ -43,7 +43,7 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 ## 5. Git, dallar ve sürüm (ayrıntı: `docs/GELISTIRME.md`)
 - Repo herkese açık: `github.com/Nuilas/ELab`. Okullar `main`'den çıkan kararlı sürümü **kendiliğinden** indirir.
 - Ajanlar yalnız `dev` (veya `feature/<ajan>-<konu>`) dalında çalışır. `main`'e push, PR birleştirme,
-  etiket (`v*`) atma ve `release` ortamı onayı **yalnız insan** yapar.
+  etiket (`v*`) atma ve kararlı sürüm onayı (`release-stable` ortamı) **yalnız insan** yapar.
 - Commit: tek amaçlı, Conventional Commits; yalnız kendi dosyalarını `git add <yol>` ile ekle.
 - Kod/belge/commit'e parola, token, imza anahtarı, okul/kişi bilgisi, iç IP yazılmaz.
 - Testler CI'da koşar; sonucu `gh run view --log-failed` ile oku, yerelde `cargo test` çalıştırma.
