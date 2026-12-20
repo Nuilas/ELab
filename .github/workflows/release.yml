@@ -137,13 +137,18 @@ jobs:
           & $epkg verify --component server --current 0.0.0 --in "dist\ELab-${ver}.epkg"
           if ($LASTEXITCODE -ne 0) { throw "sunucu paketi kendi doğrulayıcımızdan geçmedi" }
 
-      # .epkg dosyaları build.ps1'den sonra oluştuğu için özet burada yeniden üretilir.
-      - name: SHA256SUMS (imzalı paketler dahil)
+      # .epkg dosyaları build.ps1'den sonra oluştuğu için özet burada yalnız yayınlanan dosyalar için üretilir.
+      - name: SHA256SUMS (yalnız yayınlanan paketler)
         shell: pwsh
         run: |
-          $hashes = Get-ChildItem dist -File |
-            Where-Object { $_.Name -ne 'SHA256SUMS' } |
-            Sort-Object Name |
+          $releaseFiles = Get-ChildItem dist -File |
+            Where-Object {
+              $_.Name -eq 'ELab-Setup.exe' -or
+              $_.Name -like 'elab-client-*.epkg' -or
+              $_.Name -like 'ELab-*.epkg'
+            } |
+            Sort-Object Name
+          $hashes = $releaseFiles |
             ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
           [System.IO.File]::WriteAllLines(
             (Join-Path $PWD 'dist\SHA256SUMS'),
@@ -155,7 +160,11 @@ jobs:
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/*
+          subject-path: |
+            dist/ELab-Setup.exe
+            dist/elab-client-*.epkg
+            dist/ELab-*.epkg
+            dist/SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -164,13 +173,7 @@ jobs:
           make_latest: ${{ env.ELAB_PRERELEASE == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           files: |
-            dist/ELab.exe
-            dist/elabctl.exe
-            dist/elab-client.exe
-            dist/elab-updater.exe
             dist/ELab-Setup.exe
-            dist/netcheck.exe
-            dist/epkg.exe
             dist/elab-client-*.epkg
             dist/ELab-*.epkg
             dist/SHA256SUMS
