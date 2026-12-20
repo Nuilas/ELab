@@ -861,7 +861,9 @@ pub async fn send_files_to_targets(
     let shared_put = Arc::new(put_frame);
     let mut handles = Vec::with_capacity(senders.len());
     for tx in senders {
-        tx.record_pending_action(job_id.to_owned(), "fx_put");
+        for _ in 0..shared_files.len().max(1) {
+            tx.record_pending_action(job_id.to_owned(), "fx_put");
+        }
         let permit = sem.clone().acquire_owned().await.ok();
         let files_ref = shared_files.clone();
         let put_ref = shared_put.clone();
@@ -1044,9 +1046,19 @@ async fn handle_enroll_stream<IO: AsyncRead + AsyncWrite + Unpin>(
                 let mut h = hub.lock().await;
                 if h.enroll.record_failure().is_some() {
                     h.audit.record("enroll", "enroll.rotated_after_5_failures", vec![], "rotated");
+                    if let Some(st) = &store
+                        && let Some(last) = h.audit.recent(1).last()
+                    {
+                        let _ = st.append_audit(last);
+                    }
                 }
                 if h.enroll.active_code().is_none() {
                     h.audit.record("enroll", "enroll.closed_after_failures", vec![], "closed");
+                    if let Some(st) = &store
+                        && let Some(last) = h.audit.recent(1).last()
+                    {
+                        let _ = st.append_audit(last);
+                    }
                 }
             }
             tokio::time::sleep(ENROLL_FAIL_PENALTY).await;
@@ -1134,6 +1146,11 @@ where
             Some(id) => id,
             None => {
                 h.audit.record("mtls", "mtls.rejected_unknown_or_revoked_cert", vec![], &client_cert_sha256[..16]);
+                if let Some(st) = &store
+                    && let Some(last) = h.audit.recent(1).last()
+                {
+                    let _ = st.append_audit(last);
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "tanınmayan veya iptal edilmiş istemci sertifikası",
@@ -1161,6 +1178,11 @@ where
             vec![host_id.clone()],
             format!("client={} server={}", hello.protocol_version, elab_proto::PROTOCOL_VERSION),
         );
+        if let Some(st) = &store
+            && let Some(last) = h.audit.recent(1).last()
+        {
+            let _ = st.append_audit(last);
+        }
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "protokol sürümü uyuşmuyor"));
     }
 
@@ -1175,6 +1197,11 @@ where
         // waiting for Hello can never resurrect itself in `hub.hosts` or `sessions.senders` (OWASP A01/A07).
         if h.certs.lookup(&client_cert_sha256) != Some(host_id.as_str()) {
             h.audit.record("mtls", "mtls.rejected_revoked_during_hello", vec![host_id.clone()], "revoked");
+            if let Some(st) = &store
+                && let Some(last) = h.audit.recent(1).last()
+            {
+                let _ = st.append_audit(last);
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "istemci sertifikası iptal edilmiş",
@@ -1448,8 +1475,12 @@ where
                 }
             }
             FrameKind::Thumb => {
-                let mut s = sessions.lock().await;
-                s.thumbs.insert(host_id.clone(), frame.payload);
+                // Bound thumbnail RAM per host (OWASP A04) so a compromised client cannot pin 16 MiB.
+                const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
+                if frame.payload.len() <= MAX_THUMB_BYTES {
+                    let mut s = sessions.lock().await;
+                    s.thumbs.insert(host_id.clone(), frame.payload);
+                }
             }
             FrameKind::FreezeState => {
                 if let Ok(ev) = serde_json::from_str::<FreezeStateEvent>(&frame.header_json) {

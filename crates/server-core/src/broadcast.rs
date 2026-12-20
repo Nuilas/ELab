@@ -100,11 +100,6 @@ impl BroadcastSender {
             *g = peers;
         }
     }
-
-    pub fn stop(self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.task.abort();
-    }
 }
 
 impl Drop for BroadcastSender {
@@ -330,8 +325,10 @@ impl BroadcastEncoderState {
                         };
                         return;
                     } else if total_chunks > usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME) {
-                        // Oversized keyframe exceeds UDP reassembly limit: advance the tick counter
-                        // so we do not spin endlessly forcing keyframes every tick.
+                        // Oversized keyframe exceeds UDP reassembly limit: mark `has_prev` and reset
+                        // tick counter so we do not spin endlessly forcing keyframes every tick.
+                        self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
+                        self.has_prev = true;
                         self.h264_ticks_since_kf = 0;
                         return;
                     }

@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 
 use elab_proto::messages::FxFileMeta;
 use elab_proto::validate::validate_relative_path;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_MAX_BYTES_PER_PC: u64 = 200 * 1024 * 1024;
@@ -25,15 +24,6 @@ pub enum FileJobError {
     HashMismatch,
     #[error("unsafe relative path from client")]
     UnsafePath,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LastSendInfo {
-    pub target_dir: String,
-    pub file_names: Vec<String>,
-    pub target_pcs: Vec<String>,
-    pub sent_at_rfc3339: String,
-    pub collected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,15 +68,19 @@ impl ActiveCollectJob {
         }
         let mut staged: Vec<(String, FxFileMeta)> = Vec::with_capacity(files.len());
         let mut seen_new: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let existing_norm: std::collections::HashSet<String> = self
+            .declared
+            .keys()
+            .filter(|(p, _)| p == pc_id)
+            .map(|(_, rel)| rel.replace('/', "\\").to_ascii_lowercase())
+            .collect();
         for f in files {
             validate_relative_path(&f.rel_path).map_err(|_| FileJobError::UnsafePath)?;
             if !self.allow_executables && elab_proto::validate::is_blocked_collect_extension(&f.rel_path) {
                 return Err(FileJobError::UnsafePath);
             }
-            if !seen_new.insert(f.rel_path.clone()) {
-                return Err(FileJobError::QuotaExceeded);
-            }
-            if self.declared.contains_key(&(pc_id.to_owned(), f.rel_path.clone())) {
+            let norm_key = f.rel_path.replace('/', "\\").to_ascii_lowercase();
+            if !seen_new.insert(norm_key.clone()) || existing_norm.contains(&norm_key) {
                 return Err(FileJobError::QuotaExceeded);
             }
             pc_count += 1;

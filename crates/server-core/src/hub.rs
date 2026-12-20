@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::Utc;
 use elab_pki::{
-    ClientCertRegistry, EnrollCodeManager, LabCa, decrypt_backup, encrypt_backup,
+    ClientCertRegistry, EnrollCodeManager, LabCa,
 };
 use elab_proto::messages::{CanaryStatus, ClientAction, FreezeSummary};
 use elab_proto::validate::{validate_domain, ValidationError};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalQueue;
 use crate::audit::AuditLog;
-use crate::files::{ActiveCollectJob, LastSendInfo};
+use crate::files::ActiveCollectJob;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -186,7 +186,6 @@ pub struct ServerHub {
     pub certs: ClientCertRegistry,
     pub approvals: ApprovalQueue,
     pub audit: AuditLog,
-    pub last_send: Option<LastSendInfo>,
     pub active_collect: Option<ActiveCollectJob>,
     pub broadcast_active: bool,
     /// Per-host secret derived from the enrollment SPAKE2 key (host_id -> hex). Used only to
@@ -218,7 +217,6 @@ impl ServerHub {
             certs: ClientCertRegistry::default(),
             approvals: ApprovalQueue::default(),
             audit: AuditLog::default(),
-            last_send: None,
             active_collect: None,
             broadcast_active: false,
             client_secrets: BTreeMap::new(),
@@ -467,13 +465,6 @@ impl ServerHub {
         serde_json::to_vec(&payload).map_err(|e| HubError::Backup(e.to_string()))
     }
 
-    pub fn export_backup(&mut self, actor: &str, password: &str) -> Result<Vec<u8>, HubError> {
-        let json = self.serialize_backup_json()?;
-        let enc = encrypt_backup(&json, password).map_err(|e| HubError::Backup(e.to_string()))?;
-        self.audit.record(actor, "backup.export", vec![self.lab_name.clone()], "ok");
-        Ok(enc)
-    }
-
     pub fn apply_decrypted_backup(&mut self, actor: &str, json: &[u8]) -> Result<(), HubError> {
         let payload: BackupPayload = serde_json::from_slice(json).map_err(|e| HubError::Backup(e.to_string()))?;
         // Validate the CA pair before touching any state.
@@ -501,13 +492,6 @@ impl ServerHub {
         self.unlock_on_disconnect = payload.unlock_on_disconnect;
         self.audit.record(actor, "backup.import", vec![self.lab_name.clone()], "ok");
         Ok(())
-    }
-
-    /// Restores a `.lkb` backup into memory. The caller MUST persist the CA to disk
-    /// (`ServerStore::save_ca`) and restart the TLS listener for the restored CA to take effect.
-    pub fn import_backup(&mut self, actor: &str, blob: &[u8], password: &str) -> Result<(), HubError> {
-        let json = decrypt_backup(blob, password).map_err(|e| HubError::Backup(e.to_string()))?;
-        self.apply_decrypted_backup(actor, &json)
     }
 }
 

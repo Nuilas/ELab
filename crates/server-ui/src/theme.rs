@@ -12,30 +12,18 @@ use rune_kit_core::Kit;
 /// Height in points of ELab's custom Rune-rendered Windows title bar.
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
 
-/// Win32 `COLORREF` (`0x00BBGGRR`) constants for the dark window caption and outer frame.
-#[cfg(windows)]
-pub const DARK_WINDOW_CAPTION_COLORREF: u32 = 0x001A_1A1A; // #1A1A1A
+/// Win32 `COLORREF` (`0x00BBGGRR`) constants for the outer window frame border.
 #[cfg(windows)]
 pub const DARK_WINDOW_BORDER_COLORREF: u32 = 0x0027_2727; // #272727
 #[cfg(windows)]
-pub const DARK_WINDOW_TEXT_COLORREF: u32 = 0x00F2_F2F2; // #F2F2F2
-
-/// Fallback Win32 `COLORREF` (`0x00BBGGRR`) constants for the light window caption and outer frame.
-#[cfg(windows)]
-pub const LIGHT_WINDOW_CAPTION_COLORREF: u32 = 0x00FF_FFFF; // #FFFFFF
-#[cfg(windows)]
 pub const LIGHT_WINDOW_BORDER_COLORREF: u32 = 0x00D4_D4D8; // #D8D4D4-ish neutral light gray
-#[cfg(windows)]
-pub const LIGHT_WINDOW_TEXT_COLORREF: u32 = 0x0018_181B; // #1B1818-ish dark neutral text
 
-/// Synchronized Win32 DWM title bar / frame palette derived from the active [`AppTheme`].
+/// Synchronized Win32 DWM frame palette derived from the active [`AppTheme`].
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowFrameColors {
     pub dark: bool,
-    pub caption: u32,
     pub border: u32,
-    pub text: u32,
 }
 
 #[cfg(windows)]
@@ -174,28 +162,16 @@ impl AppTheme {
             }
         };
         if self.dark {
-            let caption = if modal_open {
-                color_to_colorref(composite(self.colors.window_bg), DARK_WINDOW_CAPTION_COLORREF)
-            } else {
-                DARK_WINDOW_CAPTION_COLORREF
-            };
             let border = if modal_open {
                 color_to_colorref(composite(self.colors.divider), DARK_WINDOW_BORDER_COLORREF)
             } else {
                 DARK_WINDOW_BORDER_COLORREF
             };
-            let text = if modal_open {
-                color_to_colorref(composite(self.kit.c.text_base), DARK_WINDOW_TEXT_COLORREF)
-            } else {
-                DARK_WINDOW_TEXT_COLORREF
-            };
-            WindowFrameColors { dark: true, caption, border, text }
+            WindowFrameColors { dark: true, border }
         } else {
             WindowFrameColors {
                 dark: false,
-                caption: color_to_colorref(composite(self.colors.window_bg), LIGHT_WINDOW_CAPTION_COLORREF),
                 border: color_to_colorref(composite(self.colors.divider), LIGHT_WINDOW_BORDER_COLORREF),
-                text: color_to_colorref(composite(self.kit.c.text_base), LIGHT_WINDOW_TEXT_COLORREF),
             }
         }
     }

@@ -183,6 +183,12 @@ fn dxgi_capture_primary(out: &mut CapturedFrame) -> bool {
                     let tex: ID3D11Texture2D = resource?.cast().ok()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     tex.GetDesc(&mut desc);
+                    // On HDR / 10-bit desktops (`R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM`),
+                    // `CopyResource` into a BGRA8 staging texture is a silent no-op (all black).
+                    // Reject non-BGRA8 frames so the caller cleanly falls back to GDI capture.
+                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                        return None;
+                    }
                     let (dst_w, dst_h) = compute_capped_even_dims(desc.Width as i32, desc.Height as i32)?;
 
                     let need_staging = st

@@ -40,7 +40,13 @@ pub fn supports_uwf(edition_id: &str, optional_feature_present: bool) -> bool {
     }
     matches!(
         edition_id,
-        "Education" | "Enterprise" | "EnterpriseS" | "IoTEnterprise" | "IoTEnterpriseS"
+        "Education"
+            | "EducationN"
+            | "Enterprise"
+            | "EnterpriseN"
+            | "EnterpriseS"
+            | "IoTEnterprise"
+            | "IoTEnterpriseS"
     )
 }
 

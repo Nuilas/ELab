@@ -51,7 +51,7 @@ Source: "..\dist\ELab.exe"; DestDir: "{app}"; Components: teacher; Flags: ignore
 Source: "..\dist\elabctl.exe"; DestDir: "{app}"; Components: teacher; Flags: ignoreversion
 ; GitHub güncelleyici servisi (ELabGuncelleyici, SYSTEM) ve öğrenci PC'lerine kendiliğinden
 ; dağıtılan imzalı istemci paketi (plan §8.1). Yerel derlemede paket yoksa atlanır.
-Source: "..\dist\elab-updater.exe"; DestDir: "{app}"; Components: teacher; Flags: ignoreversion
+Source: "..\dist\elab-updater.exe"; DestDir: "{app}"; Components: teacher; Flags: ignoreversion restartreplace
 Source: "..\dist\ELab-Client-{#MyAppVersion}.epkg"; DestDir: "{app}"; DestName: "elab-client.epkg"; Components: teacher; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\dist\elab-client.exe"; DestDir: "{app}"; Components: student; Flags: ignoreversion
 
@@ -64,10 +64,9 @@ Name: "{autodesktop}\ELab"; Filename: "{app}\ELab.exe"; Components: teacher
 
 [Run]
 ; H1/M4 (OWASP A01/A02): veri klasörlerinde özel anahtar (client.key / ca.key) ve çevrimdışı
-; kaldırma sırrı durur. Inno `Permissions:` devralınan ACE'leri KALDIRMAZ, bu yüzden
-; devralma önce SYSTEM + Administrators ile ayrı komutta kesilir; öğretmen hesabı ayrı
-; komutta eklenir (hesap çözümleme hatası ana sıkılaştırmayı asla iptal edemez).
-Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELabIstemci"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"; Components: student; Flags: runhidden waituntilterminated; StatusMsg: "İstemci klasörü izinleri sıkılaştırılıyor..."
+; kaldırma sırrı durur. Öğrenci klasörü ACL'i CurStepChanged(ssPostInstall) içinde `elab-client.exe install`
+; öncesinde tek seferde sıkılaştırılır. Sunucu klasörü için devralma önce SYSTEM + Administrators ile
+; kesilir, öğretmen hesabı ayrı komutta eklenir.
 Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"; Components: teacher; Flags: runhidden waituntilterminated; StatusMsg: "Sunucu klasörü izinleri sıkılaştırılıyor..."
 Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /grant ""{username}:(OI)(CI)F"""; Components: teacher; Flags: runhidden waituntilterminated
 ; Güncelleyici servisini (yeniden) kaydet ve başlat; staging klasörü {app}\guncelleme
@@ -223,6 +222,8 @@ begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ELab.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop ELabGuncelleyici', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(1500);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM elab-updater.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
   end;
   if WizardIsComponentSelected('student') then begin
     { Yükseltme sırasında çalışan servis/yardımcı `elab-client.exe` dosyasını kilitlemesin }

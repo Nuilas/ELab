@@ -356,29 +356,72 @@ fn worker(shared: Arc<Shared>) {
 
 /// Extracts the verified Setup.exe and starts the runner (a copy of this exe in the staging
 /// directory, so Setup can replace `elab-updater.exe` itself).
-fn start_install(shared: &Shared) -> Result<String, String> {
-    let st = shared.snapshot();
-    let ver = match (st.state, st.ready_version) {
-        (UpdaterState::Ready, Some(v)) => v,
-        _ => return Err("kurulmaya hazır güncelleme yok".into()),
+fn start_install(shared: &Arc<Shared>) -> Result<String, String> {
+    // Atomically claim `Installing` under the lock so concurrent `Install` pipe requests
+    // cannot race on staging files or launch two simultaneous Setup.exe installers.
+    let ver = {
+        let mut g = shared.lock();
+        if g.status.state != UpdaterState::Ready {
+            return Err("kurulmaya hazır güncelleme yok".into());
+        }
+        let Some(v) = g.status.ready_version.clone() else {
+            return Err("kurulmaya hazır güncelleme yok".into());
+        };
+        g.status.state = UpdaterState::Installing;
+        v
     };
-    let bytes = verified_staged_package(&shared.dir, RUNNING, &ver).ok_or("indirilen paket doğrulanamadı; yeniden indirilecek")?;
-    let (_, setup) = verify_server_package(RUNNING, &bytes)?;
-    let setup_path = staged_setup_path(&shared.dir, &ver);
-    write_atomic(&setup_path, &setup)?;
-    let runner = runner_path(&shared.dir);
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::copy(&me, &runner).map_err(|e| format!("kurulum yardımcısı kopyalanamadı: {e}"))?;
-    std::process::Command::new(&runner)
-        .args(["apply", "--version", &ver])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("kurulum başlatılamadı: {e}"))?;
-    shared.set(|s| s.state = UpdaterState::Installing);
+
+    let launch: Result<std::process::Child, String> = (|| {
+        let pkg_path = staged_package_path(&shared.dir, &ver);
+        let bytes = std::fs::read(&pkg_path).map_err(|_| "indirilen paket okunamadı; yeniden indirilecek".to_owned())?;
+        let (_, setup) = verify_server_package(RUNNING, &bytes)?;
+        let setup_path = staged_setup_path(&shared.dir, &ver);
+        write_atomic(&setup_path, &setup)?;
+        let runner = runner_path(&shared.dir);
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::copy(&me, &runner).map_err(|e| format!("kurulum yardımcısı kopyalanamadı: {e}"))?;
+        std::process::Command::new(&runner)
+            .args(["apply", "--version", &ver])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("kurulum başlatılamadı: {e}"))
+    })();
+
+    let mut child = match launch {
+        Ok(c) => c,
+        Err(e) => {
+            shared.set(|s| {
+                s.state = UpdaterState::Error;
+                s.last_error = e.clone();
+            });
+            return Err(e);
+        }
+    };
+
+    // Watchdog: if Setup fails before stopping `ELabGuncelleyici`, the runner exits while this
+    // service is still running. Reload `son-kurulum.json` and clear `Installing` so the service
+    // never gets permanently stuck rejecting requests or blocking `relaunch`.
+    let shared_w = shared.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let last_inst = LastInstall::load(&shared_w.dir)
+            .map(|l| l.describe(RUNNING))
+            .unwrap_or_default();
+        shared_w.set(|s| {
+            if !last_inst.is_empty() {
+                s.last_install = last_inst;
+            }
+            if s.state == UpdaterState::Installing {
+                s.state = UpdaterState::Error;
+                s.last_error = "kurulum tamamlanamadı".into();
+            }
+        });
+    });
+
     Ok(ver)
 }
 
-fn handle_request(shared: &Shared, req: UpdaterRequest) -> UpdaterResponse {
+fn handle_request(shared: &Arc<Shared>, req: UpdaterRequest) -> UpdaterResponse {
     let (ok, message) = match req {
         UpdaterRequest::Status => (true, String::new()),
         UpdaterRequest::Check => {
@@ -409,7 +452,9 @@ fn handle_request(shared: &Shared, req: UpdaterRequest) -> UpdaterResponse {
                         if changed && g.status.state != UpdaterState::Installing {
                             g.status.available = None;
                             g.status.ready_version = None;
-                            g.status.state = UpdaterState::Idle;
+                            if !matches!(g.status.state, UpdaterState::Checking | UpdaterState::Downloading) {
+                                g.status.state = UpdaterState::Idle;
+                            }
                             g.check_requested = true;
                         }
                         changed
@@ -465,7 +510,7 @@ unsafe fn create_pipe(first: bool) -> HANDLE {
     h
 }
 
-fn serve_client(shared: &Shared, h: HANDLE) {
+fn serve_client(shared: &Arc<Shared>, h: HANDLE) {
     // SAFETY: `h` is a connected pipe instance we own; the File closes it on drop.
     let file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
     let mut reader = BufReader::new((&file).take(MAX_LINE_BYTES as u64));

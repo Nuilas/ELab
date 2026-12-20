@@ -349,11 +349,16 @@ pub fn execute_command(
             os_exec::execute_freeze_setup(&volumes, folder_size_mb, &store.dir)
         }
         ClientAction::FreezeSet { enabled, reboot } => {
-            os_exec::set_uwf_enabled(enabled, reboot).and_then(|()| {
+            // Persist `freeze_intent_next` BEFORE triggering an immediate forced reboot so the
+            // config write never races with `InitiateShutdownW(timeout=0)`.
+            os_exec::set_uwf_enabled(enabled, false).and_then(|()| {
                 cfg.freeze_intent_next = Some(enabled);
                 store
                     .save_config(cfg)
                     .map_err(|e| format!("UWF güncellendi fakat yapılandırma kaydedilemedi: {e}"))?;
+                if reboot {
+                    crate::win::initiate_forced_power(elab_proto::messages::PowerKind::Reboot)?;
+                }
                 Ok("UWF güncellendi".into())
             })
         }
@@ -1412,128 +1417,6 @@ fn resolve_active_profile_root() -> String {
     std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())
 }
 
-/// Scans a teacher-requested local directory within quota & safety limits, returning
-/// `FxManifest` followed by `FxData` chunks ready for the mTLS writer.
-fn collect_fx_get_frames(req: &FxGetHeader) -> Vec<Frame> {
-    use std::io::Read as _;
-
-    let profile_root = resolve_active_profile_root();
-    let Ok(root_str) = crate::files::resolve_local_profile_path(&profile_root, &req.source_dir) else {
-        return Vec::new();
-    };
-    if crate::files::is_reparse_or_symlink(std::path::Path::new(&root_str)) {
-        return Vec::new();
-    }
-    let Ok(root) = std::fs::canonicalize(&root_str) else {
-        return Vec::new();
-    };
-    if !root.is_dir()
-        || crate::files::verify_final_path(None, &root.to_string_lossy(), &root.to_string_lossy())
-            .is_err()
-    {
-        return Vec::new();
-    }
-    let pattern = normalize_collect_pattern(&req.pattern);
-
-    let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
-    let mut total_bytes = 0u64;
-    let mut stack = vec![root.clone()];
-
-    'walk: while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            if collected.len() as u32 >= req.max_files {
-                break 'walk;
-            }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if crate::os_exec::is_reparse_point(&path) {
-                continue;
-            }
-            if meta.is_dir() {
-                let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else {
-                    continue;
-                };
-                stack.push(real);
-                continue;
-            }
-            if pattern_applies(&pattern)
-                && !path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| glob_matches(&pattern, name))
-            {
-                continue;
-            }
-            if !req.allow_executables
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(elab_proto::validate::is_blocked_collect_extension)
-            {
-                continue;
-            }
-            let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else { continue };
-            let rem = req.max_bytes.saturating_sub(total_bytes);
-            let Ok(file) = std::fs::File::open(&real) else { continue };
-            if file.metadata().map_or(true, |m| m.len() > rem) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            let sz = bytes.len() as u64;
-            if sz > rem || total_bytes.saturating_add(sz) > req.max_bytes {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(&root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('/', "\\");
-            if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
-                continue;
-            }
-            total_bytes += sz;
-            let sha = hex::encode(Sha256::digest(&bytes));
-            collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
-        }
-    }
-
-    let manifest = FxManifestHeader {
-        job_id: req.job_id.clone(),
-        files: collected.iter().map(|(m, _)| m.clone()).collect(),
-        total_bytes,
-    };
-    let mut frames = Vec::with_capacity(1 + collected.len());
-    frames.push(Frame {
-        kind: FrameKind::FxManifest,
-        header_json: serde_json::to_string(&manifest).unwrap_or_default(),
-        payload: Vec::new(),
-    });
-    for (meta, bytes) in collected {
-        let hdr = serde_json::json!({
-            "job_id": req.job_id,
-            "rel_path": meta.rel_path,
-        })
-        .to_string();
-        if bytes.is_empty() {
-            frames.push(Frame {
-                kind: FrameKind::FxData,
-                header_json: hdr,
-                payload: Vec::new(),
-            });
-        } else {
-            for chunk in bytes.chunks(elab_proto::BULK_CHUNK_BYTES) {
-                frames.push(Frame {
-                    kind: FrameKind::FxData,
-                    header_json: hdr.clone(),
-                    payload: chunk.to_vec(),
-                });
-            }
-        }
-    }
-    frames
-}
-
 /// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
 /// dropping each file's buffer immediately after chunking so peak RAM stays 1× instead of 2×.
 fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
@@ -1668,15 +1551,6 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
         }
     }
     true
-}
-
-/// Scans a teacher-requested local directory within quota & safety limits, then sends
-/// `FxManifest` followed by `FxData` chunks over the mTLS stream (Phase 4).
-pub async fn handle_fx_get<W: AsyncWrite + Unpin>(wr: &mut W, req: &FxGetHeader) -> std::io::Result<()> {
-    for frame in collect_fx_get_frames(req) {
-        write_frame(wr, &frame, MAX_SESSION_FRAME_BYTES).await?;
-    }
-    Ok(())
 }
 
 /// Phase 1b UDP `7445` multicast receiver decrypting AES-256-GCM + replay-checked stream packets

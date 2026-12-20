@@ -79,7 +79,7 @@ pub fn nv12_to_bgra(
             let x = w - 1;
             let ux = x & !1;
             let u_val = i32::from(uv_row[ux]) - 128;
-            let v_val = i32::from(uv_row[ux + 1]) - 128;
+            let v_val = if ux + 1 < uv_row.len() { i32::from(uv_row[ux + 1]) - 128 } else { 0 };
             let r_add = 409 * v_val + 128;
             let g_add = -100 * u_val - 208 * v_val + 128;
             let b_add = 516 * u_val + 128;

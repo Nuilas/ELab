@@ -258,10 +258,6 @@ impl EnrollCodeManager {
         self.failures = 0;
     }
 
-    pub fn total_failures(&self) -> u32 {
-        self.total_failures
-    }
-
     pub fn active_code(&mut self) -> Option<&str> {
         if let Some(t) = self.opened_at
             && t.elapsed() >= Duration::from_secs(ENROLL_TTL_SECS)

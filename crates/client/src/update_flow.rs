@@ -291,7 +291,9 @@ pub fn resume_on_boot(store: &ClientStore, now_unix: i64) -> Option<String> {
                 let msg = with_abort(store, &st, "dondurma kapanmadı: güncelleme iptal".into());
                 return Some(msg);
             }
-            if let Ok(exe) = std::env::current_exe() {
+            if !st.hot_commit
+                && let Ok(exe) = std::env::current_exe()
+            {
                 // Re-assert in case the pre-reboot write did not persist.
                 let _ = crate::os_exec::set_updating_shell(&exe);
             }

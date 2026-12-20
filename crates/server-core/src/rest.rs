@@ -428,7 +428,11 @@ fn validate_uwf_reg_key(raw: &str) -> Result<(), &'static str> {
     if k.is_empty() || k.len() > 260 || k.chars().any(|c| c.is_control() || c == '"') {
         return Err("geçersiz kayıt anahtarı");
     }
-    let up = k.to_ascii_uppercase();
+    // Collapse repeated backslashes (e.g. `HKLM\\SAM`) before hive/security checks (OWASP A03/A04).
+    let mut up = k.to_ascii_uppercase();
+    while up.contains(r"\\") {
+        up = up.replace(r"\\", r"\");
+    }
     let valid_hive = ["HKLM", "HKCU", "HKCR", "HKU", "HKCC"]
         .iter()
         .any(|h| up.starts_with(h) && up.as_bytes().get(h.len()) == Some(&b'\\'));
@@ -441,9 +445,18 @@ fn validate_uwf_reg_key(raw: &str) -> Result<(), &'static str> {
         r"HKLM\SECURITY",
         r"HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\LSA",
     ];
-    if FORBIDDEN_HIVES
-        .iter()
-        .any(|f| up == *f || up.starts_with(&format!("{f}\\")))
+    let is_controlset_lsa = up
+        .strip_prefix(r"HKLM\SYSTEM\CONTROLSET")
+        .and_then(|rest| rest.split_once('\\'))
+        .is_some_and(|(num, tail)| {
+            !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && (tail == r"CONTROL\LSA" || tail.starts_with(r"CONTROL\LSA\"))
+        });
+    if is_controlset_lsa
+        || FORBIDDEN_HIVES
+            .iter()
+            .any(|f| up == *f || up.starts_with(&format!("{f}\\")))
     {
         return Err("güvenlik kayıt kovanları kalıcılaştırılamaz");
     }
@@ -1516,7 +1529,7 @@ fn clear_live_sessions_after_restore(s: &mut LiveSessions) {
     s.collect_saved.clear();
     s.client_update = None;
     s.broadcast = None;
-    s.remote = crate::remote::RemoteSessions::default();
+    s.remote.clear_sessions();
 }
 
 async fn post_backup_export(
@@ -1713,7 +1726,6 @@ pub async fn start_client_update(
     }
     let target_ids: Vec<String> = job.hosts.keys().cloned().collect();
     let audit_detail = format!("{} sha256={}", job.version(), job.manifest.sha256_hex);
-    let view = job.view(now);
     {
         let mut s = st.sessions.lock().await;
         // Same package as the automatic job: carry over PCs it already tracks so their
@@ -1744,6 +1756,10 @@ pub async fn start_client_update(
     for (id, ver) in &online {
         crate::transport::resume_client_update(&st.hub, &st.sessions, id, ver).await;
     }
+    let view = {
+        let s = st.sessions.lock().await;
+        s.client_update.as_ref().map(|j| j.view(now))
+    };
     Ok(serde_json::json!({ "ok": true, "job": view, "woken": woken, "already_current": skipped }))
 }
 

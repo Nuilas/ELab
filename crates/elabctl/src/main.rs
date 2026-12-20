@@ -730,8 +730,21 @@ fn validate_command_only(cli: &Cli) -> Result<(), &'static str> {
             }
         }
         Command::Freeze { op } => match op {
-            FreezeCmd::Setup { folder_size, target, .. } => {
+            FreezeCmd::Setup { dondur, acik, folder_size, target } => {
                 parse_folder_size_mb(folder_size)?;
+                let mut frozen: Vec<String> = Vec::with_capacity(dondur.len());
+                for v in dondur {
+                    frozen.push(normalize_volume_arg(v)?);
+                }
+                for v in acik {
+                    let vol = normalize_volume_arg(v)?;
+                    if vol == "C:" {
+                        return Err("C: koruması --acik ile kaldırılamaz; 'freeze off' kullanın");
+                    }
+                    if frozen.contains(&vol) {
+                        return Err("aynı birim hem --dondur hem --acik olamaz");
+                    }
+                }
                 target.validate()
             }
             FreezeCmd::On { target, .. }

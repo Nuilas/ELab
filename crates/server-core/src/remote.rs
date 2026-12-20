@@ -419,13 +419,9 @@ impl RemoteSessions {
         Ok(RemoteInputFrame { session_id: s.session_id.clone(), event })
     }
 
-    /// Hosts whose session produced no frame for [`REMOTE_STALL_SECS`] (shown, not ended).
-    pub fn stalled(&self, now_unix: i64) -> Vec<String> {
-        self.by_host
-            .iter()
-            .filter(|(_, s)| now_unix.saturating_sub(s.last_frame_unix) >= REMOTE_STALL_SECS)
-            .map(|(h, _)| h.clone())
-            .collect()
+    /// Clears active remote sessions while preserving the registered H.264 decoder factory.
+    pub fn clear_sessions(&mut self) {
+        self.by_host.clear();
     }
 }
 

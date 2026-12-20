@@ -92,8 +92,6 @@ pub struct RemoteSessionSummary {
     pub host_id: String,
     pub control: bool,
     pub stalled: bool,
-    pub width: u16,
-    pub height: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -1295,8 +1293,6 @@ impl AppState {
                 host_id: host_id.to_owned(),
                 control,
                 stalled: false,
-                width: 0,
-                height: 0,
             });
         }
     }

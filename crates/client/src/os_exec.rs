@@ -965,15 +965,17 @@ pub fn parse_uwf_protected_volumes(out: &str) -> Vec<String> {
     let mut vols = Vec::new();
     for raw in out.lines() {
         let line = raw.trim();
-        let upper = line.to_ascii_uppercase();
-        if upper.starts_with("NEXT SESSION") {
+        // Strip Turkish combining dot (`\u{0307}`) produced by `İ`.to_lowercase() so both
+        // English and Turkish (mixed-case or ALL-CAPS) headers match reliably.
+        let lower: String = line.to_lowercase().chars().filter(|&c| c != '\u{0307}').collect();
+        if lower.starts_with("next session") || lower.starts_with("sonraki oturum") {
             break;
         }
-        if upper.contains("VOLUME SETTINGS") || upper.contains("BİRİM AYARLARI") {
+        if lower.contains("volume settings") || lower.contains("birim ayarları") {
             in_volumes = true;
             continue;
         }
-        if in_volumes && (upper.contains("REGISTRY EXCLUSIONS") || upper.contains("KAYIT DEFTERİ")) {
+        if in_volumes && (lower.contains("registry exclusions") || lower.contains("kayıt defteri")) {
             break;
         }
         if !in_volumes {
@@ -992,6 +994,29 @@ pub fn parse_uwf_protected_volumes(out: &str) -> Vec<String> {
                 if !vols.contains(&drive) {
                     vols.push(drive);
                 }
+            }
+        }
+    }
+    vols
+}
+
+/// Queries currently protected UWF drive letters from WMI (`UWF_Volume`) as a locale-independent
+/// fallback when `uwfmgr.exe` text parsing is unavailable.
+fn wmi_uwf_protected_volumes() -> Vec<String> {
+    const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'
+Get-CimInstance -Namespace 'root/standardcimv2/embedded' -ClassName UWF_Volume |
+  Where-Object { $_.CurrentSession -and $_.Protected -and $_.DriveLetter } |
+  ForEach-Object { [string]$_.DriveLetter }"#;
+    let Ok(out) = run_ps(SCRIPT) else {
+        return Vec::new();
+    };
+    let mut vols = Vec::new();
+    for line in out.lines() {
+        let s = line.trim();
+        if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+            let d = s.to_ascii_uppercase();
+            if !vols.contains(&d) {
+                vols.push(d);
             }
         }
     }
@@ -1022,7 +1047,8 @@ fn live_uwf_state() -> Option<(bool, bool, u32, u32, Vec<String>)> {
         return Some((cur, next, used, OVERLAY_MAX_MB, vols));
     }
     if let Some((cur, next, used, max)) = wmi_uwf_state() {
-        return Some((cur, next, used.unwrap_or(0), max.unwrap_or(OVERLAY_MAX_MB), Vec::new()));
+        let vols = if cur { wmi_uwf_protected_volumes() } else { Vec::new() };
+        return Some((cur, next, used.unwrap_or(0), max.unwrap_or(OVERLAY_MAX_MB), vols));
     }
     UWF_ABSENT_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
     None

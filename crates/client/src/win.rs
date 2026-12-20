@@ -908,7 +908,7 @@ mod win_impl {
         SHUTDOWN_REASON, SHUTDOWN_RESTART,
     };
     use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateMutexW,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
         CreateProcessAsUserW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
         PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW, ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW, SetEvent,
@@ -4577,20 +4577,6 @@ mod win_impl {
 
     pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         unsafe {
-            // Single-instance session mutex: never allow duplicate helper processes in the same session.
-            let mtx_name = wide("Local\\ELabUiHelperSingleInstance");
-            let _single_instance_mtx = match CreateMutexW(None, false, PCWSTR(mtx_name.as_ptr())) {
-                Ok(h) => {
-                    if windows::Win32::Foundation::GetLastError()
-                        == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
-                    {
-                        let _ = CloseHandle(h);
-                        return Ok(());
-                    }
-                    Some(h)
-                }
-                Err(_) => None,
-            };
             // Position the `O:\` desktop shortcut at the bottom-right once Explorer is ready.
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(2));

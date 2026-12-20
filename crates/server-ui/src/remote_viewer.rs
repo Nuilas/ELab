@@ -362,6 +362,13 @@ mod win_impl {
                 return;
             };
             st.desired = Some(colors);
+            // Prune destroyed handles so closed dialogs never accumulate or hit recycled HWNDs.
+            st.hwnds.retain(|&raw| unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                    raw as *mut core::ffi::c_void,
+                )))
+                .as_bool()
+            });
             if st.applied == Some(colors) || st.hwnds.is_empty() {
                 return;
             }
@@ -415,8 +422,6 @@ mod win_impl {
         in_view: Option<ID3D11VideoProcessorInputView>,
         dst_w: u32,
         dst_h: u32,
-        src_w: u32,
-        src_h: u32,
     }
 
     impl ViewerD3D11 {
@@ -487,8 +492,6 @@ mod win_impl {
                     in_view: None,
                     dst_w: dw,
                     dst_h: dh,
-                    src_w: 0,
-                    src_h: 0,
                 })
             }
         }
@@ -534,8 +537,6 @@ mod win_impl {
                     }
                     let Some(dyn_tex) = dyn_tex else { return false };
                     self.src_tex = Some((src_w, src_h, dyn_tex));
-                    self.src_w = src_w;
-                    self.src_h = src_h;
                 }
                 if self.vp.is_none() || self.vp_enum.is_none() || self.out_view.is_none() || self.in_view.is_none() {
                     let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -1411,6 +1412,16 @@ mod win_impl {
                     let mut pid = 0u32;
                     let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     if pid == st.pid && IsWindowVisible(hwnd).as_bool() {
+                        // Never overwrite remote viewer windows (which keep their own dark frame).
+                        let mut cls = [0u16; 64];
+                        let cls_len =
+                            windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut cls)
+                                as usize;
+                        if cls_len > 0
+                            && String::from_utf16_lossy(&cls[..cls_len]) == "ELabRemoteViewer"
+                        {
+                            return true.into();
+                        }
                         let key = hwnd.0 as isize;
                         if st.applied.insert(key) {
                             let initial_colors = MAIN_WINDOW_THEME.lock().ok().and_then(|mut ts| {

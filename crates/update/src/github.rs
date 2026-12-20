@@ -32,14 +32,6 @@ impl Channel {
             Self::Beta => "beta",
         }
     }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "stable" => Some(Self::Stable),
-            "beta" => Some(Self::Beta),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -38,7 +38,13 @@ pub fn parse_loopback_api(api_url: &str) -> Result<(String, u16), String> {
         let (h, tail) = rest
             .split_once(']')
             .ok_or_else(|| "geçersiz IPv6 adresi".to_owned())?;
-        let p = tail.strip_prefix(':').unwrap_or("7080");
+        let p = if tail.is_empty() {
+            "7080"
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p
+        } else {
+            return Err(format!("geçersiz IPv6 adresi: {authority}"));
+        };
         (format!("[{h}]"), p)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h.to_owned(), p)

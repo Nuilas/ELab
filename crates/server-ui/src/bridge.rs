@@ -458,13 +458,9 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         let now = std::time::Instant::now();
                         let mut active: Vec<(String, String)> = Vec::new();
 
-                        let alarms = ui.alarm_ids();
-                        if !alarms.is_empty() {
-                            active.push(("alarm-banner".into(), alarms.join(",")));
-                        }
-                        if let Some(mcp_desc) = &ui.mcp_pending_approval {
-                            active.push(("mcp-banner".into(), mcp_desc.clone()));
-                        }
+                        // Never auto-dismiss interactive MCP approval controls (`mcp-banner`) or
+                        // active freeze-tamper alerts (`alarm-banner`); both must stay visible until
+                        // acted upon or manually dismissed.
                         if ui.broadcast_active {
                             active.push((
                                 "broadcast-banner".into(),
@@ -553,8 +549,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                                 control: rs.control,
                                 stalled: now_unix.saturating_sub(rs.last_frame_unix)
                                     >= elab_server_core::remote::REMOTE_STALL_SECS,
-                                width: rs.screen_w,
-                                height: rs.screen_h,
                             });
                         }
                     }
@@ -611,8 +605,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     r.host_id.hash(&mut hasher);
                     r.control.hash(&mut hasher);
                     r.stalled.hash(&mut hasher);
-                    r.width.hash(&mut hasher);
-                    r.height.hash(&mut hasher);
                 }
                 if let Some(v) = &update_view {
                     v.version.hash(&mut hasher);
@@ -621,6 +613,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         id.hash(&mut hasher);
                         std::mem::discriminant(&e.status).hash(&mut hasher);
                         e.message.hash(&mut hasher);
+                        e.woken_by_wol.hash(&mut hasher);
                     }
                 }
 
@@ -646,11 +639,16 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         p.online.hash(&mut hasher);
                         p.locked.hash(&mut hasher);
                         p.freeze.supported.hash(&mut hasher);
+                        p.freeze.uwf_enabled.hash(&mut hasher);
                         p.freeze.current_enabled.hash(&mut hasher);
                         p.freeze.next_enabled.hash(&mut hasher);
+                        p.freeze.protected_volumes.hash(&mut hasher);
                         std::mem::discriminant(&p.freeze.canary).hash(&mut hasher);
                         p.freeze.authorized.hash(&mut hasher);
                         p.freeze.overlay_used_mb.hash(&mut hasher);
+                        p.app_version.hash(&mut hasher);
+                        p.os_version.hash(&mut hasher);
+                        p.os_edition.hash(&mut hasher);
                         p.usb_blocked.hash(&mut hasher);
                         p.internet_blocked.hash(&mut hasher);
                         p.sites_enabled.hash(&mut hasher);
