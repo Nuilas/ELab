@@ -195,7 +195,13 @@ impl AppTheme {
 
     /// Custom in-window title bar rendered by Rune so background, divider, and modal scrim
     /// animate on the exact same GPU frame as the rest of the application.
-    pub fn build_title_bar(&self, title: &str, chrome: ChromeInsets, action: Option<El>) -> El {
+    pub fn build_title_bar(
+        &self,
+        title: &str,
+        version: &str,
+        chrome: ChromeInsets,
+        action: Option<El>,
+    ) -> El {
         let bar_h = if chrome.height > 0.0 { chrome.height } else { TITLEBAR_HEIGHT };
         let pl = if chrome.leading > 0.0 { chrome.leading + 8.0 } else { 14.0 };
         let pr = chrome.trailing.max(12.0);
@@ -214,6 +220,11 @@ impl AppTheme {
                     .font(self.kit.ty.small_medium)
                     .color(self.kit.c.text_base)
                     .truncate(),
+            )
+            .child(
+                text(format!("v{version}"))
+                    .font(self.kit.ty.small)
+                    .color(self.kit.c.text_faint),
             )
             .child(el().grow(1.0))
             .children(action)

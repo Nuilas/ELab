@@ -525,6 +525,7 @@ fn monitor_view(s: &AppState, card_w: f32, k: &Kit) -> El {
             grid
         }
         MonitorLayout::List => {
+            let server_ver = env!("CARGO_PKG_VERSION");
             let header = row()
                 .w_full()
                 .px(12.0)
@@ -533,7 +534,7 @@ fn monitor_view(s: &AppState, card_w: f32, k: &Kit) -> El {
                 .center_y()
                 .child(el().w(20.0))
                 .child(el().w(180.0).child(section_label("BİLGİSAYAR", k)))
-                .child(el().w(150.0).child(section_label("HESAP", k)))
+                .child(el().w(150.0).child(section_label("SÜRÜM", k)))
                 .child(el().grow(1.0).min_w(0.0).child(section_label("ÖN PLAN", k)))
                 .child(el().w(190.0).child(section_label("SİSTEM", k)))
                 .child(el().w(78.0).child(section_label("RAM", k)));
@@ -550,6 +551,13 @@ fn monitor_view(s: &AppState, card_w: f32, k: &Kit) -> El {
                     c.layer_01
                 } else {
                     c.bg_base
+                };
+                let (ver_label, ver_color) = if pc.app_version.is_empty() {
+                    ("—".to_owned(), c.text_faint)
+                } else if pc.app_version == server_ver {
+                    (format!("v{}", pc.app_version), c.success.fg)
+                } else {
+                    (format!("v{} (farklı)", pc.app_version), c.warning.fg)
                 };
                 tbl = tbl.child(
                     row()
@@ -575,7 +583,7 @@ fn monitor_view(s: &AppState, card_w: f32, k: &Kit) -> El {
                         .on_drag(handle_marquee_drag)
                         .child(el().w(20.0).child(select_box(&pc.id, sel, k)))
                         .child(el().w(180.0).child(text(pc.id.clone()).font(k.ty.ui_medium).color(c.text_base).w_full().truncate()))
-                        .child(el().w(150.0).child(text(pc.account.clone()).font(k.ty.small).color(c.text_muted).w_full().truncate()))
+                        .child(el().w(150.0).child(text(ver_label).font(k.ty.small).color(ver_color).w_full().truncate()))
                         .child(el().grow(1.0).min_w(0.0).child(text(pc.fg_app.clone()).font(k.ty.small).color(c.text_base).w_full().truncate()))
                         .child(el().w(190.0).child(text(pc.os_label.clone()).font(k.ty.small).color(c.text_faint).w_full().truncate()))
                         .child(el().w(78.0).child(text(pc.ram_label.clone()).font(k.ty.small).color(c.text_faint))),
@@ -987,7 +995,12 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .build(k)
             .key("btn-restart-update")
     });
-    let title_bar = theme.build_title_bar("ELab — BT Lab 1", cx.chrome_insets(), restart_btn);
+    let title_bar = theme.build_title_bar(
+        "ELab — BT Lab 1",
+        env!("CARGO_PKG_VERSION"),
+        cx.chrome_insets(),
+        restart_btn,
+    );
 
     let app_shell = col()
         .key("app-shell")
