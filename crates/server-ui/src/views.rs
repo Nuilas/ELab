@@ -1552,7 +1552,11 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .on_press(|_: &mut AppState| {})
                 .build(k)
                 .key("btn-check-updates"),
-            S::Downloading => Button::new(format!("İndiriliyor… %{}", u.download_percent))
+            // 0 also means "still connecting": show no number until data really arrives.
+            S::Downloading => Button::new(match u.download_percent {
+                0 => "İndiriliyor…".to_owned(),
+                p => format!("İndiriliyor… %{p}"),
+            })
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|_: &mut AppState| {})

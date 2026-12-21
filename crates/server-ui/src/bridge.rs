@@ -439,6 +439,11 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut rss_tick: u8 = 0;
             let mut updater_tick: u32 = 0;
             let mut updater_fast_ticks: u8 = 0;
+            // A 16 MB package arrives in about a second on a fast line: at the 2 Hz main tick the
+            // percentage would jump from 0 to done, so it is sampled faster while busy.
+            let mut updater_busy = false;
+            let mut updater_progress = tokio::time::interval(Duration::from_millis(100));
+            updater_progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let toast_timers: Arc<
                 std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
             > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -461,13 +466,17 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         continue;
                     }
                     _ = tick.tick() => {}
+                    _ = updater_progress.tick(), if updater_busy => {
+                        updater_busy = poll_updater(&handle).await;
+                        continue;
+                    }
                 }
 
                 // Poll updater at 2 Hz while a check/download/install is active (and for ~10 s
                 // after a manual check or channel switch), dropping back to every ~10 s when idle.
                 if updater_fast_ticks > 0 || updater_tick.is_multiple_of(20) {
-                    let busy = poll_updater(&handle).await;
-                    if busy {
+                    updater_busy = poll_updater(&handle).await;
+                    if updater_busy {
                         updater_fast_ticks = updater_fast_ticks.max(4);
                     } else {
                         updater_fast_ticks = updater_fast_ticks.saturating_sub(1);
