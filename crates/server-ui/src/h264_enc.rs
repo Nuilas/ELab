@@ -51,8 +51,7 @@ pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut Vec<u8>) {
 #[cfg(windows)]
 pub fn make_h264_encoder_factory() -> VideoEncoderFactory {
     std::sync::Arc::new(|w: u16, h: u16, fps: u32| {
-        let enc = win_impl::MfH264Encoder::new(w, h, fps)?;
-        let mut enc = enc;
+        let mut enc = win_impl::EncoderLease::open(w, h, fps)?;
         Some(Box::new(move |bgra: &[u8], force_kf: bool, out: &mut EncodedVideoFrame| {
             enc.encode(bgra, force_kf, out)
         }))
@@ -83,7 +82,8 @@ pub fn make_h264_decoder_factory() -> RemoteH264DecoderFactory {
 
 #[cfg(windows)]
 mod win_impl {
-    use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once};
 
     use elab_server_core::broadcast::EncodedVideoFrame;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -97,7 +97,7 @@ mod win_impl {
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-        IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        IMFMediaType, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
         METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
@@ -107,13 +107,14 @@ mod win_impl {
         MFMediaType_Video, MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx,
+        CoTaskMemFree,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::Interface;
@@ -124,6 +125,9 @@ mod win_impl {
 
     fn ensure_mf_started() {
         MF_INIT.call_once(|| unsafe {
+            // Parked encoders outlive the worker threads that created them, so the multithreaded
+            // apartment has to stay alive for the whole process.
+            let _ = CoIncrementMTAUsage();
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
         });
@@ -133,13 +137,62 @@ mod win_impl {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
-    fn shutdown_mft(mft: &IMFTransform) {
-        unsafe {
-            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            if let Ok(sh) = mft.cast::<IMFShutdown>() {
-                let _ = sh.Shutdown();
+    /// Hardware encoders of finished broadcasts, reused by the next one.
+    ///
+    /// They are never shut down: NVIDIA's `nvEncMFTH264x.dll` deletes its critical section in
+    /// `IMFShutdown::Shutdown` and enters it again afterwards, which killed ELab with an access
+    /// violation whenever a broadcast was stopped. The pool stays small, one entry per
+    /// resolution/FPS pair in practice.
+    static PARKED: Mutex<Vec<MfH264Encoder>> = Mutex::new(Vec::new());
+
+    /// Set once a hardware encoder failed; the rest of the process then encodes in software, so
+    /// failing encoders (which must be leaked, see [`PARKED`]) cannot pile up.
+    static HARDWARE_BROKEN: AtomicBool = AtomicBool::new(false);
+
+    /// Encoder of one broadcast; hardware goes back to [`PARKED`] when the broadcast ends.
+    pub struct EncoderLease(Option<MfH264Encoder>);
+
+    impl EncoderLease {
+        pub fn open(w: u16, h: u16, fps: u32) -> Option<Self> {
+            MfH264Encoder::new(w, h, fps).map(|e| Self(Some(e)))
+        }
+
+        pub fn encode(&mut self, bgra: &[u8], force_keyframe: bool, out: &mut EncodedVideoFrame) -> bool {
+            self.0.as_mut().is_some_and(|e| e.encode(bgra, force_keyframe, out))
+        }
+    }
+
+    impl Drop for EncoderLease {
+        fn drop(&mut self) {
+            let Some(mut enc) = self.0.take() else { return };
+            // The synchronous Microsoft encoder is simply released.
+            if !enc.is_hardware {
+                return;
+            }
+            enc.discard_pending();
+            match PARKED.lock() {
+                Ok(mut parked) => parked.push(enc),
+                Err(_) => std::mem::forget(enc),
             }
         }
+    }
+
+    /// Takes a parked encoder that still has a working GPU device behind it.
+    fn take_parked(w: usize, h: usize, fps: u32) -> Option<MfH264Encoder> {
+        let mut parked = PARKED.lock().ok()?;
+        while let Some(i) = parked.iter().position(|e| (e.width, e.height, e.fps) == (w, h, fps)) {
+            let enc = parked.swap_remove(i);
+            // SAFETY: plain status query on a live device.
+            let lost = enc
+                ._d3d_device
+                .as_ref()
+                .is_some_and(|d| unsafe { d.GetDeviceRemovedReason().is_err() });
+            if !lost {
+                return Some(enc);
+            }
+            std::mem::forget(enc);
+        }
+        None
     }
 
     pub struct MfH264Encoder {
@@ -155,15 +208,11 @@ mod win_impl {
         height: usize,
         fps: u32,
         frame_idx: u64,
+        /// Output older than this belongs to an earlier broadcast and is never sent.
+        min_sample_time: i64,
         nv12_buf: Vec<u8>,
         mft_provides_samples: bool,
         out_buf_size: u32,
-    }
-
-    impl Drop for MfH264Encoder {
-        fn drop(&mut self) {
-            shutdown_mft(&self.mft);
-        }
     }
 
     // SAFETY: `MfH264Encoder` is created and exclusively owned by the single broadcast blocking
@@ -218,7 +267,8 @@ mod win_impl {
                 let v_zero = VARIANT::from(0u32);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_zero);
-                let v_buf = VARIANT::from(if fps >= 60 { 500_000u32 } else { 300_000u32 });
+                // Caps a keyframe at roughly 125-190 KB. 300 kbit (37 KB) left 1080p text unreadable.
+                let v_buf = VARIANT::from(if fps >= 60 { 1_500_000u32 } else { 1_000_000u32 });
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
                 let v_gop = VARIANT::from(gop_frames);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
@@ -363,6 +413,7 @@ mod win_impl {
                     height: h_even as usize,
                     fps: fps.max(15),
                     frame_idx: 0,
+                    min_sample_time: 0,
                     nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
@@ -393,6 +444,7 @@ mod win_impl {
                     height: h_even as usize,
                     fps: fps.max(15),
                     frame_idx: 0,
+                    min_sample_time: 0,
                     nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
@@ -405,8 +457,9 @@ mod win_impl {
                 return false;
             }
             if let Some(sw) = Self::new_software(self.width as u32, self.height as u32, self.fps) {
-                // Dropping the old `self` calls `shutdown_mft` on the failing hardware encoder.
-                *self = sw;
+                HARDWARE_BROKEN.store(true, Ordering::Relaxed);
+                // Leaked on purpose: see `PARKED`.
+                std::mem::forget(std::mem::replace(self, sw));
                 true
             } else {
                 false
@@ -423,10 +476,42 @@ mod win_impl {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            if let Some(hw) = try_new_hardware(w_even, h_even, fps) {
-                return Some(hw);
+            if !HARDWARE_BROKEN.load(Ordering::Relaxed) {
+                if let Some(parked) = take_parked(w_even as usize, h_even as usize, fps.max(15)) {
+                    return Some(parked);
+                }
+                if let Some(hw) = try_new_hardware(w_even, h_even, fps) {
+                    return Some(hw);
+                }
             }
             Self::new_software(w_even, h_even, fps)
+        }
+
+        fn sample_duration(&self) -> i64 {
+            10_000_000i64 / i64::from(self.fps)
+        }
+
+        /// Drops everything still queued so the next broadcast starts clean.
+        fn discard_pending(&mut self) {
+            // SAFETY: documented flush/restart messages and non-blocking event reads.
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                if let Some(eg) = &self.event_gen {
+                    // Input requests from before the flush are void.
+                    for _ in 0..64 {
+                        if eg
+                            .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                self.async_need_input = 0;
+                self.hw_stall_ticks = 0;
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+            self.min_sample_time = (self.frame_idx as i64) * self.sample_duration();
         }
 
         unsafe fn drain_one_output(&self, out: &mut EncodedVideoFrame) -> Result<bool, windows::core::HRESULT> {
@@ -451,6 +536,9 @@ mod win_impl {
                 match hr {
                     Ok(()) => {
                         if let Some(s) = returned_sample {
+                            if s.GetSampleTime().is_ok_and(|t| t < self.min_sample_time) {
+                                return Ok(true);
+                            }
                             if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
                                 out.is_keyframe = true;
                             }
@@ -559,7 +647,7 @@ mod win_impl {
                 if sample.AddBuffer(&buf).is_err() {
                     return false;
                 }
-                let dur = 10_000_000i64 / i64::from(self.fps);
+                let dur = self.sample_duration();
                 let _ = sample.SetSampleTime((self.frame_idx as i64) * dur);
                 let _ = sample.SetSampleDuration(dur);
                 self.frame_idx = self.frame_idx.wrapping_add(1);
