@@ -780,6 +780,9 @@ pub fn handle_emergency_request(
 /// - reader task: owns the read half, forwards frames to `in_rx`
 /// - command worker: executes `Cmd` frames one at a time on a blocking thread
 /// - telemetry task: 15 s round on a blocking thread
+static EMERGENCY_UNBLOCK_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// - main loop: the only writer; forwards `out_rx` frames and handles inbound frames
 pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::UiPipeHandle>) {
     // Safety net: recover Winlogon\Shell if a prior update crashed or timed out >10 min
@@ -825,6 +828,12 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
                     if let Ok(updated) = joined {
                         let mut g = emg_cfg.lock().await;
                         g.emergency_lockout = updated.emergency_lockout;
+                        if g.usb_blocked != updated.usb_blocked
+                            || g.internet_blocked != updated.internet_blocked
+                            || g.sites_enabled != updated.sites_enabled
+                        {
+                            EMERGENCY_UNBLOCK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
                         g.usb_blocked = updated.usb_blocked;
                         g.internet_blocked = updated.internet_blocked;
                         g.sites_enabled = updated.sites_enabled;
@@ -992,6 +1001,7 @@ async fn run_session<IO>(
         let (store, cfg, ui_pipe, out_tx) = (store.clone(), cfg.clone(), ui_pipe.clone(), out_tx.clone());
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
+                let epoch_before = EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
                 let snapshot = cfg.lock().await.clone();
                 let (st, ui) = (store.clone(), ui_pipe.clone());
                 let joined = tokio::task::spawn_blocking(move || {
@@ -1002,9 +1012,14 @@ async fn run_session<IO>(
                 .await;
                 let Ok((mut new_cfg, res)) = joined else { continue };
                 {
-                    // Preserve concurrent emergency-panel lockout updates (prevents race wipe).
+                    // Preserve concurrent emergency-panel lockout and unblock updates (prevents race wipe).
                     let mut g = cfg.lock().await;
                     new_cfg.emergency_lockout = g.emergency_lockout.clone();
+                    if EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch_before {
+                        new_cfg.usb_blocked = g.usb_blocked;
+                        new_cfg.internet_blocked = g.internet_blocked;
+                        new_cfg.sites_enabled = g.sites_enabled;
+                    }
                     *g = new_cfg;
                 }
                 if out_tx.send(frame_of(FrameKind::Result, &res)).await.is_err() {
@@ -1440,6 +1455,10 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
     }
     let pattern = normalize_collect_pattern(&req.pattern);
 
+    const MAX_GET_FILES: u32 = 500;
+    const MAX_GET_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+    let max_files = req.max_files.min(MAX_GET_FILES);
+    let max_bytes = req.max_bytes.min(MAX_GET_TOTAL_BYTES);
     let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
     let mut total_bytes = 0u64;
     let mut stack = vec![root.clone()];
@@ -1447,7 +1466,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
     'walk: while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
-            if collected.len() as u32 >= req.max_files {
+            if collected.len() as u32 >= max_files {
                 break 'walk;
             }
             let path = entry.path();
@@ -1479,7 +1498,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
                 continue;
             }
             let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else { continue };
-            let rem = req.max_bytes.saturating_sub(total_bytes);
+            let rem = max_bytes.saturating_sub(total_bytes);
             let Ok(file) = std::fs::File::open(&real) else { continue };
             if file.metadata().map_or(true, |m| m.len() > rem) {
                 continue;
@@ -1489,7 +1508,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
                 continue;
             }
             let sz = bytes.len() as u64;
-            if sz > rem || total_bytes.saturating_add(sz) > req.max_bytes {
+            if sz > rem || total_bytes.saturating_add(sz) > max_bytes {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(&root) else { continue };

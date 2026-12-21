@@ -252,6 +252,14 @@ async fn revoke_host(
         if let Some(tx) = s.senders.remove(&id) {
             let _ = tx.shutdown.send(true);
         }
+        if let Some(active) = s.broadcast.as_ref()
+            && let Some(sender) = active.sender.as_ref()
+        {
+            sender.set_unicast_peers(crate::transport::collect_broadcast_peer_ips(
+                &s.senders,
+                &active.excluded_hosts,
+            ));
+        }
         s.thumbs.remove(&id);
         let _ = s.remote.on_disconnect(&id);
     }
@@ -1733,6 +1741,9 @@ pub async fn start_client_update(
         if let Some(old) = s.client_update.take()
             && old.manifest == job.manifest
         {
+            // Keep the existing `job_id` so in-flight `resume_client_update` tasks for carried-over
+            // PCs still match `j.job_id == job_id` and can call `mark_sent` / `mark_retry`.
+            job.job_id = old.job_id;
             for (id, e) in old.hosts {
                 job.hosts.entry(id).or_insert(e);
             }
@@ -1916,12 +1927,15 @@ pub async fn export_backup_to_path(
         let hub = st.hub.lock().await;
         (hub.serialize_backup_json().map_err(|e| e.to_string())?, hub.lab_name.clone())
     };
-    let blob = tokio::task::spawn_blocking(move || elab_pki::encrypt_backup(&json, &password))
-        .await
-        .map_err(|e| format!("yedekleme görevi başarısız: {e}"))?
-        .map_err(|e| e.to_string())?;
-    let len = blob.len();
-    crate::store::write_atomic(&dest, &blob).map_err(|e| format!("yedek yazılamadı: {e}"))?;
+    let blob = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let blob = elab_pki::encrypt_backup(&json, &password).map_err(|e| e.to_string())?;
+        let len = blob.len();
+        crate::store::write_atomic(&dest, &blob).map_err(|e| format!("yedek yazılamadı: {e}"))?;
+        Ok(len)
+    })
+    .await
+    .map_err(|e| format!("yedekleme görevi başarısız: {e}"))??;
+    let len = blob;
     {
         let mut hub = st.hub.lock().await;
         hub.audit.record(actor, "backup.export", vec![lab_name], "ok");
@@ -1941,15 +1955,16 @@ pub async fn import_backup_from_path(
     if !src.extension().is_some_and(|e| e.eq_ignore_ascii_case("lkb")) {
         return Err("yedek dosyası .lkb uzantılı olmalı".into());
     }
-    let meta = std::fs::metadata(&src).map_err(|e| format!("yedek okunamadı: {e}"))?;
-    if !meta.is_file() || meta.len() > MAX_BACKUP_BODY_BYTES as u64 {
-        return Err("yedek dosyası geçersiz veya çok büyük".into());
-    }
-    let blob = std::fs::read(&src).map_err(|e| format!("yedek okunamadı: {e}"))?;
-    let json = tokio::task::spawn_blocking(move || elab_pki::decrypt_backup(&blob, &password))
-        .await
-        .map_err(|e| format!("geri yükleme görevi başarısız: {e}"))?
-        .map_err(|e| e.to_string())?;
+    let json = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let meta = std::fs::metadata(&src).map_err(|e| format!("yedek okunamadı: {e}"))?;
+        if !meta.is_file() || meta.len() > MAX_BACKUP_BODY_BYTES as u64 {
+            return Err("yedek dosyası geçersiz veya çok büyük".into());
+        }
+        let blob = std::fs::read(&src).map_err(|e| format!("yedek okunamadı: {e}"))?;
+        elab_pki::decrypt_backup(&blob, &password).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("geri yükleme görevi başarısız: {e}"))??;
     let mut hub = st.hub.lock().await;
     let mut sessions = st.sessions.lock().await;
     hub.apply_decrypted_backup(actor, &json).map_err(|e| e.to_string())?;

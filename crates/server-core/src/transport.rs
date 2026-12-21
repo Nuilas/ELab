@@ -222,7 +222,7 @@ pub struct ClientTx {
     pending_actions: Arc<std::sync::Mutex<VecDeque<(String, &'static str)>>>,
 }
 
-fn collect_broadcast_peer_ips(
+pub(crate) fn collect_broadcast_peer_ips(
     senders: &HashMap<String, ClientTx>,
     excluded: &std::collections::BTreeSet<String>,
 ) -> Vec<Ipv4Addr> {
@@ -513,6 +513,9 @@ impl ClientTx {
             action,
         })
         .map_err(|e| e.to_string())?;
+        if header_json.len() > elab_proto::MAX_HEADER_BYTES {
+            return Err("komut başlığı 16 KiB sınırını aşıyor".to_owned());
+        }
         let frame = Frame {
             kind: FrameKind::Cmd,
             header_json,
@@ -851,6 +854,9 @@ pub async fn send_files_to_targets(
         .unwrap_or_default(),
         payload: Vec::new(),
     };
+    if put_frame.header_json.len() > elab_proto::MAX_HEADER_BYTES {
+        return 0;
+    }
 
     let senders: Vec<ClientTx> = {
         let s = sessions.lock().await;
@@ -1231,7 +1237,15 @@ where
         rec.cert_sha256 = client_cert_sha256.clone();
         rec.app_version = sanitize_display_text(&hello.app_version, 32);
         h.upsert_host(rec);
-        h.update_freeze_state(&host_id, hello.freeze);
+        let mut clean_freeze = hello.freeze;
+        clean_freeze.protected_volumes = clean_freeze
+            .protected_volumes
+            .into_iter()
+            .take(16)
+            .map(|v| sanitize_display_text(&v, 8))
+            .filter(|v| !v.is_empty())
+            .collect();
+        h.update_freeze_state(&host_id, clean_freeze);
 
         s.next_generation += 1;
         let g = s.next_generation;
@@ -1495,7 +1509,13 @@ where
                     summary.current_enabled = ev.current_enabled;
                     summary.next_enabled = ev.next_enabled;
                     summary.authorized = ev.authorized && !ev.persistent_overlay;
-                    summary.protected_volumes = ev.protected_volumes;
+                    summary.protected_volumes = ev
+                        .protected_volumes
+                        .into_iter()
+                        .take(16)
+                        .map(|v| sanitize_display_text(&v, 8))
+                        .filter(|v| !v.is_empty())
+                        .collect();
                     summary.canary = ev.canary;
                     h.update_freeze_state(&host_id, summary);
                 }
@@ -1735,12 +1755,34 @@ where
             {
                 sender.set_unicast_peers(collect_broadcast_peer_ips(&s.senders, &active.excluded_hosts));
             }
+            let mut stop_broadcast_targets: Vec<ClientTx> = Vec::new();
+            if s.broadcast
+                .as_ref()
+                .is_some_and(|b| b.source_host_id.as_deref() == Some(host_id.as_str()))
+            {
+                let _ = s.broadcast.take();
+                h.broadcast_active = false;
+                stop_broadcast_targets = s.senders.values().cloned().collect();
+            }
             let remote_ended = s.remote.on_disconnect(&host_id);
             if let Some(host) = h.hosts.get_mut(&host_id) {
                 host.online = false;
             }
             if let Some(e) = remote_ended {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "remote.ended", &host_id, &e.reason);
+            }
+            if !stop_broadcast_targets.is_empty() {
+                audit_and_persist(&mut h, store.as_deref(), &host_id, "broadcast.source_disconnected", &host_id, "stopped");
+                drop(s);
+                drop(h);
+                let stop_frame = Frame {
+                    kind: FrameKind::ShowStop,
+                    header_json: "{}".into(),
+                    payload: Vec::new(),
+                };
+                for tx in stop_broadcast_targets {
+                    let _ = tx.control.send(stop_frame.clone()).await;
+                }
             }
         }
     }

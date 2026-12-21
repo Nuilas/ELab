@@ -152,6 +152,8 @@ pub fn provision_service_and_acl(exe_path: &Path, store_dir: &Path) -> Result<()
             &bin_path,
             "start=",
             "auto",
+            "depend=",
+            "Winmgmt",
             "DisplayName=",
             "ELab Öğrenci İstemcisi",
         ],
@@ -699,26 +701,45 @@ fn validate_commit_path(raw: &str) -> Result<String, String> {
 }
 
 /// Validates a registry commit target: known hive prefix only, and never the hives whose
-/// contents are credentials (`SAM`, `SECURITY`) — committing them persists them past the
-/// overlay, which the UWF guarantee forbids.
+/// contents are credentials (`SAM`, `SECURITY`, `ControlSet*\Control\LSA`) — committing them
+/// persists them past the overlay, which the UWF guarantee forbids (OWASP A03/A04).
 fn validate_commit_reg_key(raw: &str) -> Result<String, String> {
     let rk = raw.trim();
     if rk.is_empty() || rk.len() > 260 || rk.chars().any(|c| c.is_control() || c == '"') {
         return Err("geçersiz kayıt anahtarı".into());
     }
-    let upper = rk.to_ascii_uppercase();
+    // Split optional `::value` suffix and collapse repeated backslashes BEFORE hive/blocklist checks
+    // so `HKLM\SAM::` or `HKLM\\SAM` cannot bypass validation.
+    let key_only = rk.rsplit_once("::").map_or(rk, |(k, _)| k).trim();
+    let mut upper = key_only.to_ascii_uppercase();
+    while upper.contains(r"\\") {
+        upper = upper.replace(r"\\", r"\");
+    }
     let allowed = ["HKLM\\", "HKCU\\", "HKCR\\", "HKU\\", "HKCC\\"]
         .iter()
         .any(|prefix| upper.starts_with(prefix));
     if !allowed {
         return Err("kayıt anahtarı HKLM\\, HKCU\\, HKCR\\, HKU\\ veya HKCC\\ ile başlamalı".into());
     }
-    if upper.starts_with("HKLM\\SAM\\")
-        || upper == "HKLM\\SAM"
-        || upper.starts_with("HKLM\\SECURITY\\")
-        || upper == "HKLM\\SECURITY"
+    const FORBIDDEN_HIVES: &[&str] = &[
+        r"HKLM\SAM",
+        r"HKLM\SECURITY",
+        r"HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\LSA",
+    ];
+    let is_controlset_lsa = upper
+        .strip_prefix(r"HKLM\SYSTEM\CONTROLSET")
+        .and_then(|rest| rest.split_once('\\'))
+        .is_some_and(|(num, tail)| {
+            !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && (tail == r"CONTROL\LSA" || tail.starts_with(r"CONTROL\LSA\"))
+        });
+    if is_controlset_lsa
+        || FORBIDDEN_HIVES
+            .iter()
+            .any(|f| upper == *f || upper.starts_with(&format!("{f}\\")))
     {
-        return Err("HKLM\\SAM ve HKLM\\SECURITY commit edilemez".into());
+        return Err("HKLM\\SAM, HKLM\\SECURITY ve LSA kovanları commit edilemez".into());
     }
     Ok(rk.to_owned())
 }
@@ -948,7 +969,9 @@ if (-not $f) { 'UNSUPPORTED' } elseif ($f.State -eq 'Enabled') { 'ENABLED' } els
     let state = match run_ps(script).map(|s| s.trim().to_owned()) {
         Ok(s) if s.ends_with("ENABLED") => 3,
         Ok(s) if s.ends_with("DISABLED") => 2,
-        _ => 1,
+        Ok(s) if s.ends_with("UNSUPPORTED") => 1,
+        // Transient PowerShell/WMI error at early boot: do NOT poison the cache permanently.
+        _ => return (false, false),
     };
     UWF_CAPABILITY_CACHE.store(state, std::sync::atomic::Ordering::Relaxed);
     match state {
@@ -1050,7 +1073,11 @@ fn live_uwf_state() -> Option<(bool, bool, u32, u32, Vec<String>)> {
         let vols = if cur { wmi_uwf_protected_volumes() } else { Vec::new() };
         return Some((cur, next, used.unwrap_or(0), max.unwrap_or(OVERLAY_MAX_MB), vols));
     }
-    UWF_ABSENT_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Only cache UWF as absent when `uwfmgr.exe` is genuinely not installed on disk;
+    // a transient early-boot WMI failure must never permanently poison UWF detection.
+    if !Path::new(r"C:\Windows\System32\uwfmgr.exe").exists() {
+        UWF_ABSENT_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     None
 }
 

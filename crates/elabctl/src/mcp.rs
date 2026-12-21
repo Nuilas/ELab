@@ -241,10 +241,14 @@ fn tool_descriptor(name: &str) -> Value {
                 json!({ "type": "object", "required": ["op"], "properties": props }),
             )
         }
-        "bench" => (
-            "Gecikme ölçümü çalıştırır.",
-            json!({ "type": "object", "properties": target_props() }),
-        ),
+        "bench" => {
+            let mut props = target_props();
+            props["op"] = json!({ "type": "string", "enum": ["lock", "thumb", "screenshot"], "description": "Ölçülecek işlem (varsayılan: lock)" });
+            (
+                "Gecikme ölçümü çalıştırır.",
+                json!({ "type": "object", "properties": props }),
+            )
+        }
         "show_start" => {
             let mut props = target_props();
             props["windowed"] = json!({ "type": "boolean", "description": "Öğrenci tarafında pencere kipinde aç" });

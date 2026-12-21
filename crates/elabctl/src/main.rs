@@ -1009,6 +1009,13 @@ fn run(cli: Cli) -> i32 {
             FilesCmd::Send { to, paths, target } => {
                 let abs_paths: Vec<String> = paths.iter().map(|p| abs_package_path(p)).collect();
                 let body = json!({ "to": to, "paths": abs_paths, "targets": target.to_selector_json() });
+                if target.dry_run {
+                    return emit_ok(
+                        j,
+                        &json!({ "dry_run": true, "action": "files_send", "body": body }),
+                        "Önizleme (dry-run): dosya gönderimi yapılmadı.",
+                    );
+                }
                 match http::request_json(api, "POST", "/api/files/send", &token, "elabctl", Some(&body)) {
                     Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), "Dosya gönderimi başlatıldı."),
                     Ok(r) => http_err(j, &r),
@@ -1030,6 +1037,13 @@ fn run(cli: Cli) -> i32 {
                     "lock_after": lock_after,
                     "targets": target.to_selector_json()
                 });
+                if target.dry_run {
+                    return emit_ok(
+                        j,
+                        &json!({ "dry_run": true, "action": "files_collect", "body": body }),
+                        "Önizleme (dry-run): dosya toplama yapılmadı.",
+                    );
+                }
                 match http::request_json(api, "POST", "/api/files/collect", &token, "elabctl", Some(&body)) {
                     Ok(r) if r.status == 200 => {
                         let v = r.json().unwrap_or(Value::Null);

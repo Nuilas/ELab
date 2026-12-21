@@ -487,9 +487,14 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
                         let active_keys: std::collections::HashSet<&str> =
                             active.iter().map(|(k, _)| k.as_str()).collect();
+                        let has_alarms = !ui.alarm_ids().is_empty();
+                        let has_mcp = ui.mcp_pending_approval.is_some();
                         timers.retain(|k, _| active_keys.contains(k.as_str()));
-                        ui.dismissed_banners
-                            .retain(|k| active_keys.contains(k.as_str()));
+                        ui.dismissed_banners.retain(|k| {
+                            active_keys.contains(k.as_str())
+                                || (k == "alarm-banner" && has_alarms)
+                                || (k == "mcp-banner" && has_mcp)
+                        });
 
                         for (key, sig) in active {
                             match timers.get(&key) {
@@ -1384,7 +1389,10 @@ async fn apply_ui_command(
         }
         UiCommand::RestartForUpdate => run_restart_for_update(handle, store, hub).await,
         UiCommand::CancelUpdateJob => {
-            if let Some(job) = sessions.lock().await.client_update.take() {
+            // Drop the `sessions` lock BEFORE acquiring `hub` to preserve the canonical
+            // `hub -> sessions` lock order and avoid AB-BA async deadlocks.
+            let job = sessions.lock().await.client_update.take();
+            if let Some(job) = job {
                 let mut h = hub.lock().await;
                 h.audit.record(
                     "app",

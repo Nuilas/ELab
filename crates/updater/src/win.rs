@@ -260,64 +260,95 @@ fn run_check(shared: &Shared) {
         });
         return;
     }
-    let channel = shared.snapshot().channel;
-    shared.set(|s| {
-        s.state = UpdaterState::Checking;
-        s.last_error.clear();
-    });
+    // Atomically check we are not `Installing` before transitioning to `Checking` so a periodic
+    // poll or manual Check can never clobber an active install or prune `ELab-Setup-*.exe`.
+    let channel = {
+        let mut g = shared.lock();
+        if g.status.state == UpdaterState::Installing {
+            return;
+        }
+        let ch = g.status.channel;
+        g.status.state = UpdaterState::Checking;
+        g.status.last_error.clear();
+        ch
+    };
     let result = (|| -> Result<(), String> {
         let json = https_get(RELEASES_API_URL, "application/vnd.github+json", MAX_RELEASES_JSON_BYTES, |_, _| {})?;
         let releases = parse_releases(&json)?;
         let choice = select_release(&releases, channel, RUNNING);
         match plan_after_poll(choice, |v| verified_staged_package(&shared.dir, RUNNING, v).is_some()) {
             Plan::UpToDate => {
+                let mut g = shared.lock();
+                if g.status.state == UpdaterState::Installing || g.status.channel != channel {
+                    return Ok(());
+                }
                 prune_staging(&shared.dir, None);
-                shared.set(|s| {
-                    s.state = UpdaterState::Idle;
-                    s.available = None;
-                    s.ready_version = None;
-                });
+                g.status.state = UpdaterState::Idle;
+                g.status.available = None;
+                g.status.ready_version = None;
             }
             Plan::AlreadyStaged(c) => {
+                let mut g = shared.lock();
+                if g.status.state == UpdaterState::Installing || g.status.channel != channel {
+                    return Ok(());
+                }
                 prune_staging(&shared.dir, Some(&c.version));
-                shared.set(|s| {
-                    s.state = UpdaterState::Ready;
-                    s.ready_version = Some(c.version.clone());
-                    s.available = Some(c);
-                });
+                g.status.state = UpdaterState::Ready;
+                g.status.ready_version = Some(c.version.clone());
+                g.status.available = Some(c);
             }
             Plan::Download(c) => {
-                ensure_staging_dir(&shared.dir)?;
-                prune_staging(&shared.dir, None);
-                shared.set(|s| {
-                    s.state = UpdaterState::Downloading;
-                    s.download_percent = 0;
-                    s.ready_version = None;
-                    s.available = Some(c.clone());
-                });
+                {
+                    let mut g = shared.lock();
+                    if g.status.state == UpdaterState::Installing || g.status.channel != channel {
+                        return Ok(());
+                    }
+                    ensure_staging_dir(&shared.dir)?;
+                    prune_staging(&shared.dir, None);
+                    g.status.state = UpdaterState::Downloading;
+                    g.status.download_percent = 0;
+                    g.status.ready_version = None;
+                    g.status.available = Some(c.clone());
+                }
                 let expected = c.server_pkg_size;
                 let bytes = https_get(&c.server_pkg_url, "application/octet-stream", max_download_bytes(), |got, total| {
                     let total = total.or((expected > 0).then_some(expected)).unwrap_or(0);
                     if let Some(pct) = got.saturating_mul(100).checked_div(total) {
                         let pct = pct.min(100) as u8;
-                        shared.set(|s| s.download_percent = pct);
+                        shared.set(|s| {
+                            if s.state == UpdaterState::Downloading && s.channel == channel {
+                                s.download_percent = pct;
+                            }
+                        });
                     }
                 })?;
                 let (ver, _) = verify_server_package(RUNNING, &bytes)?;
                 if ver != c.version {
                     return Err(format!("paket sürümü ({ver}) sürüm etiketiyle ({}) uyuşmuyor", c.version));
                 }
+                // Re-verify channel & state before staging so a mid-download SetChannel cannot
+                // leave a Beta package marked Ready on Stable (or clobber an active Install).
+                {
+                    let g = shared.lock();
+                    if g.status.state == UpdaterState::Installing || g.status.channel != channel {
+                        return Ok(());
+                    }
+                }
                 write_atomic(&staged_package_path(&shared.dir, &ver), &bytes)?;
-                shared.set(|s| {
-                    s.state = UpdaterState::Ready;
-                    s.download_percent = 100;
-                    s.ready_version = Some(ver);
-                });
+                let mut g = shared.lock();
+                if g.status.state != UpdaterState::Installing && g.status.channel == channel {
+                    g.status.state = UpdaterState::Ready;
+                    g.status.download_percent = 100;
+                    g.status.ready_version = Some(ver);
+                }
             }
         }
         Ok(())
     })();
     shared.set(|s| {
+        if s.state == UpdaterState::Installing || s.channel != channel {
+            return;
+        }
         s.last_check_unix = now_unix();
         if let Err(e) = result {
             s.state = UpdaterState::Error;

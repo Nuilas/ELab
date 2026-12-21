@@ -53,7 +53,7 @@ Source: "..\dist\elabctl.exe"; DestDir: "{app}"; Components: teacher; Flags: ign
 ; dağıtılan imzalı istemci paketi (plan §8.1). Yerel derlemede paket yoksa atlanır.
 Source: "..\dist\elab-updater.exe"; DestDir: "{app}"; Components: teacher; Flags: ignoreversion restartreplace
 Source: "..\dist\ELab-Client-{#MyAppVersion}.epkg"; DestDir: "{app}"; DestName: "elab-client.epkg"; Components: teacher; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\dist\elab-client.exe"; DestDir: "{app}"; Components: student; Flags: ignoreversion
+Source: "..\dist\elab-client.exe"; DestDir: "{app}"; Components: student; Flags: ignoreversion restartreplace
 
 [Dirs]
 Name: "{commonappdata}\ELabIstemci"; Components: student
@@ -226,8 +226,11 @@ begin
     Sleep(500);
   end;
   if WizardIsComponentSelected('student') then begin
-    { Yükseltme sırasında çalışan servis/yardımcı `elab-client.exe` dosyasını kilitlemesin }
+    { Yükseltme sırasında çalışan servis/yardımcı `elab-client.exe` dosyasını kilitlemesin.
+      `harden_process_dacl` Administrators'tan PROCESS_TERMINATE kaldırdığı için `sc stop`
+      sonrası servisin durması için 3 sn bekle (`restartreplace` de yedek olarak açık). }
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop ELabIstemci', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(3000);
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM elab-client.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
   end;

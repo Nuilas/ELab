@@ -993,14 +993,24 @@ mod win_impl {
                             } else {
                                 (false, false, false)
                             }
-                        } else if ctx.pressed_buttons.remove(&button) || mapped.is_some() {
-                            let (ax, ay) = mapped.unwrap_or(ctx.last_abs);
-                            ctx.last_abs = (ax, ay);
-                            let release_cap = ctx.pressed_buttons.is_empty();
-                            send_if_control(ctx, RemoteInputMsg::MouseButton { button, down: false, x: ax, y: ay });
-                            (false, false, release_cap)
                         } else {
-                            (false, false, false)
+                            let was_pressed = ctx.pressed_buttons.remove(&button);
+                            if was_pressed || mapped.is_some() {
+                                let (ax, ay) = mapped.unwrap_or(ctx.last_abs);
+                                ctx.last_abs = (ax, ay);
+                                let release_cap = ctx.pressed_buttons.is_empty();
+                                let msg = RemoteInputMsg::MouseButton { button, down: false, x: ax, y: ay };
+                                if was_pressed {
+                                    // Always send release for a button we pressed, even if Control
+                                    // just transitioned to View-Only before the next 16 ms timer tick.
+                                    ctx.bridge.send(UiCommand::RemoteInput { host_id: ctx.host_id.clone(), event: msg });
+                                } else {
+                                    send_if_control(ctx, msg);
+                                }
+                                (false, false, release_cap)
+                            } else {
+                                (false, false, false)
+                            }
                         }
                     } else {
                         (false, false, false)
@@ -1418,7 +1428,7 @@ mod win_impl {
                             windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut cls)
                                 as usize;
                         if cls_len > 0
-                            && String::from_utf16_lossy(&cls[..cls_len]) == "ELabRemoteViewer"
+                            && String::from_utf16_lossy(&cls[..cls_len]) == "ELabRemoteViewerWindow"
                         {
                             return true.into();
                         }
@@ -1462,6 +1472,12 @@ mod win_impl {
 
             let mut tick = 0u32;
             loop {
+                applied.retain(|&raw| {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                        raw as *mut core::ffi::c_void,
+                    )))
+                    .as_bool()
+                });
                 let mut state = EnumState { pid: my_pid, big, small, applied: &mut applied };
                 let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState<'_> as isize));
                 // Poll every 10 ms right after startup so the EXE icon replaces Rune's default
