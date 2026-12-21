@@ -15,6 +15,8 @@ mod model;
 #[allow(unsafe_code)]
 mod remote_viewer;
 mod self_update;
+#[allow(unsafe_code)]
+mod source_capture;
 mod theme;
 mod views;
 
@@ -27,6 +29,7 @@ use rune_kit_core::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, Slider,
     TextInput, root,
 };
+use source_capture::SourceKind;
 use theme::AppTheme;
 use views::{
     files_modal_view, section_label, settings_view, update_status_badge,
@@ -105,6 +108,7 @@ fn handle_marquee_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
         || s.files_modal_open
         || s.message_modal_open
         || s.pending_power_confirm.is_some()
+        || s.source_picker_visible()
     {
         s.marquee = None;
         return;
@@ -278,12 +282,21 @@ fn build_ribbon_bar(s: &AppState, theme: &AppTheme) -> El {
         ))
         .child(ribbon_btn(
             "act-broadcast",
-            if bcast_active { "Durdur" } else { "Ekranım" },
+            if bcast_active { "Durdur" } else { "Yayın" },
             &icons::CAST,
             if bcast_active { RibbonTone::Danger } else { RibbonTone::Normal },
-            AppState::toggle_broadcast,
+            |_: &mut AppState| {},
             k,
-        ))
+        ).on_press(|st: &mut AppState, tx: &mut Tx| {
+            if st.broadcast_active {
+                st.toggle_broadcast();
+                return;
+            }
+            tx.read_layout("act-broadcast", |st: &mut AppState, rect, _| {
+                let [x, y, _, h] = rect.unwrap_or([80.0, 40.0, 0.0, 44.0]);
+                st.open_broadcast_menu([x, y + h + 4.0]);
+            });
+        }))
         .child(ribbon_btn(
             "act-msg-modal",
             "Mesaj",
@@ -651,7 +664,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let modal_open = s.settings_open
         || s.files_modal_open
         || s.message_modal_open
-        || s.pending_power_confirm.is_some();
+        || s.pending_power_confirm.is_some()
+        || s.source_picker_visible();
     cx.caption_color(if modal_open {
         rune_kit_core::over(c.scrim, c.text_base)
     } else {
@@ -721,13 +735,16 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .on_press(AppState::toggle_broadcast)
             .build(k)
             .key("act-stop-broadcast");
-        let bcast_msg = if let Some(src) = &s.broadcast_source_host {
+        let own_source = s.broadcast_source_label.as_deref().unwrap_or("Ekranınız");
+        let bcast_msg = if s.broadcast_frozen {
+            "Yayın donduruldu: öğrenciler sabit kareyi görüyor · Devam etmek için Ctrl+Shift+F8".to_owned()
+        } else if let Some(src) = &s.broadcast_source_host {
             format!("{src} ekranı diğer bilgisayarlara yayınlanıyor · 7445/udp, AES-256-GCM")
         } else if s.broadcast_targets.is_empty() {
-            "Ekranınız tüm sınıfa yayınlanıyor · Çok noktaya yayın (7445/udp, AES-256-GCM)".to_owned()
+            format!("{own_source} tüm sınıfa yayınlanıyor · Çok noktaya yayın (7445/udp, AES-256-GCM)")
         } else {
             format!(
-                "Ekranınız seçili {} PC'ye yayınlanıyor ({}) · 7445/udp, AES-256-GCM",
+                "{own_source} seçili {} PC'ye yayınlanıyor ({}) · 7445/udp, AES-256-GCM",
                 s.broadcast_targets.len(),
                 s.broadcast_targets.join(", ")
             )
@@ -1220,6 +1237,14 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .build(&mut overlays);
     }
 
+    source_picker_dialog(s, k, &mut overlays);
+
+    if let Some(pos) = s.broadcast_menu {
+        let (backdrop, menu) = broadcast_menu(pos, cx.window_width(), cx.window_height(), k);
+        overlays.push(backdrop);
+        overlays.push(menu);
+    }
+
     if let Some((ctx_host, [mx, my])) = &s.context_menu {
         let menu_w = 220.0;
         let menu_h = 84.0;
@@ -1285,7 +1310,161 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root(app_shell, overlays)
 }
 
+/// Three-option menu under the ribbon's "Yayın" button.
+fn broadcast_menu([x, y]: [f32; 2], win_w: f32, win_h: f32, k: &Kit) -> (El, El) {
+    let c = &k.c;
+    let menu_w = 270.0;
+    let menu_h = 156.0;
+    let backdrop = el()
+        .key("broadcast-menu-backdrop")
+        .absolute(0.0, 0.0)
+        .size(win_w, win_h)
+        .on_press(AppState::close_broadcast_menu)
+        .on_secondary_press(|st: &mut AppState, _, _| st.close_broadcast_menu())
+        .a11y_hidden();
+    let item = |key: &'static str, ic: &'static rune::Icon, title: &'static str, desc: &'static str| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(title.to_owned())
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .w_full()
+            .h(46.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover_fill(c.hover)
+            .child(icon(ic, 16.0).color(c.text_base))
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(text(title).font(k.ty.small_medium).color(c.text_base))
+                    .child(text(desc).font(k.ty.small).color(c.text_muted)),
+            )
+    };
+    let menu = col()
+        .key("broadcast-menu")
+        .role("menu")
+        .absolute(
+            x.clamp(8.0, (win_w - menu_w - 8.0).max(8.0)),
+            y.clamp(8.0, (win_h - menu_h - 8.0).max(8.0)),
+        )
+        .w(menu_w)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(c.bg_base.alpha(1.0))
+        .border(1.0, c.border_base)
+        .child(
+            item("bcast-primary", &icons::CAST, "Yayınla", "Ana ekranı hemen paylaşır")
+                .on_press(AppState::broadcast_primary),
+        )
+        .child(
+            item("bcast-window", &icons::WINDOW, "Uygulamayı göster", "Yalnız seçilen pencere görünür")
+                .on_press(|st: &mut AppState| st.open_source_picker(SourceKind::Window)),
+        )
+        .child(
+            item("bcast-monitor", &icons::MONITOR, "Ekranı göster", "Birden çok ekran varsa sorar")
+                .on_press(|st: &mut AppState| st.open_source_picker(SourceKind::Monitor)),
+        );
+    (backdrop, k.elevate(menu, &k.elevation.overlay))
+}
+
+fn source_card(index: usize, item: &model::SourceChoice, kind: SourceKind, k: &Kit) -> El {
+    let c = &k.c;
+    let target = item.target.clone();
+    let label = match kind {
+        SourceKind::Monitor => item.title.clone(),
+        SourceKind::Window => format!("\"{}\" penceresi", item.title),
+    };
+    let ic = match kind {
+        SourceKind::Monitor => &icons::MONITOR,
+        SourceKind::Window => &icons::WINDOW,
+    };
+    let preview = match &item.preview {
+        Some(px) => el().w_full().h(SOURCE_THUMB_H).pixels_fit(px, rune::SurfaceFit::Fit),
+        None => col()
+            .w_full()
+            .h(SOURCE_THUMB_H)
+            .center()
+            .gap(4.0)
+            .child(icon(ic, 22.0).color(c.text_faint))
+            .child(text("Önizleme yok").font(k.ty.small).color(c.text_faint)),
+    };
+    col()
+        .key(format!("source-{index}"))
+        .role("button")
+        .label(item.title.clone())
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .w(SOURCE_CARD_W)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .border(1.0, c.border_base)
+        .hover_fill(c.hover)
+        .on_press(move |st: &mut AppState| st.broadcast_source(target.clone(), label.clone()))
+        .child(preview.radius(4.0).fill(c.layer_02))
+        .child(text(item.title.clone()).font(k.ty.small_medium).color(c.text_base).truncate().w_full())
+        .child(text(item.subtitle.clone()).font(k.ty.small).color(c.text_muted).truncate().w_full())
+}
+
+const SOURCE_CARD_W: f32 = 226.0;
+const SOURCE_THUMB_H: f32 = 118.0;
+
+fn source_picker_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
+    let kind = s.source_picker.as_ref().map_or(SourceKind::Monitor, |p| p.kind);
+    let (title, desc) = match kind {
+        SourceKind::Monitor => ("Hangi ekran gösterilsin?", "Seçtiğiniz ekran öğrencilere hemen yayınlanır."),
+        SourceKind::Window => (
+            "Hangi uygulama gösterilsin?",
+            "Öğrenciler yalnız seçtiğiniz pencereyi görür; pencere kapanırsa yayın durur.",
+        ),
+    };
+    let note = |msg: &'static str| {
+        col()
+            .w_full()
+            .h(140.0)
+            .center()
+            .child(text(msg).font(k.ty.small_medium).color(k.c.text_muted))
+    };
+    let body = match &s.source_picker {
+        None => el(),
+        Some(p) if p.loading => note("Açık pencereler alınıyor…"),
+        Some(p) if p.items.is_empty() => note("Gösterilebilecek açık pencere yok."),
+        Some(p) => {
+            let mut grid = row().w_full().gap(10.0).flex_wrap();
+            for (i, item) in p.items.iter().enumerate() {
+                grid = grid.child(source_card(i, item, kind, k));
+            }
+            let rows = p.items.len().div_ceil(3) as f32;
+            col()
+                .w_full()
+                .h((rows * 188.0).min(430.0))
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(grid)
+        }
+    };
+    Dialog::new("source-picker", title)
+        .description(desc)
+        .open(s.source_picker_visible())
+        .width(760.0)
+        .fit()
+        .body_padded(true)
+        .close_label("İptal")
+        .focus_return("act-broadcast")
+        .on_close(AppState::close_source_picker)
+        .child(body)
+        .build(k, overlays);
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if s.broadcast_menu.is_some() && ev.key == rune::Key::Escape {
+        s.close_broadcast_menu();
+        return true;
+    }
     if ev.is_command(',') {
         s.toggle_settings();
         return true;
@@ -1361,6 +1540,7 @@ fn main() {
         ..AppSpec::new("ELab — BT Lab 1", (1280.0, 760.0), AppState::live_initial, view)
     })
     .titlebar(rune::Titlebar::new(theme::TITLEBAR_HEIGHT))
+    .global_shortcut("ctrl+shift+f8", |s: &mut AppState, _| s.toggle_broadcast_freeze())
     .keep_running();
 
     let handle = app.handle();
@@ -1410,11 +1590,87 @@ mod tests {
         let mut rt = headless_rt();
         click(&mut rt, "act-lock");
         assert_eq!(rt.state.selected_pc().unwrap().status, PcStatus::Locked);
-        click(&mut rt, "act-broadcast");
+        open_broadcast_menu(&mut rt);
+        assert!(!rt.state.broadcast_active);
+        click(&mut rt, "bcast-primary");
         assert!(rt.state.broadcast_active);
+        assert!(rt.state.broadcast_menu.is_none());
         assert!(rt.find("broadcast-banner").is_some());
         click(&mut rt, "act-stop-broadcast");
         assert!(!rt.state.broadcast_active);
+    }
+
+    fn open_broadcast_menu(rt: &mut Runtime<AppState>) {
+        click(rt, "act-broadcast");
+        rt.frame(2.0 / 60.0);
+        for key in ["bcast-primary", "bcast-window", "bcast-monitor"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+    }
+
+    fn monitor_choice(n: usize) -> model::SourceChoice {
+        model::SourceChoice {
+            target: source_capture::CaptureTarget::Monitor { device: format!("DISPLAY{n}") },
+            title: format!("Ekran {n}"),
+            subtitle: "1920×1080".into(),
+            preview: None,
+        }
+    }
+
+    fn picker(kind: SourceKind) -> Option<model::SourcePicker> {
+        Some(model::SourcePicker { kind, loading: true, items: Vec::new() })
+    }
+
+    #[test]
+    fn ribbon_button_stops_without_menu_while_broadcasting() {
+        let mut rt = headless_rt();
+        open_broadcast_menu(&mut rt);
+        click(&mut rt, "bcast-primary");
+        click(&mut rt, "act-broadcast");
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.state.broadcast_active);
+        assert!(rt.state.broadcast_menu.is_none());
+    }
+
+    #[test]
+    fn new_broadcast_always_starts_live() {
+        let mut state = AppState::sample_lab();
+        state.broadcast_primary();
+        state.broadcast_frozen = true;
+        state.toggle_broadcast();
+        assert!(!state.broadcast_frozen);
+        state.broadcast_frozen = true;
+        state.broadcast_primary();
+        assert!(state.broadcast_active && !state.broadcast_frozen);
+    }
+
+    #[test]
+    fn single_monitor_starts_without_asking_and_two_open_the_picker() {
+        let mut rt = headless_rt();
+        rt.state.source_picker = picker(SourceKind::Monitor);
+        rt.state.sources_loaded(SourceKind::Monitor, vec![monitor_choice(1)]);
+        assert!(rt.state.source_picker.is_none());
+        assert!(rt.state.broadcast_active);
+        rt.state.toggle_broadcast();
+
+        rt.state.source_picker = picker(SourceKind::Monitor);
+        assert!(!rt.state.source_picker_visible());
+        rt.state.sources_loaded(SourceKind::Monitor, vec![monitor_choice(1), monitor_choice(2)]);
+        assert!(!rt.state.broadcast_active);
+        rt.invalidate();
+        rt.frame(1.0);
+        rt.frame(2.0);
+        click(&mut rt, "source-1");
+        assert!(rt.state.broadcast_active);
+        assert_eq!(rt.state.broadcast_source_label.as_deref(), Some("Ekran 2"));
+        assert!(rt.state.source_picker.is_none());
+    }
+
+    #[test]
+    fn cancelled_picker_ignores_late_source_list() {
+        let mut state = AppState::sample_lab();
+        state.sources_loaded(SourceKind::Monitor, vec![monitor_choice(1)]);
+        assert!(!state.broadcast_active);
     }
 
     #[test]
@@ -1548,7 +1804,8 @@ mod tests {
         assert_eq!(rt.state.pcs[1].status, PcStatus::Online);
 
         // Ekran paylaşımı yalnız seçili 2 PC'yi hedefler
-        click(&mut rt, "act-broadcast");
+        open_broadcast_menu(&mut rt);
+        click(&mut rt, "bcast-primary");
         assert!(rt.state.broadcast_active);
         assert_eq!(rt.state.broadcast_targets, vec!["PC-01".to_owned(), "PC-04".to_owned()]);
 

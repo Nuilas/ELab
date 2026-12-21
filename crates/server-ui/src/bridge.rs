@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use elab_proto::messages::{CanaryStatus, ClientAction, PowerKind, RemoteInputMsg};
@@ -23,14 +23,23 @@ use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 
 use crate::model::{
     AppState, CollectStatusSummary, FreezeStatus, PcEntry, PcStatus, RemoteSessionSummary,
-    UpdateHostItem, UpdateJobSummary,
+    SourceChoice, UpdateHostItem, UpdateJobSummary,
 };
+use crate::source_capture::{self, CaptureTarget, SourceKind, TargetState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreezeAction {
+    /// Shortcut: freeze when live, continue when frozen.
+    Toggle,
+    Freeze,
+    Resume,
+    /// Replaces the frozen picture with the current screen.
+    NewFrame,
+}
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
     SetLock { host_id: String, locked: bool },
-    LockAll,
-    UnlockAll,
     RefreezeAllAlarms,
     WakeHost { host_id: String },
     PowerHost { host_id: String, kind: PowerKind },
@@ -49,7 +58,14 @@ pub enum UiCommand {
         active: bool,
         target_host_ids: Option<Vec<String>>,
         source_host_id: Option<String>,
+        /// Chosen teacher monitor/window and its label; `None` = primary screen.
+        capture: Option<(CaptureTarget, String)>,
     },
+    ListBroadcastSources { kind: SourceKind },
+    /// The shared window was closed or the monitor was removed; ignored once another
+    /// broadcast has replaced `session_id`.
+    BroadcastSourceLost { session_id: String, message: String },
+    FreezeBroadcast(FreezeAction),
     ToggleEnroll { open: bool },
     RotateEnrollCode,
     DecideMcpApproval { approval_id: String, approved: bool },
@@ -132,69 +148,108 @@ pub fn build_tray_icon() -> TrayIcon {
     TrayIcon::rgba(w, h, rgba)
 }
 
-pub fn build_tray_menu() -> Vec<TrayItem> {
-    vec![
-        TrayItem::Action { id: "open".into(), label: "ELab'u Göster".into(), enabled: true },
-        TrayItem::Separator,
-        TrayItem::Action { id: "lock_all".into(), label: "Tüm Ekranları Kilitle".into(), enabled: true },
-        TrayItem::Action { id: "unlock_all".into(), label: "Tüm Kilitleri Aç".into(), enabled: true },
-        TrayItem::Action { id: "broadcast".into(), label: "Ekranımı Göster / Durdur".into(), enabled: true },
-        TrayItem::Separator,
-        TrayItem::Action { id: "quit".into(), label: "Çıkış".into(), enabled: true },
-    ]
+/// What the tray menu and tooltip currently describe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayMode {
+    Idle,
+    Live,
+    Frozen,
 }
 
+pub fn build_tray_menu(mode: TrayMode) -> Vec<TrayItem> {
+    let mut menu = vec![TrayItem::action("open", "ELab'u Göster"), TrayItem::Separator];
+    match mode {
+        TrayMode::Idle => {}
+        TrayMode::Live => {
+            menu.push(TrayItem::action("freeze", "Yayını Dondur\tCtrl+Shift+F8"));
+            menu.push(TrayItem::Separator);
+        }
+        TrayMode::Frozen => {
+            menu.push(TrayItem::action("resume", "Yayına Devam Et\tCtrl+Shift+F8"));
+            menu.push(TrayItem::action("new_frame", "Yeni Donuk Kare"));
+            menu.push(TrayItem::Separator);
+        }
+    }
+    menu.push(TrayItem::action("quit", "Çıkış"));
+    menu
+}
+
+/// `main` owns the tray (dropping it removes the icon); the backend only borrows it.
+static TRAY: OnceLock<Weak<Tray>> = OnceLock::new();
+
 /// Spawns Rune's native Windows system tray (`Shell_NotifyIcon`) wired to `AppHandle` + `LiveBridge`.
-pub fn spawn_system_tray(handle: AppHandle<AppState>, bridge: LiveBridge) -> Option<Tray> {
+pub fn spawn_system_tray(handle: AppHandle<AppState>, bridge: LiveBridge) -> Option<Arc<Tray>> {
     let spec = TraySpec::new("tr.meb.elab", "ELab", build_tray_icon())
         .tooltip("ELab — Öğretmen Konsolu")
-        .menu(build_tray_menu());
+        .menu(build_tray_menu(TrayMode::Idle));
 
-    Tray::new(spec, move |ev| match ev {
+    let tray = Tray::new(spec, move |ev| match ev {
         TrayEvent::Activate { .. } => handle.open(),
         TrayEvent::Menu(id) => match id.as_str() {
             "open" => handle.open(),
-            "lock_all" => {
-                bridge.send(UiCommand::LockAll);
-                handle.update(|s, _| {
-                    for p in &mut s.pcs {
-                        if p.status == PcStatus::Online {
-                            p.status = PcStatus::Locked;
-                        }
-                    }
-                    s.status_banner = Some("Tüm çevrimiçi PC'ler kilitlendi.".into());
-                });
-            }
-            "unlock_all" => {
-                bridge.send(UiCommand::UnlockAll);
-                handle.update(|s, _| {
-                    for p in &mut s.pcs {
-                        if p.status == PcStatus::Locked {
-                            p.status = PcStatus::Online;
-                        }
-                    }
-                    s.status_banner = Some("Tüm ekran kilitleri açıldı.".into());
-                });
-            }
-            "broadcast" => {
-                let b = bridge.clone();
-                handle.update(move |s, _| {
-                    s.broadcast_active = !s.broadcast_active;
-                    s.broadcast_targets.clear();
-                    s.broadcast_source_host = None;
-                    b.send(UiCommand::SetBroadcast {
-                        active: s.broadcast_active,
-                        target_host_ids: None,
-                        source_host_id: None,
-                    });
-                });
-            }
+            "freeze" => bridge.send(UiCommand::FreezeBroadcast(FreezeAction::Freeze)),
+            "resume" => bridge.send(UiCommand::FreezeBroadcast(FreezeAction::Resume)),
+            "new_frame" => bridge.send(UiCommand::FreezeBroadcast(FreezeAction::NewFrame)),
             "quit" => handle.quit(),
             _ => {}
         },
         _ => {}
     })
     .ok()
+    .map(Arc::new)?;
+    let _ = TRAY.set(Arc::downgrade(&tray));
+    Some(tray)
+}
+
+/// Brings the tray menu in line with the broadcast, whoever started or stopped it.
+async fn sync_tray(sessions: &Arc<Mutex<LiveSessions>>, shown: &mut TrayMode) {
+    let mode = match sessions.lock().await.broadcast.as_ref() {
+        None => TrayMode::Idle,
+        Some(b) if b.freeze.is_frozen() => TrayMode::Frozen,
+        Some(_) => TrayMode::Live,
+    };
+    if mode == *shown {
+        return;
+    }
+    let Some(tray) = TRAY.get().and_then(Weak::upgrade) else {
+        return;
+    };
+    tray.set_menu(build_tray_menu(mode));
+    tray.set_tooltip(match mode {
+        TrayMode::Idle => "ELab — Öğretmen Konsolu",
+        TrayMode::Live => "ELab — Yayın canlı",
+        TrayMode::Frozen => "ELab — Yayın donduruldu",
+    });
+    *shown = mode;
+}
+
+/// Reports whether the requested still picture really reached the stream.
+fn spawn_freeze_report(
+    handle: AppHandle<AppState>,
+    freeze: Arc<elab_server_core::broadcast::BroadcastFreeze>,
+    done: &'static str,
+) {
+    tokio::spawn(async move {
+        for tick in 1..=600 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Only this task still holds the switch once the broadcast has ended.
+            if !freeze.is_frozen() || Arc::strong_count(&freeze) == 1 {
+                return;
+            }
+            if !freeze.is_pending() {
+                handle.update(move |ui, _| ui.status_banner = Some(done.into()));
+                return;
+            }
+            if tick == 30 {
+                handle.update(|ui, _| {
+                    ui.status_banner = Some(
+                        "Yeni kare bekleniyor, öğrenciler önceki kareyi görüyor. Gizli simgeler paneli açıksa kapatın."
+                            .into(),
+                    );
+                });
+            }
+        }
+    });
 }
 
 async fn poll_updater(handle: &AppHandle<AppState>) -> bool {
@@ -284,6 +339,52 @@ async fn run_restart_for_update(
     }
 }
 
+/// Ends the broadcast when its window is closed or its monitor is removed, so students are never
+/// left looking at a dead picture. A minimized window is still alive: its last frame stays.
+fn spawn_source_watcher(
+    sessions: Arc<Mutex<LiveSessions>>,
+    bridge: LiveBridge,
+    session_id: String,
+    target: CaptureTarget,
+    label: String,
+) {
+    tokio::spawn(async move {
+        // Some apps hide their window for a moment while switching to full screen.
+        const HIDDEN_LIMIT: u8 = 4;
+        let mut hidden = 0u8;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let frozen = sessions
+                .lock()
+                .await
+                .broadcast
+                .as_ref()
+                .filter(|b| b.start_msg.session_id == session_id)
+                .map(|b| b.freeze.is_frozen());
+            let Some(frozen) = frozen else {
+                return;
+            };
+            if frozen {
+                // The still picture does not need its source; checked again once live.
+                hidden = 0;
+                continue;
+            }
+            hidden = match source_capture::target_state(&target) {
+                TargetState::Present => 0,
+                TargetState::Hidden => hidden + 1,
+                TargetState::Gone => HIDDEN_LIMIT,
+            };
+            if hidden >= HIDDEN_LIMIT {
+                bridge.send(UiCommand::BroadcastSourceLost {
+                    session_id,
+                    message: format!("{label} kapandı; yayın durduruldu."),
+                });
+                return;
+            }
+        }
+    });
+}
+
 fn host_to_pc_entry(
     h: &HostRecord,
     thumb: Option<Image>,
@@ -359,6 +460,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut initial_sessions = LiveSessions::default();
             initial_sessions.frame_capturer =
                 Some(Arc::new(crate::capture::capture_primary_screen_bgra));
+            initial_sessions.capture_hold = Some(source_capture::own_menu_guard());
             initial_sessions.h264_encoder_factory =
                 Some(crate::h264_enc::make_h264_encoder_factory());
             initial_sessions
@@ -448,6 +550,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                 std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
             > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
+            let mut tray_mode = TrayMode::Idle;
+
             loop {
                 tokio::select! {
                     biased;
@@ -463,6 +567,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             }
                             apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, more).await;
                         }
+                        sync_tray(&sessions, &mut tray_mode).await;
                         continue;
                     }
                     _ = tick.tick() => {}
@@ -470,6 +575,16 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         updater_busy = poll_updater(&handle).await;
                         continue;
                     }
+                }
+
+                sync_tray(&sessions, &mut tray_mode).await;
+                if !handle.take_shortcut_errors().is_empty() {
+                    handle.update(|ui, _| {
+                        ui.status_banner = Some(
+                            "Ctrl+Shift+F8 başka bir programda kullanılıyor; yayını tepsi menüsünden dondurun."
+                                .into(),
+                        );
+                    });
                 }
 
                 // Poll updater at 2 Hz while a check/download/install is active (and for ~10 s
@@ -512,7 +627,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         if ui.broadcast_active {
                             active.push((
                                 "broadcast-banner".into(),
-                                format!("{:?}", ui.broadcast_source_host),
+                                format!("{:?}:{}", ui.broadcast_source_host, ui.broadcast_frozen),
                             ));
                         }
                         for rs in &ui.remote_sessions {
@@ -589,10 +704,14 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
                 let now_unix = chrono::Utc::now().timestamp();
                 let mut hasher = DefaultHasher::new();
-                let (update_view, mut remote_summaries, collect_status, broadcast_source_host) = {
+                let (update_view, mut remote_summaries, collect_status, broadcast_source_host, broadcast_source_label, broadcast_frozen) = {
                     let s = sessions.lock().await;
                     let bcast_src = s.broadcast.as_ref().and_then(|b| b.source_host_id.clone());
                     bcast_src.hash(&mut hasher);
+                    let bcast_label = s.broadcast.as_ref().and_then(|b| b.source_label.clone());
+                    bcast_label.hash(&mut hasher);
+                    let bcast_frozen = s.broadcast.as_ref().is_some_and(|b| b.freeze.is_frozen());
+                    bcast_frozen.hash(&mut hasher);
                     let view = s.client_update.as_ref().map(|j| j.view(now_unix));
                     let mut remotes = Vec::new();
                     for hid in s.remote.active_hosts() {
@@ -651,7 +770,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         thumb_fold ^= th.finish();
                     }
                     thumb_fold.hash(&mut hasher);
-                    (view, remotes, collect_summary, bcast_src)
+                    (view, remotes, collect_summary, bcast_src, bcast_label, bcast_frozen)
                 };
                 remote_summaries.sort_by(|a, b| a.host_id.cmp(&b.host_id));
                 for r in &remote_summaries {
@@ -845,10 +964,13 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         if !broadcast {
                             ui.broadcast_targets.clear();
                             ui.broadcast_source_host = None;
+                            ui.broadcast_source_label = None;
                         } else {
                             ui.broadcast_source_host = broadcast_source_host;
+                            ui.broadcast_source_label = broadcast_source_label;
                         }
                         ui.broadcast_active = broadcast;
+                        ui.broadcast_frozen = broadcast && broadcast_frozen;
                         ui.remote_sessions = remote_summaries;
                         ui.emergency_configured = emergency_configured;
                         ui.unlock_on_disconnect = unlock_on_disconnect;
@@ -925,19 +1047,6 @@ async fn apply_ui_command(
                 } else {
                     ClientAction::Unlock
                 };
-                let _ = tx.send_action(act).await;
-            }
-        }
-        UiCommand::LockAll | UiCommand::UnlockAll => {
-            let locked = matches!(cmd, UiCommand::LockAll);
-            {
-                let mut h = hub.lock().await;
-                let _ = h.set_lock("app", &TargetSelector { all: true, ..Default::default() }, locked, false);
-                persist_hub_and_audit(store, &h);
-            }
-            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
-            for tx in all_tx {
-                let act = if locked { ClientAction::Lock { text: None } } else { ClientAction::Unlock };
                 let _ = tx.send_action(act).await;
             }
         }
@@ -1215,7 +1324,32 @@ async fn apply_ui_command(
             }
             report_sites_push_failures(handle, failed);
         }
-        UiCommand::SetBroadcast { active, target_host_ids, source_host_id } => {
+        UiCommand::SetBroadcast { active, target_host_ids, source_host_id, capture } => {
+            // Open the chosen monitor/window first: if it yields no picture nothing is started.
+            let capture = capture.filter(|_| active && source_host_id.is_none());
+            let teacher_source = if let Some((target, label)) = capture {
+                let t = target.clone();
+                let opened = tokio::task::spawn_blocking(move || source_capture::open_capturer(&t))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                match opened {
+                    Ok(capturer) => Some((target, label, capturer)),
+                    Err(msg) => {
+                        let still_active = hub.lock().await.broadcast_active;
+                        let banner = format!("{label} yayınlanamadı: {msg}");
+                        handle.update(move |ui, _| {
+                            ui.broadcast_active = still_active;
+                            ui.broadcast_source_label = None;
+                            ui.broadcast_targets.clear();
+                            ui.status_banner = Some(banner);
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
             let prev_student_src = sessions
                 .lock()
                 .await
@@ -1252,7 +1386,7 @@ async fn apply_ui_command(
                         let cap: elab_server_core::broadcast::FrameCapturer =
                             Arc::new(move |out: &mut elab_server_core::broadcast::CapturedFrame| {
                                 let Ok(s) = sess_ref.try_lock() else {
-                                    return !out.bgra.is_empty();
+                                    return false;
                                 };
                                 let Some(r) = s.remote.get(&src_key) else {
                                     return false;
@@ -1300,8 +1434,20 @@ async fn apply_ui_command(
                         None,
                         target_host_ids.as_deref(),
                         source_host_id.clone(),
-                        student_capturer,
+                        student_capturer.or_else(|| teacher_source.as_ref().map(|(_, _, c)| c.clone())),
                     );
+                    if let Some((target, label, _)) = &teacher_source {
+                        if let Some(b) = s.broadcast.as_mut() {
+                            b.source_label = Some(label.clone());
+                        }
+                        spawn_source_watcher(
+                            sessions.clone(),
+                            viewer_bridge.clone(),
+                            msg.session_id.clone(),
+                            target.clone(),
+                            label.clone(),
+                        );
+                    }
                     (
                         Frame {
                             kind: FrameKind::ShowStart,
@@ -1356,6 +1502,81 @@ async fn apply_ui_command(
                 remote_stop(hub, sessions, Some(store.as_ref()), &old_src, "app").await;
                 crate::remote_viewer::close_viewer(&old_src);
             }
+        }
+        UiCommand::ListBroadcastSources { kind } => {
+            let handle_c = handle.clone();
+            tokio::task::spawn_blocking(move || {
+                let items: Vec<SourceChoice> = source_capture::list_sources(kind)
+                    .into_iter()
+                    .map(|i| SourceChoice {
+                        target: i.target,
+                        title: i.title,
+                        subtitle: i.subtitle,
+                        preview: i.preview.map(|(w, h, rgba)| rune::Pixels::from_rgba(w, h, rgba)),
+                    })
+                    .collect();
+                handle_c.update(move |ui, _| ui.sources_loaded(kind, items));
+            });
+        }
+        UiCommand::BroadcastSourceLost { session_id, message } => {
+            let current = sessions
+                .lock()
+                .await
+                .broadcast
+                .as_ref()
+                .is_some_and(|b| b.start_msg.session_id == session_id);
+            if !current {
+                return;
+            }
+            let stop = UiCommand::SetBroadcast {
+                active: false,
+                target_host_ids: None,
+                source_host_id: None,
+                capture: None,
+            };
+            Box::pin(apply_ui_command(handle, store, hub, sessions, viewer_bridge, stop)).await;
+            handle.update(move |ui, _| {
+                ui.broadcast_active = false;
+                ui.broadcast_source_label = None;
+                ui.broadcast_targets.clear();
+                ui.status_banner = Some(message);
+            });
+        }
+        UiCommand::FreezeBroadcast(action) => {
+            let mut h = hub.lock().await;
+            let Some(freeze) = sessions.lock().await.broadcast.as_ref().map(|b| b.freeze.clone()) else {
+                return;
+            };
+            let was_frozen = freeze.is_frozen();
+            let frozen = match action {
+                FreezeAction::Toggle => !was_frozen,
+                FreezeAction::Freeze => true,
+                FreezeAction::Resume => false,
+                // The broadcast may have been continued while the menu was open.
+                FreezeAction::NewFrame if !was_frozen => return,
+                FreezeAction::NewFrame => true,
+            };
+            if frozen {
+                freeze.freeze();
+                let done = if was_frozen {
+                    "Donuk kare yenilendi."
+                } else {
+                    "Yayın donduruldu; öğrenciler sabit kareyi görüyor."
+                };
+                spawn_freeze_report(handle.clone(), freeze, done);
+            } else {
+                freeze.resume();
+            }
+            if frozen != was_frozen {
+                h.audit.record("app", if frozen { "show_freeze" } else { "show_resume" }, vec![], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            handle.update(move |ui, _| {
+                ui.broadcast_frozen = frozen;
+                if !frozen {
+                    ui.status_banner = Some("Yayın yeniden canlı.".into());
+                }
+            });
         }
         UiCommand::ToggleEnroll { open } => {
             let formatted = {
@@ -1642,10 +1863,18 @@ mod tests {
     #[test]
     fn tray_icon_and_turkish_menu_are_valid() {
         let icon = build_tray_icon();
-        let menu = build_tray_menu();
-        assert_eq!(menu.len(), 7);
-        assert!(menu.iter().any(|item| format!("{item:?}").contains("Tüm Ekranları Kilitle")));
-        assert!(menu.iter().any(|item| format!("{item:?}").contains("Çıkış")));
+        let ids = |mode| -> Vec<String> {
+            build_tray_menu(mode)
+                .into_iter()
+                .filter_map(|i| match i {
+                    TrayItem::Action { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(ids(TrayMode::Idle), ["open", "quit"]);
+        assert_eq!(ids(TrayMode::Live), ["open", "freeze", "quit"]);
+        assert_eq!(ids(TrayMode::Frozen), ["open", "resume", "new_frame", "quit"]);
         let _ = icon;
     }
 

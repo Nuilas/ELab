@@ -13,7 +13,8 @@ use elab_server_core::hub::LastCommandResult;
 use elab_update::HostUpdateStatus;
 use rune::TextEdit;
 
-use crate::bridge::{LiveBridge, UiCommand};
+use crate::bridge::{FreezeAction, LiveBridge, UiCommand};
+use crate::source_capture::{CaptureTarget, SourceKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -190,6 +191,22 @@ pub struct PendingPowerConfirm {
     pub targets: Vec<String>,
 }
 
+/// One monitor or window offered in the broadcast source picker.
+#[derive(Clone)]
+pub struct SourceChoice {
+    pub target: CaptureTarget,
+    pub title: String,
+    pub subtitle: String,
+    pub preview: Option<rune::Pixels>,
+}
+
+/// "Uygulamayı göster" / "Ekranı göster" picker.
+pub struct SourcePicker {
+    pub kind: SourceKind,
+    pub loading: bool,
+    pub items: Vec<SourceChoice>,
+}
+
 pub struct AppState {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -200,6 +217,9 @@ pub struct AppState {
     pub marquee: Option<MarqueeDrag>,
     /// Right-click context menu anchor for a student PC: `(host_id, [window_x, window_y])`.
     pub context_menu: Option<(String, [f32; 2])>,
+    /// Anchor of the three-option broadcast menu under the ribbon button.
+    pub broadcast_menu: Option<[f32; 2]>,
+    pub source_picker: Option<SourcePicker>,
     pub monitor_layout: MonitorLayout,
     pub grid_cols: usize,
     pub filter: FilterKind,
@@ -236,6 +256,10 @@ pub struct AppState {
     pub broadcast_active: bool,
     pub broadcast_targets: Vec<String>,
     pub broadcast_source_host: Option<String>,
+    /// Chosen teacher monitor/window (`None` = primary screen or a student PC).
+    pub broadcast_source_label: Option<String>,
+    /// Students keep seeing one still picture while the teacher works on.
+    pub broadcast_frozen: bool,
     pub remote_sessions: Vec<RemoteSessionSummary>,
     pub update_job: Option<UpdateJobSummary>,
     /// Last answer of the updater service (`None` until the first poll).
@@ -265,6 +289,8 @@ impl AppState {
             pending_power_confirm: None,
             marquee: None,
             context_menu: None,
+            broadcast_menu: None,
+            source_picker: None,
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
@@ -301,6 +327,8 @@ impl AppState {
             broadcast_active: false,
             broadcast_targets: Vec::new(),
             broadcast_source_host: None,
+            broadcast_source_label: None,
+            broadcast_frozen: false,
             remote_sessions: Vec::new(),
             update_job: None,
             updater: None,
@@ -403,6 +431,8 @@ impl AppState {
             pending_power_confirm: None,
             marquee: None,
             context_menu: None,
+            broadcast_menu: None,
+            source_picker: None,
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
@@ -444,6 +474,8 @@ impl AppState {
             broadcast_active: false,
             broadcast_targets: Vec::new(),
             broadcast_source_host: None,
+            broadcast_source_label: None,
+            broadcast_frozen: false,
             remote_sessions: Vec::new(),
             update_job: None,
             updater: None,
@@ -1188,11 +1220,84 @@ impl AppState {
         }
     }
 
+    /// Stops the running broadcast, or starts one of the primary screen.
     pub fn toggle_broadcast(&mut self) {
-        self.broadcast_active = !self.broadcast_active;
+        self.set_broadcast(!self.broadcast_active, None);
+    }
+
+    /// `Ctrl+Shift+F8`: freezes the running broadcast or continues it.
+    pub fn toggle_broadcast_freeze(&mut self) {
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::FreezeBroadcast(FreezeAction::Toggle));
+        }
+    }
+
+    pub fn open_broadcast_menu(&mut self, pos: [f32; 2]) {
+        self.marquee = None;
+        self.context_menu = None;
+        self.broadcast_menu = Some(pos);
+    }
+
+    pub fn close_broadcast_menu(&mut self) {
+        self.broadcast_menu = None;
+    }
+
+    /// "Yayınla": shares the primary screen right away.
+    pub fn broadcast_primary(&mut self) {
+        self.broadcast_menu = None;
+        self.set_broadcast(true, None);
+    }
+
+    /// Asks the backend for the monitors or windows that can be shared.
+    pub fn open_source_picker(&mut self, kind: SourceKind) {
+        self.broadcast_menu = None;
+        let Some(b) = &self.bridge else {
+            self.status_banner = Some("Önizleme kipinde kaynak seçilemez.".into());
+            return;
+        };
+        b.send(UiCommand::ListBroadcastSources { kind });
+        self.marquee = None;
+        self.source_picker = Some(SourcePicker { kind, loading: true, items: Vec::new() });
+    }
+
+    pub fn close_source_picker(&mut self) {
+        self.source_picker = None;
+    }
+
+    /// The monitor picker stays hidden until it is known that there is something to choose.
+    pub fn source_picker_visible(&self) -> bool {
+        self.source_picker
+            .as_ref()
+            .is_some_and(|p| p.kind == SourceKind::Window || !p.loading)
+    }
+
+    /// Backend answer to [`Self::open_source_picker`]; ignored if the picker was closed meanwhile.
+    pub fn sources_loaded(&mut self, kind: SourceKind, items: Vec<SourceChoice>) {
+        let Some(p) = self.source_picker.as_mut().filter(|p| p.kind == kind && p.loading) else {
+            return;
+        };
+        if kind == SourceKind::Monitor && items.len() <= 1 {
+            // Nothing to choose: the only screen is the primary one.
+            self.source_picker = None;
+            self.set_broadcast(true, None);
+            return;
+        }
+        p.items = items;
+        p.loading = false;
+    }
+
+    pub fn broadcast_source(&mut self, target: CaptureTarget, label: String) {
+        self.source_picker = None;
+        self.set_broadcast(true, Some((target, label)));
+    }
+
+    fn set_broadcast(&mut self, active: bool, source: Option<(CaptureTarget, String)>) {
+        self.broadcast_active = active;
         self.broadcast_source_host = None;
+        self.broadcast_source_label = source.as_ref().map(|(_, label)| label.clone());
+        self.broadcast_frozen = false;
         self.dismissed_banners.remove("broadcast-banner");
-        let target_host_ids = if self.broadcast_active {
+        let target_host_ids = if active {
             let all_online_selected = self
                 .pcs
                 .iter()
@@ -1212,9 +1317,10 @@ impl AppState {
         };
         if let Some(b) = &self.bridge {
             b.send(UiCommand::SetBroadcast {
-                active: self.broadcast_active,
+                active,
                 target_host_ids,
                 source_host_id: None,
+                capture: source,
             });
         }
     }
@@ -1241,6 +1347,7 @@ impl AppState {
                     active: false,
                     target_host_ids: None,
                     source_host_id: None,
+                    capture: None,
                 });
             }
             return;
@@ -1251,6 +1358,8 @@ impl AppState {
         }
         self.broadcast_active = true;
         self.broadcast_source_host = Some(host_id.clone());
+        self.broadcast_source_label = None;
+        self.broadcast_frozen = false;
         self.broadcast_targets.clear();
         self.dismissed_banners.remove("broadcast-banner");
         if let Some(b) = &self.bridge {
@@ -1258,6 +1367,7 @@ impl AppState {
                 active: true,
                 target_host_ids: None,
                 source_host_id: Some(host_id),
+                capture: None,
             });
         }
     }

@@ -77,6 +77,12 @@ pub static CAST: Icon = Icon {
     body: r#"<path d="M2 5V4C2 3.2 2.7 2.5 3.5 2.5H12.5C13.3 2.5 14 3.2 14 4V11.5C14 12.3 13.3 13 12.5 13H10" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/><path d="M2 10.5C3.4 10.5 4.5 11.6 4.5 13M2 7.8C4.9 7.8 7.2 10.1 7.2 13" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/><circle cx="2.3" cy="12.7" r="0.8" fill="currentColor"/>"#,
 };
 
+pub static WINDOW: Icon = Icon {
+    name: "lk-window",
+    view: 16.0,
+    body: r#"<rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M2 6H14M4 4.5H4.1M5.8 4.5H5.9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+
 pub static USB: Icon = Icon {
     name: "lk-usb",
     view: 16.0,

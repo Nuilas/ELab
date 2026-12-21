@@ -18,7 +18,7 @@ pub fn capture_primary_screen_bgra(out: &mut CapturedFrame) -> bool {
 }
 
 #[cfg(windows)]
-fn compute_capped_even_dims(raw_w: i32, raw_h: i32) -> Option<(u16, u16)> {
+pub(crate) fn compute_capped_even_dims(raw_w: i32, raw_h: i32) -> Option<(u16, u16)> {
     if raw_w <= 0 || raw_h <= 0 {
         return None;
     }
@@ -40,7 +40,7 @@ fn compute_capped_even_dims(raw_w: i32, raw_h: i32) -> Option<(u16, u16)> {
 
 /// Fast bilinear downscale from top-down BGRA `(src_w x src_h, src_pitch)` into `(dst_w x dst_h)` BGRA.
 #[cfg(windows)]
-fn downscale_bgra_bilinear(
+pub(crate) fn downscale_bgra_bilinear(
     src: &[u8],
     src_pitch: usize,
     src_w: usize,

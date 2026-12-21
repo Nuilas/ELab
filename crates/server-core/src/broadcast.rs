@@ -88,6 +88,72 @@ pub struct CapturedFrame {
 /// allocate zero heap memory.
 pub type FrameCapturer = Arc<dyn Fn(&mut CapturedFrame) -> bool + Send + Sync>;
 
+/// `true` while the screen shows something students must not see (the ELab tray menu).
+pub type CaptureHold = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Teacher-side "freeze" switch of one broadcast. The stream itself keeps running, so students who
+/// connect or reboot later get the frozen picture as well.
+#[derive(Debug, Default)]
+pub struct BroadcastFreeze {
+    frozen: AtomicBool,
+    want_frame: AtomicBool,
+}
+
+impl BroadcastFreeze {
+    /// Freezes on the next clean frame; until it arrives the last sent one stays.
+    pub fn freeze(&self) {
+        self.want_frame.store(true, Ordering::Release);
+        self.frozen.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.frozen.store(false, Ordering::Release);
+        self.want_frame.store(false, Ordering::Release);
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// A frame was asked for by [`Self::freeze`] but has not been captured yet.
+    pub fn is_pending(&self) -> bool {
+        self.want_frame.load(Ordering::Acquire)
+    }
+}
+
+/// Wraps a capturer so that it repeats the last sent frame while frozen or on hold.
+///
+/// The source is read on every tick even then: Windows queues captured frames, and an undrained
+/// queue would later hand out a picture from the moment of freezing instead of the current one.
+pub fn freezable_capturer(
+    inner: FrameCapturer,
+    freeze: Arc<BroadcastFreeze>,
+    hold: Option<CaptureHold>,
+) -> FrameCapturer {
+    let scratch = std::sync::Mutex::new(CapturedFrame::default());
+    Arc::new(move |out: &mut CapturedFrame| {
+        let Ok(mut fresh) = scratch.lock() else {
+            return false;
+        };
+        let held = || hold.as_ref().is_some_and(|h| h());
+        let pending = freeze.is_pending();
+        // Checked on both sides: the menu may open while the screen is being copied.
+        let held_before = held();
+        let captured = inner(&mut fresh);
+        let on_hold = held_before || held();
+        let frozen = freeze.is_frozen();
+        let empty = out.bgra.is_empty();
+        if captured && !on_hold && (!frozen || pending || empty) {
+            std::mem::swap(out, &mut *fresh);
+            if frozen {
+                freeze.want_frame.store(false, Ordering::Release);
+            }
+            return true;
+        }
+        (frozen || on_hold) && !empty
+    })
+}
+
 /// Single H.264 Annex-B access unit emitted by a hardware/Media Foundation encoder.
 #[derive(Clone, Debug, Default)]
 pub struct EncodedVideoFrame {
@@ -678,6 +744,70 @@ mod tests {
         assert_eq!(ip.octets()[1], 255);
         assert_eq!(ip.octets()[2], 0xab);
         assert_eq!(ip.octets()[3], 0x12);
+    }
+
+    #[test]
+    fn frozen_capturer_repeats_its_frame_until_a_new_one_is_requested() {
+        // Each capture is a 1x1 picture whose value is the capture's number.
+        let count = Arc::new(AtomicU8::new(0));
+        let n = count.clone();
+        let source: FrameCapturer = Arc::new(move |out: &mut CapturedFrame| {
+            let v = n.fetch_add(1, Ordering::Relaxed) + 1;
+            *out = CapturedFrame { width: 1, height: 1, bgra: vec![v; 4] };
+            true
+        });
+        let menu = Arc::new(AtomicBool::new(false));
+        let m = menu.clone();
+        let freeze = Arc::new(BroadcastFreeze::default());
+        let cap = freezable_capturer(
+            source,
+            freeze.clone(),
+            Some(Arc::new(move || m.load(Ordering::Relaxed))),
+        );
+        let mut out = CapturedFrame::default();
+        let mut next = || {
+            assert!(cap(&mut out));
+            out.bgra[0]
+        };
+
+        assert_eq!((next(), next()), (1, 2));
+        // The tray menu is never captured, and a freeze picked from it waits until it is gone.
+        menu.store(true, Ordering::Relaxed);
+        assert_eq!(next(), 2);
+        freeze.freeze();
+        assert_eq!(next(), 2);
+        assert!(freeze.is_pending());
+        menu.store(false, Ordering::Relaxed);
+        assert_eq!((next(), next(), next()), (5, 5, 5));
+        assert!(!freeze.is_pending());
+        // "Yeni donuk kare" takes the current picture, not one queued since the freeze.
+        freeze.freeze();
+        assert_eq!((next(), next()), (8, 8));
+        freeze.resume();
+        assert_eq!((next(), next()), (10, 11));
+    }
+
+    #[test]
+    fn frozen_picture_survives_a_lost_source() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let a = alive.clone();
+        let source: FrameCapturer = Arc::new(move |out: &mut CapturedFrame| {
+            *out = CapturedFrame { width: 1, height: 1, bgra: vec![7; 4] };
+            a.load(Ordering::Relaxed)
+        });
+        let freeze = Arc::new(BroadcastFreeze::default());
+        let cap = freezable_capturer(source, freeze.clone(), None);
+        let mut out = CapturedFrame::default();
+        assert!(cap(&mut out));
+        freeze.freeze();
+        assert!(cap(&mut out));
+        alive.store(false, Ordering::Relaxed);
+        freeze.freeze();
+        assert!(cap(&mut out));
+        assert_eq!(out.bgra, vec![7; 4]);
+        assert!(freeze.is_pending());
+        freeze.resume();
+        assert!(!cap(&mut out));
     }
 
     #[test]

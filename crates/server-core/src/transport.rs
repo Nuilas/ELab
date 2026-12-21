@@ -113,6 +113,10 @@ pub struct ActiveBroadcast {
     /// `Some(host_id)` when rebroadcasting a student PC's screen to the rest of the lab;
     /// `None` when broadcasting the teacher's own screen.
     pub source_host_id: Option<String>,
+    /// Teacher monitor/window chosen in the UI (`None` = primary screen or a student PC).
+    pub source_label: Option<String>,
+    /// Teacher UI only; every new broadcast starts live.
+    pub freeze: Arc<crate::broadcast::BroadcastFreeze>,
 }
 
 /// Per-connected-client outbound priority channels, live JPEG thumbnails, and Phase 4 collect state.
@@ -137,6 +141,8 @@ pub struct LiveSessions {
     pub broadcast: Option<ActiveBroadcast>,
     /// Optional platform screen capture callback registered by `ELab.exe`.
     pub frame_capturer: Option<crate::broadcast::FrameCapturer>,
+    /// Keeps the ELab tray menu out of broadcasts (registered by `ELab.exe`).
+    pub capture_hold: Option<crate::broadcast::CaptureHold>,
     /// Optional Media Foundation H.264 low-latency encoder factory registered by `ELab.exe`.
     pub h264_encoder_factory: Option<crate::broadcast::VideoEncoderFactory>,
     /// Remote view / control sessions (teacher UI only; no REST/MCP route).
@@ -293,7 +299,10 @@ pub fn start_live_broadcast_with_source(
         .unwrap_or_else(|| crate::broadcast::multicast_group_for_ca(&hub.ca_sha256))
         .to_string();
 
-    let effective_capturer = custom_capturer.or_else(|| sessions.frame_capturer.clone());
+    let freeze = Arc::new(crate::broadcast::BroadcastFreeze::default());
+    let effective_capturer = custom_capturer.or_else(|| sessions.frame_capturer.clone()).map(|c| {
+        crate::broadcast::freezable_capturer(c, freeze.clone(), sessions.capture_hold.clone())
+    });
     let (width, height) = effective_capturer
         .as_ref()
         .and_then(|cap| {
@@ -349,6 +358,8 @@ pub fn start_live_broadcast_with_source(
         start_msg: msg.clone(),
         excluded_hosts,
         source_host_id,
+        source_label: None,
+        freeze,
     });
     msg
 }
