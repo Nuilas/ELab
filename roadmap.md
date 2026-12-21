@@ -222,7 +222,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [ ] Ağ: çok noktaya yayın `7445/udp` (`239.255.x.y` CA özetinden türetilmiş, TTL=1); alamayan öğrenciye 3 sn içinde otomatik tek tek TLS yedeği; öğrenci ekranını sınıfa gösterirken sunucu yeniden kodlamadan aktarır.
 - [ ] Güncelleme akışına (Adım 4 — UWF kapalıyken) öğrenci PC'de yerel alt ağ `7445/udp` gelen kuralı eklenir.
 - [ ] `crates/server-ui`:
-  - `Ekranımı göster ▾` (tüm ekran / monitör / pencere / düşük bant) + yayın sırasında öğretmen masaüstünde `rune::overlay` (`WS_EX_NOACTIVATE`) yüzen kontrol ve ekran çizim (ok/kalem/vurgulayıcı) şeridi.
+  - `Ekranımı göster ▾` (kodda var, okulda denenmedi: `Yayın` düğmesi → ana ekran / pencere / monitör seçimi; düşük bant seçeneği yok) + yayın sırasında öğretmen masaüstünde `rune::overlay` (`WS_EX_NOACTIVATE`) yüzen kontrol ve ekran çizim (ok/kalem/vurgulayıcı) şeridi.
   - 1:1 canlı izleme/kontrol penceresi (`media-viewer` / `zoom-pan`, gecikme/kayıp telemetrisi), "Bu öğrencinin ekranını sınıfa göster", Hızlı Başlat, Ses Kapat, Çift Monitör.
 - [ ] Rune `dev` revizyon güncellemesi (`[patch.crates-io]` uyumuyla) + varsa Authenticode kod imzalama / MSI değerlendirmesi.
 

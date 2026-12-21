@@ -8,13 +8,14 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 - **Desteklenen OS:** Windows 11 (24H2, 25H2, 26H2+) ve Windows 10 (22H2), x64.
 - **Kapsam ve kararlar:** [plan.md](plan.md) (özellikle §13 kararlar) ve [roadmap.md](roadmap.md).
 
-## Yayınlanan İkililer (5)
+## Yayınlanan İkililer (6)
 `build.ps1 -SkipTests` çıktısı `dist/` klasörüne yazılır; `SHA256SUMS` her başarılı derlemede yeniden üretilir.
 
 | İkili | Rol | Ne yapar |
 |---|---|---|
 | `ELab.exe` | Öğretmen | Rune masaüstü arayüzü; hub, REST API (`127.0.0.1:7080`), mTLS sunucusu (`7443/tcp`) ve ekran yayını göndericisi (`7445/udp`) aynı süreçte |
 | `elab-client.exe` | Öğrenci | Windows servisi (Session 0) + oturum yardımcısı; kilit, dondurma, kısıtlamalar, ekran |
+| `elab-updater.exe` | Öğretmen | Güncelleyici servisi `ELabGuncelleyici`: GitHub yoklama, imza doğrulama, kurulum |
 | `elabctl.exe` | Öğretmen/otomasyon | CLI (`--json`, `--dry-run`, çıkış kodları `0/1/2/3/4`) ve `elabctl mcp` (stdio JSON-RPC 2.0) |
 | `netcheck.exe` | Aşama 0 | Okul ağı ve donanım envanteri (port, çok noktaya yayın, güvenlik duvarı) |
 | `epkg.exe` | Yayın | Güncelleme paketi imzalama/doğrulama (`keygen`, `sign`, `verify`) |
@@ -29,6 +30,33 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 | `7080/tcp` | yalnız `127.0.0.1` | REST API + MCP onay kuyruğu |
 
 İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
+
+## Ekran Yayını
+Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.
+
+| Seçenek | Ne yapar |
+|---|---|
+| **Yayınla** | Ana ekranı hemen paylaşır |
+| **Uygulamayı göster** | Açık pencereleri önizlemeleriyle listeler, yalnız seçilen pencereyi paylaşır (Windows 10 1903+) |
+| **Ekranı göster** | Tek ekran varsa hemen başlar; birden fazlaysa ekranların o anki görüntüsüyle seçim penceresi açılır |
+
+- **Hedef:** seçili PC'ler; çevrimiçi PC'lerin hepsi seçiliyse veya seçim yoksa tüm sınıf. Bir öğrencinin ekranını sınıfa göstermek için kartına sağ tıklayıp "Bu öğrenciyi yayınla" seçilir.
+- **Pencere küçültülürse** öğrencide son görüntü kalır; **kapatılırsa** (veya seçilen ekran çıkarılırsa) yayın yaklaşık 2 sn içinde durur.
+- **Gizlilik:** paylaşılan pencerenin üstüne gelen başka pencereler öğrenciye gitmez; ELab'ın kendi pencereleri listede çıkmaz. "Yayınla" ve "Ekranı göster" ise o ekrandaki her şeyi, bildirimler dahil gösterir.
+- **Sınır:** uygulamanın ayrı pencerede açtığı menü ve iletişim kutuları öğrencide görünmeyebilir; gerekiyorsa "Ekranı göster" kullanın.
+- **Ayarlar → Yayın Seçenekleri:** 30/60 FPS ve gönderim yöntemi. "Otomatik" 1–6 PC'de tek tek (unicast), 7+ PC'de çok noktaya (multicast) gönderir.
+- REST ve CLI yalnız ana ekranı yayınlar; pencere/ekran seçimi yalnız arayüzdedir.
+
+**Yayını dondurma:** öğrenciler sabit bir kareyi görürken öğretmen bilgisayarında çalışmaya devam eder.
+- **`Ctrl+Shift+F8`** her programdayken çalışır: dondurur, tekrar basınca canlıya döner.
+- **Tepsi menüsü** (yalnız yayın sürerken): "Yayını Dondur"; donukken "Yayına Devam Et" ve donuk kareyi o anki ekranla değiştiren "Yeni Donuk Kare".
+- Görüntü yaklaşık 1 sn değişmezse (donuk kare, slayt, belge) kayıpsız gönderilir ve yazılar netleşir. Hareketli görüntü H.264 olduğu için küçük yazılar o sırada yumuşak kalabilir.
+- Tepsi menüsü ve Windows'un gizli simgeler paneli öğrencilere görünmez: açıkken ve kapandıktan sonraki 0,4 sn boyunca son kare gönderilir.
+- Donukken paylaşılan pencere kapanırsa kare kalır; devam edilince yayın durur. Yeni yayın her zaman canlı başlar.
+
+**İzle / Kontrol et penceresi** yayından ayrı bir görüntüdür: öğrenci PC'si kendi ekranını yeniden sıkıştırıp gönderir. Yayının gerçek kalitesi öğrencinin kendi ekranından değerlendirilmelidir.
+- Pencere, öğretmenin ekranına sığıyorsa öğrenci ekranıyla aynı piksel boyutunda açılır; küçültülürse yazılar da küçülür.
+- Öğrenci ekranı yaklaşık 0,5 sn sakin kalınca görüntü kayıpsız gönderilir; yazı yazma gibi küçük değişiklikler kayıpsız devam eder.
 
 ## Güncelleme (otomatik, GitHub'dan)
 - Öğretmen PC'deki **ELabGuncelleyici** servisi GitHub Releases'ı açılıştan 30 dk sonra ve günde bir yoklar; yeni sürümü indirir, Ed25519 imzasını doğrular ve hazır bekletir.
@@ -98,7 +126,7 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 ```
 
-`build.ps1` derleme başarısızsa **hata verir ve `dist/`'e hiçbir şey kopyalamaz** (sahte başarı yok). `ci.yml` `dev`/`main` push'larında ve her PR'da test, clippy ve Rune `rev` tutarlılığını doğrular.
+`build.ps1` derleme başarısızsa **hata verir ve `dist/`'e hiçbir şey kopyalamaz** (sahte başarı yok). `ci.yml` `dev`/`main` push'larında ve her PR'da test, clippy, Rune `rev` tutarlılığı ve `cargo deny` (açık, lisans, kaynak) denetimini çalıştırır.
 
 ## Okul Saha Testi Kontrol Listesi
 > Bu adımlar **yalnız okul laboratuvarında** yapılır (geliştirme PC'sinde çalıştırılmaz).
@@ -128,8 +156,11 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 
 **E. Ekran yayını, uzaktan kontrol ve dosya**
 16. `show start --all` → öğrenci ekranında öğretmen ekranı (7445/udp, yerel alt ağ).
+    - Arayüzde **Yayın → Ekranı göster**: iki ekranlı öğretmen PC'sinde ikinci ekran seçilir, doğru ekran görünür.
+    - **Yayın → Uygulamayı göster**: pencere boyutlandırılır, üstüne başka pencere getirilir (sızmamalı), küçültülür (son görüntü kalmalı), kapatılır (yayın durmalı).
+    - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
-18. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması.
+18. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB).
 19. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır.
 
 **F. Kaldırma**

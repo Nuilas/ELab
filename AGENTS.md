@@ -57,7 +57,7 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 | `crates/proto` | Çerçeve formatı, mesajlar, doğrulama, `remote` (uzaktan izleme/kontrol protokolü) |
 | `crates/pki` | CA/CSR, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları |
 | `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
-| `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `capture` (GDI yakalama), `remote_viewer` (ayrı izleme/kontrol penceresi), `icons` |
+| `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `capture` (ana ekran yakalama), `source_capture` (seçilen ekran/pencere yayını, WGC), `remote_viewer` (ayrı izleme/kontrol penceresi), `icons` |
 | `crates/elabctl` | CLI ve `elabctl mcp` |
 | `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
 | `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu; `src/bin/epkg.rs` imzalama aracı |

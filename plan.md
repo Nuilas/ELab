@@ -146,7 +146,7 @@ crates/pki/            CA, CSR imzalama, SPAKE2 kayıt, kaldırma kodu, yedek ş
 crates/server-core/    hub, transport (TLS/kayıt/oturum), rest (127.0.0.1:7080), store, approval (MCP onayı), audit,
                        files (toplama/dağıtma), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
 crates/server-ui/      ELab.exe: Rune arayüzü — main, views, model, bridge (server-core köprüsü), theme, icons,
-                       capture (GDI yakalama), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
+                       capture (ana ekran: DXGI, yedek GDI), source_capture (seçilen ekran/pencere: Windows.Graphics.Capture), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
 crates/client/         elab-client.exe (install | uninstall | service | ui | update-apply): net (oturum), os_exec (OS işlemleri),
                        win (tüm unsafe Win32: servis, pipe, yardımcı, oturum jetonu), freeze (UWF), restrict (USB/WFP/hosts),
                        files, remote (karo fark/zstd + oturum kapısı), h264_dec, state, update_flow
@@ -354,7 +354,7 @@ Arayüz modern masaüstü tasarım kalıplarıyla `rune` + `rune-kit` (`rune_kit
   - **Üst Kalıcı Şeritler (`Callout`):** kapanmayan kırmızı dondurma alarmı, canlı yayın kontrol şeridi (1b, ayrıca yayın sırasında `WS_EX_NOACTIVATE` yüzen şerit — `rune::overlay`), güncelleme şeridi, bekleyen MCP onay sayacı.
   - **Bağlamsal Üst Komut Çubuğu (`Toolbar`):** seçili hedef kapsamını açık gösterir (`Seçili: 3 PC` / `Tüm sınıf`) ve eylemleri **4 mantıksal grupta** sunar (ikincil işlemler alt menülerde `Menu` / `Popover` içinde toplanır):
     - *Dikkat & İletişim:* Kilitle · Kilidi aç · Mesaj (süreli/bağlantılı)
-    - *Yayın & Kontrol (1b):* Ekranımı göster ▾ (Tüm ekran / Monitör / Pencere / Düşük bant) · İzle / Kontrol et
+    - *Yayın & Kontrol (1b):* Yayın ▾ (Yayınla / Uygulamayı göster / Ekranı göster; yayın sürerken düğme "Durdur") · İzle / Kontrol et
     - *Kısıtla & Dosya (3–4):* Kısıtla ▾ (USB / İnternet / Siteler durum anahtarları) · Dosya ▾ (Gönder / Topla)
     - *Güç:* Güç ▾ (Aç WoL · Yeniden başlat · Kapat · Oturumu kapat)
   - **Ana Çalışma Alanı (3 görünüm modu + filtre çubuğu):**
@@ -546,7 +546,7 @@ elabctl files      put --host id YEREL_YOL UZAK_YOL           # tek PC: öğrenc
 | GET | `/api/approvals/{id}` | MCP onay isteğinin durumu (bekliyor / onaylandı / reddedildi) |
 | DELETE | `/api/hosts/{id}` | istemciyi iptal et (revoke) |
 | GET | `/api/alerts` (2) | açık uyarılar: PC, tür (`freeze_disabled`, `canary_fail`, `client_stopped`, (3) `usb_tamper`, `internet_tamper`), ilk tespit zamanı, korumasız açılış sayısı |
-| GET / POST / DELETE | `/api/show` (1b) | yayın durumu (yöntem, alıcılar, kayıp, bant) / başlat (`source`: `teacher` + `monitor`/`window` veya `student` + `host`, `low_bandwidth`) / durdur. MCP'den gelirse onay bekler |
+| GET / POST / DELETE | `/api/show` (1b) | yayın durumu (yöntem, alıcılar, kayıp, bant) / başlat (`source`: `teacher` + `monitor`/`window` veya `student` + `host`, `low_bandwidth`) / durdur. **Kodda:** REST yalnız ana ekranı başlatır; pencere/ekran seçimi arayüzdedir, `low_bandwidth` uygulanmadı. MCP'den gelirse onay bekler |
 | GET | `/api/hosts/{id}/freeze` (2) | UWF mevcut mu, şimdiki / sonraki açılış, overlay, istisnalar, kanarya sonucu |
 | POST | `/api/actions` (2) | `action`: `freeze_setup` (`folder_size_mb` opsiyonel, varsayılan 1024; `volumes`: `{"D:": true, "E:": false}`, eksik ek birim varsa reddedilir ve birim listesi döner; `C:` kabul edilmez), `freeze_on`, `freeze_off`, `freeze_servicing`, `freeze_commit`, `freeze_exclude`, `freeze_volumes`, `freeze_teardown` (MCP'ye kapalı), `folder_clear` |
 | POST | `/api/actions` (3) | `action`: `usb_block`, `usb_unblock`, `usb_allow` (`for`: `30m` / `ders`), `internet_off`, `internet_on`, `sites_on`, `sites_off`, `sites_check` |
@@ -655,7 +655,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 **Aşama 1b (ekran aktarımı ve diğer 1b özellikleri)**
 14. `stream` crate: paket biçimi, karo/imleç mesajları, AES-GCM, RaptorQ FEC, pacing (+ birim testleri, fuzz)
 15. `client/src/screen/`: DXGI yakalama, karo sınıflandırma, kopyasız NV12 → Media Foundation H.264, çözme ve gösterim penceresi, `SendInput`
-16. Sunucu: yayın oturumu, çok noktaya yayın / tek tek yedek seçimi, öğrenci ekranını yeniden kodlamadan aktarma; arayüzde "Ekranımı göster", izle/kontrol; `elabctl show|view`, REST `/api/show`, MCP `show_start/stop`
+16. Sunucu: yayın oturumu, çok noktaya yayın / tek tek yedek seçimi, öğrenci ekranını yeniden kodlamadan aktarma; arayüzde "Yayın" menüsü, izle/kontrol; `elabctl show|view`, REST `/api/show`, MCP `show_start/stop`
 17. Güncelleme akışına güvenlik duvarı kuralı adımı; okulda §13 "Ekran aktarımı → Pilot" ve §7 hedefleri
 18. MSI, Authenticode, diğer 1b özellikleri
 
@@ -727,15 +727,42 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 2. **Bölge sınıflandırma:** ekran 64×64 karolara bölünür; her karonun son 1 sn'deki değişim sıklığı tutulur.
    - **Az değişen karo** (yazı yazma, menü, pencere açma): yalnız değişen karolar **kayıpsız** gönderilir — önceki haliyle fark + zstd. Yazı tam renk ve piksel piksel keskin.
    - **Çok değişen bölge** (video, animasyon, sürükleme, büyük kaydırma): o bölgeyi kapsayan dikdörtgen H.264 ile kodlanır.
-   - **Netleştirme:** H.264 bölgesi 0,5 sn durgun kalınca aynı bölge bir kez kayıpsız karolarla gönderilir.
+   - **Netleştirme:** H.264 bölgesi 0,5 sn durgun kalınca aynı bölge bir kez kayıpsız karolarla gönderilir. *(Uzaktan izlemede kodda, 2026-12-22, okulda denenmedi: tüm ekran için uygulanır; en çok 8 karoluk değişim "sakin" sayılıp kayıpsız gider, fazlası H.264'e döner. 1080p'den büyük öğrenci ekranı alan ortalamasıyla küçültülür, piksel atlanmaz.)*
    - Taşınan dikdörtgen (kaydırma) varsa alıcıya "şu bölgeyi şuraya kopyala" komutu gider; piksel gönderilmez.
 3. **Kopyasız hat:** BGRA → NV12 dönüşümü ekran kartının video işlemcisinde (D3D11 Video Processor); kare `IMFDXGIDeviceManager` ile doğrudan Media Foundation donanımsal H.264 kodlayıcısına verilir. CPU'ya yalnız sıkıştırılmış veri gelir. (Her ekran kartında kopyasız çalıştığı pilotta doğrulanır.)
 4. **Kodlayıcı ayarları:** `CODECAPI_AVLowLatencyMode` açık (kare sırası değişmez, dilim kodlama), B-kare yok, bit hızı üst sınırlı (1080p30 için 6–8 Mbit/sn başlangıç değeri), düzenli IDR yerine **kademeli yenileme** (~1 sn döngü). Kodlayıcı kademeli yenilemeyi desteklemiyorsa 4 sn'de bir IDR.
 5. **İmleç ayrı:** konum ve şekil küçük mesajlarla gider, alıcı kendisi çizer; görüntü kare kaçırsa da fare akıcı kalır.
-6. **Çözünürlük:** akış çözünürlüğü = min(öğretmen ekranı, alıcıların en büyüğü, 1920×1080). 4K / %150 ölçekli ekran ekran kartında 1080p'ye küçültülür (bant ¼'e iner, yazı boyutu doğal kalır). Öğretmen "tüm ekran / bir monitör / tek pencere" seçebilir (tek pencere: Windows.Graphics.Capture); tek pencere paylaşımında yazı öğrencide daha büyük görünür.
+6. **Çözünürlük:** akış çözünürlüğü = min(öğretmen ekranı, alıcıların en büyüğü, 1920×1080). 4K / %150 ölçekli ekran ekran kartında 1080p'ye küçültülür (bant ¼'e iner, yazı boyutu doğal kalır). Öğretmen ana ekranı, bir monitörü veya tek pencereyi seçebilir (aşağıdaki "Yayın kaynağı seçimi").
 7. **Donanımsal kodlayıcı yoksa:** Windows'un yazılımsal H.264 kodlayıcısı, 720p / 15 fps sınırıyla; kayıpsız karo yolu aynen çalışır (yazı yine keskin).
 
+#### Yayın kaynağı seçimi (2026-12-22, kodda; okulda denenmedi)
+Araç çubuğundaki **Yayın** düğmesi üç seçenekli menü açar; yayın sürerken düğme "Durdur" olur.
+
+| Seçenek | Davranış |
+|---|---|
+| Yayınla | Ana ekranı sormadan paylaşır |
+| Uygulamayı göster | Açık pencereler önizlemeyle listelenir, seçilen pencere paylaşılır |
+| Ekranı göster | Tek ekran varsa hemen başlar; birden fazlaysa ekranların o anki görüntüsüyle seçim penceresi açılır |
+
+- **Pencere küçültülürse son görüntü kalır, kapatılırsa yayın durur** (öğretmen kararı). Gizlenen pencere veya çıkarılan ekran ~2 sn sonra kapanmış sayılır ve öğretmene bildirilir.
+- **Sızıntı önlemi (A01/A04):** pencere masaüstünden kırpılmaz, `Windows.Graphics.Capture` ile kendi yüzeyinden okunur; üstüne gelen pencereler gitmez. ELab'ın kendi pencereleri (kayıt/kaldırma kodları) listelenmez. Pencere tanıtıcısı süreç kimliğiyle birlikte doğrulanır; tanıtıcı başka programa geçerse yayınlanmaz.
+- **Sabit çözünürlük:** akış boyutu pencerenin bulunduğu ekrana göre belirlenir (en çok 1920×1080) ve yayın boyunca değişmez. Pencere ortalanır, büyükse küçültülür, **büyütülmez**; kalan yer siyahtır.
+- **Sahte başarı yok:** seçilen kaynaktan 2 sn içinde görüntü alınamazsa yayın başlamaz, nedeni gösterilir.
+- **Gereksinim:** pencere yakalama Windows 10 1903+ ister. Ekran seçiminde bu özellik yoksa GDI yedeği kullanılır.
+- **Bilinen sınır:** uygulamanın ayrı pencerede açılan menü ve iletişim kutuları öğrencide görünmeyebilir. Düşük bant kipi henüz yok.
+
+#### Yayını dondurma (2026-12-22, kodda; okulda denenmedi)
+Öğrenciler sabit bir kareyi görür, öğretmen bilgisayarında işine devam eder.
+
+- **Kullanım:** `Ctrl+Shift+F8` (genel kısayol) dondurur / devam ettirir. Tepsi menüsünde yayın sürerken "Yayını Dondur", donukken "Yayına Devam Et" ve "Yeni Donuk Kare" bulunur. Tepsi menüsünde bunların dışında yalnız "ELab'u Göster" ve "Çıkış" vardır (öğretmen kararı).
+- **Kaynakta dondurulur:** yayın açık kalır, öğretmen PC'si aynı kareyi göndermeyi sürdürür. İstemci değişmez; sonradan bağlanan veya yeniden başlayan PC de donuk kareyi alır.
+- **Tepsi menüsü yayına girmez (A01):** ELab'ın menüsü veya Windows'un gizli simgeler paneli açıkken ve kapandıktan sonraki 0,4 sn boyunca yeni kare gönderilmez. Menüden dondurma ve yeni kare, ikisi de kaybolduktan sonraki ilk temiz kareyi alır.
+- **Sahte başarı yok:** yeni kare 3 sn içinde alınamazsa öğrencilerin önceki kareyi gördüğü bildirilir; kare alınınca ayrıca haber verilir.
+- **Sabit görüntü kayıpsız gider:** H.264 rengi yarı çözünürlükte taşır ve bit bütçesine sığmak zorundadır, bu yüzden küçük yazı okunmaz. Görüntü değişmezse yarım saniye iyileştirici P kareleri, 1. saniyede ise tüm kare zstd karolarla kayıpsız gönderilir; kayıplar için 2. saniyede ve sonra 10 sn'de bir yinelenir. Çok karmaşık alanlar paket sınırı aşılırsa JPEG'e döner. Biçim eski istemcilerle uyumludur. Sonradan bağlanan PC kendi IDR'sini ister. IDR bütçesi 300 kbit'ten 1 Mbit'e (60 FPS'te 1,5 Mbit) çıkarıldı.
+- Donukken kaynak pencere kapanırsa kare kalır, devam edilince yayın durur. Her yeni yayın canlı başlar. Donuk kare yalnız bellektedir; dondurma ve devam audit'e yazılır. REST/MCP yolu yoktur.
+
 #### Ağ
+- **Kodda:** Ayarlar'daki "Otomatik" 1–6 PC'de tek tek UDP, 7+ PC'de çok noktaya yayın kullanır; öğretmen yöntemi ve 30/60 FPS'yi elle seçebilir.
 - **Çok noktaya yayın (birincil):** tek UDP akışı `7445/udp`, tüm öğrenciler aynı paketleri alır; ağ yükü öğrenci sayısından bağımsız.
   - Grup adresi lab'ın CA özetinden türetilir (`239.255.x.y`, yönetimsel kapsam): aynı okuldaki iki laboratuvarın yayını karışmaz.
   - TTL = 1: yayın laboratuvar alt ağından dışarı yönlendirilmez.
@@ -769,7 +796,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 **Kuralın eklenme yolu:** 1b ile yeni kurulan PC'de kurulum ekler. 1a'dan uygulama içi güncellemeyle 1b'ye geçen PC'de kuralı güncelleme akışı (§8.1) ekler: dondurma açıkken eklenen kural overlay'de kalıp yeniden başlatmada silineceği için kural **adım 4'te (dondurma çözülmüşken)** eklenir ve adım 5'teki kontrole "güvenlik duvarı kuralı var mı" denetimi eklenir. Dondurması olmayan PC'de doğrudan eklenir. Servis her açılışta kuralın varlığını denetler; yoksa yayın yedek yola (tek tek TLS) düşer ve kartta "yayın kuralı eksik" bilgisi çıkar.
 
 #### Bağımlılıklar
-`windows-rs` (DXGI, D3D11, Media Foundation), `zstd`, `raptorq`, AES-GCM için rustls'in kullandığı kripto kütüphanesi. Lisanslar `cargo-deny` ile GPL-3.0 uyumluluğu için denetlenir. Windows "N" baskılarında Media Feature Pack yoksa H.264 yoktur: kurulumda denetlenir, yoksa yalnız kayıpsız karo yolu (düşük fps) kullanılır ve kartta uyarı çıkar.
+`windows-rs` (DXGI, D3D11, Media Foundation, Windows.Graphics.Capture), `zstd`, `raptorq`, AES-GCM için rustls'in kullandığı kripto kütüphanesi. Lisanslar `cargo-deny` ile GPL-3.0 uyumluluğu için denetlenir. Windows "N" baskılarında Media Feature Pack yoksa H.264 yoktur: kurulumda denetlenir, yoksa yalnız kayıpsız karo yolu (düşük fps) kullanılır ve kartta uyarı çıkar.
 
 #### Güvenlik (OWASP)
 - Ağdan gelen her paket önce AES-GCM ile doğrulanır; doğrulanmayan paket ayrıştırılmaz.
@@ -778,7 +805,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 - Uzaktan kontrol yalnız öğretmen başlatır, öğrencide kenarda "Öğretmen kontrol ediyor" göstergesi; audit'e yazılır. MCP'den uzaktan kontrol yoktur.
 
 #### Pilot
-Okulda (bu PC'de değil): 15 PC'ye 1080p yayında bant, öğretmen/öğrenci CPU, ekrandan ekrana gecikme ölçülür (aşağıdaki hedefler); YouTube videosu, kod editöründe yazma, belge kaydırma senaryoları; renkli küçük yazının keskinliği gözle kontrol; bir öğrencinin ağ kablosu çekilip takılınca 1 sn içinde görüntüye dönmesi; çok noktaya yayın kapalı ağda tek tek gönderime düşme; 1366×768 ve 1280×1024 öğrenci ekranında sığdırma; kopyasız hattın Intel/AMD/NVIDIA'da çalışması; kademeli yenileme desteği.
+Okulda (bu PC'de değil): 15 PC'ye 1080p yayında bant, öğretmen/öğrenci CPU, ekrandan ekrana gecikme ölçülür (aşağıdaki hedefler); YouTube videosu, kod editöründe yazma, belge kaydırma senaryoları; renkli küçük yazının keskinliği gözle kontrol; bir öğrencinin ağ kablosu çekilip takılınca 1 sn içinde görüntüye dönmesi; çok noktaya yayın kapalı ağda tek tek gönderime düşme; iki ekranlı öğretmen PC'sinde doğru ekranın seçilmesi; paylaşılan pencereyi boyutlandırma, örtme, küçültme ve kapatma; yayını dondurma, donuk kareyi yenileme ve tepsi menüsünün öğrencide görünmemesi; 1366×768 ve 1280×1024 öğrenci ekranında sığdırma; kopyasız hattın Intel/AMD/NVIDIA'da çalışması; kademeli yenileme desteği.
 
 ### Aşama 2 — Dondurma (Deep Freeze alternatifi)
 
