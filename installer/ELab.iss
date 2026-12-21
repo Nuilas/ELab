@@ -39,8 +39,8 @@ WizardStyle=modern
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
 [Types]
-Name: "teacher"; Description: "Öğretmen bilgisayarı (Sunucu + elabctl)"
-Name: "student"; Description: "Öğrenci bilgisayarı (Yalnız elab-client)"
+Name: "teacher"; Description: "Öğretmen Bilgisayarı"
+Name: "student"; Description: "Öğrenci Bilgisayarı"
 
 [Components]
 Name: "teacher"; Description: "Öğretmen Sunucu ve CLI"; Types: teacher
