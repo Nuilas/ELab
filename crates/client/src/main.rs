@@ -25,7 +25,7 @@ struct ClientCli {
 enum ClientCmd {
     /// Öğrenci PC'yi SPAKE2 ile laboratuvara kaydet ve servisi kur
     Install {
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         lab: String,
         #[arg(long)]
         code: String,

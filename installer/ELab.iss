@@ -123,15 +123,15 @@ begin
   EnrollPage := CreateInputQueryPage(
     wpSelectComponents,
     'Öğrenci Bilgisayarı Laboratuvar Kaydı',
-    'Öğretmen bilgisayarındaki Kayıt Modu ekranından aldığınız bilgileri girin.',
-    'Bu adım öğrenci bilgisayarını laboratuvara SPAKE2 ile güvenli biçimde kaydeder ve ELabIstemci servisini başlatır. Sessiz kurulum için /TYPE=student /COMPONENTS=student /LAB=, /CODE= ve isteğe bağlı /SERVER= parametrelerini kullanabilirsiniz.'
+    'Öğretmen bilgisayarındaki Kayıt Modu ekranından aldığınız 6 haneli kodu girin.',
+    'Laboratuvar adı ve IP boş bırakılırsa ağda Kayıt Modu açık olan öğretmen bilgisayarı otomatik bulunur. Sessiz kurulum: /TYPE=student /COMPONENTS=student /CODE=... (isteğe bağlı /LAB= /SERVER=).'
   );
-  EnrollPage.Add('Laboratuvar adı (ör. BT Lab 1):', False);
   EnrollPage.Add('6 haneli kayıt kodu:', False);
-  EnrollPage.Add('Öğretmen PC IP adresi (isteğe bağlı — boş bırakılırsa UDP keşif kullanılır):', False);
+  EnrollPage.Add('Laboratuvar adı (isteğe bağlı — boş bırakılırsa otomatik bulunur):', False);
+  EnrollPage.Add('Öğretmen PC IP adresi (isteğe bağlı — boş bırakılırsa otomatik bulunur):', False);
 
-  EnrollPage.Values[0] := ExpandConstant('{param:LAB|BT Lab 1}');
-  EnrollPage.Values[1] := ExpandConstant('{param:CODE|}');
+  EnrollPage.Values[0] := ExpandConstant('{param:CODE|}');
+  EnrollPage.Values[1] := ExpandConstant('{param:LAB|}');
   EnrollPage.Values[2] := ExpandConstant('{param:SERVER|}');
 end;
 
@@ -147,7 +147,7 @@ begin
   if PageID = EnrollPage.ID then begin
     if not WizardIsComponentSelected('student') then
       Result := True
-    else if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[1]) = '') then
+    else if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[0]) = '') then
       Result := True;
   end;
 end;
@@ -169,10 +169,10 @@ var
 begin
   Result := True;
   if (CurPageID = EnrollPage.ID) and WizardIsComponentSelected('student') then begin
-    if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[1]) = '') then
+    if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[0]) = '') then
       Exit;
-    if (Trim(EnrollPage.Values[0]) = '') or (Trim(EnrollPage.Values[1]) = '') then begin
-      SuppressibleMsgBox('Öğrenci kurulumu için laboratuvar adı ve 6 haneli kayıt kodu gereklidir.', mbError, MB_OK, IDOK);
+    if Trim(EnrollPage.Values[0]) = '' then begin
+      SuppressibleMsgBox('Öğrenci kurulumu için 6 haneli kayıt kodu gereklidir.', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -191,25 +191,27 @@ end;
 
 function HasStudentEnrollParams(): Boolean;
 begin
-  Result := (Trim(EnrollPage.Values[0]) <> '') and (Trim(EnrollPage.Values[1]) <> '');
+  Result := Trim(EnrollPage.Values[0]) <> '';
 end;
 
 function GetStudentInstallArgs(Param: String): String;
 var
-  Lab, Code, Server: String;
+  Code, Lab, Server: String;
 begin
-  Lab := Trim(EnrollPage.Values[0]);
-  Code := Trim(EnrollPage.Values[1]);
+  Code := Trim(EnrollPage.Values[0]);
+  Lab := Trim(EnrollPage.Values[1]);
   Server := Trim(EnrollPage.Values[2]);
-  StringChangeEx(Lab, '"', '', True);
-  while (Length(Lab) > 0) and (Lab[Length(Lab)] = '\') do
-    Delete(Lab, Length(Lab), 1);
   StringChangeEx(Code, '"', '', True);
   StringChangeEx(Code, '\', '', True);
   StringChangeEx(Code, ' ', '', True);
+  StringChangeEx(Lab, '"', '', True);
+  while (Length(Lab) > 0) and (Lab[Length(Lab)] = '\') do
+    Delete(Lab, Length(Lab), 1);
   StringChangeEx(Server, '"', '', True);
   StringChangeEx(Server, '\', '', True);
-  Result := 'install --lab "' + Lab + '" --code "' + Code + '"';
+  Result := 'install --code "' + Code + '"';
+  if Lab <> '' then
+    Result := Result + ' --lab "' + Lab + '"';
   if Server <> '' then
     Result := Result + ' --server "' + Server + '"';
 end;

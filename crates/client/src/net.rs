@@ -238,23 +238,79 @@ pub async fn enroll_and_save(
     code: &str,
     explicit_server: Option<&str>,
 ) -> Result<ClientConfig, String> {
-    let target_addr: SocketAddr = if let Some(s) = explicit_server {
-        if s.contains(':') {
+    let trimmed_lab = lab_name.trim();
+    let (target_addr, resolved_lab): (SocketAddr, String) = if let Some(s) = explicit_server {
+        let addr: SocketAddr = if s.contains(':') {
             s.parse().map_err(|e| format!("geçersiz sunucu adresi: {e}"))?
         } else {
             format!("{s}:{PORT_TLS_TCP}")
                 .parse()
                 .map_err(|e| format!("geçersiz sunucu IP: {e}"))?
-        }
+        };
+        let lab = if !trimmed_lab.is_empty() {
+            trimmed_lab.to_owned()
+        } else {
+            // Try a quick UDP discovery to learn the server's lab name when only IP was given.
+            discover_servers(DiscoverQuery::EnrollOpen, Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|found| {
+                    found
+                        .into_iter()
+                        .find(|(peer, r)| peer.ip() == addr.ip() && !r.lab_name.trim().is_empty())
+                        .map(|(_, r)| r.lab_name)
+                })
+                .unwrap_or_else(|| "BT Lab 1".to_owned())
+        };
+        (addr, lab)
     } else {
         let found = discover_servers(DiscoverQuery::EnrollOpen, Duration::from_secs(3))
             .await
             .map_err(|e| format!("UDP keşif hatası: {e}"))?;
-        let (peer, rep) = found
+        let open: Vec<(SocketAddr, elab_proto::messages::DiscoverReply)> = found
             .into_iter()
-            .find(|(_, r)| r.enroll_open && r.lab_name.eq_ignore_ascii_case(lab_name))
-            .ok_or_else(|| format!("'{lab_name}' laboratuvarı ağda açık kayıt modunda bulunamadı"))?;
-        SocketAddr::new(peer.ip(), rep.tls_port)
+            .filter(|(_, r)| r.enroll_open)
+            .collect();
+        if trimmed_lab.is_empty() {
+            // Deduplicate by (ip, lab_name) in case multiple NICs answered for the same server.
+            let mut uniq: Vec<(SocketAddr, elab_proto::messages::DiscoverReply)> = Vec::new();
+            for (peer, rep) in open {
+                if !uniq
+                    .iter()
+                    .any(|(p, r)| p.ip() == peer.ip() && r.lab_name.eq_ignore_ascii_case(&rep.lab_name))
+                {
+                    uniq.push((peer, rep));
+                }
+            }
+            match uniq.len() {
+                0 => {
+                    return Err(
+                        "Ağda kayıt modu açık bir ELab sunucusu bulunamadı (UDP 7444). Öğretmen PC'de Kayıt Modunu açın veya IP adresini girin."
+                            .into(),
+                    );
+                }
+                1 => {
+                    let (peer, rep) = uniq.remove(0);
+                    (SocketAddr::new(peer.ip(), rep.tls_port), rep.lab_name)
+                }
+                _ => {
+                    let names: Vec<String> = uniq
+                        .iter()
+                        .map(|(p, r)| format!("{} ({})", r.lab_name, p.ip()))
+                        .collect();
+                    return Err(format!(
+                        "Birden fazla açık laboratuvar bulundu: {}. Lütfen laboratuvar adını yazın.",
+                        names.join(", ")
+                    ));
+                }
+            }
+        } else {
+            let (peer, rep) = open
+                .into_iter()
+                .find(|(_, r)| r.lab_name.eq_ignore_ascii_case(trimmed_lab))
+                .ok_or_else(|| format!("'{trimmed_lab}' laboratuvarı ağda açık kayıt modunda bulunamadı"))?;
+            (SocketAddr::new(peer.ip(), rep.tls_port), rep.lab_name)
+        }
     };
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "OGRENCI-PC".into());
@@ -265,7 +321,7 @@ pub async fn enroll_and_save(
 
     let creds = tokio::time::timeout(
         Duration::from_secs(60),
-        enroll_over_stream(tcp, "localhost", lab_name, code, &hostname),
+        enroll_over_stream(tcp, "localhost", &resolved_lab, code, &hostname),
     )
     .await
     .map_err(|_| "kayıt zaman aşımına uğradı".to_owned())??;
@@ -274,8 +330,8 @@ pub async fn enroll_and_save(
         .map_err(|e| format!("sertifikalar kaydedilemedi: {e}"))?;
 
     let cfg = ClientConfig {
-        lab_name: lab_name.to_owned(),
-        room: lab_name.to_owned(),
+        lab_name: resolved_lab.clone(),
+        room: resolved_lab,
         host_id: creds.host_id,
         ca_sha256: creds.ca_sha256,
         serial_hex: creds.serial_hex,
