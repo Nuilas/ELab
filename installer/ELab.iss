@@ -5,7 +5,7 @@
 #define MyAppName "ELab"
 #ifndef MyAppVersion
   ; Varsayılan; release.yml `ISCC /DMyAppVersion=<etiket sürümü>` ile ezer.
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1-beta.1"
 #endif
 #ifndef MyAppNumVersion
   ; Dosya sürüm bilgisi yalnız sayısal olabilir; beta etiketinde (0.3.0-beta.1) "0.3.0" geçirilir.
