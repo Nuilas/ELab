@@ -65,6 +65,22 @@ pub struct UpdaterResponse {
     pub status: UpdaterStatus,
 }
 
+/// What a caller needs on the pipe: `FILE_GENERIC_READ | FILE_GENERIC_WRITE` *without*
+/// `FILE_CREATE_PIPE_INSTANCE` (0x4), which plain `GENERIC_WRITE` includes. The service grants
+/// interactive users exactly this mask, so no user process can pose as the updater.
+pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_019B;
+
+fn open_pipe() -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.access_mode(PIPE_CLIENT_ACCESS);
+    }
+    opts.open(PIPE_NAME)
+}
+
 /// Sends one request to the updater service and returns its answer. Plain file I/O on the
 /// pipe (no unsafe); retries briefly while the single pipe instance is busy.
 pub fn call(req: &UpdaterRequest) -> Result<UpdaterResponse, String> {
@@ -73,7 +89,7 @@ pub fn call(req: &UpdaterRequest) -> Result<UpdaterResponse, String> {
     line.push('\n');
     let mut last_err = String::new();
     for _ in 0..10 {
-        match std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+        match open_pipe() {
             Ok(mut f) => {
                 f.write_all(line.as_bytes()).map_err(|e| format!("güncelleyiciye yazılamadı: {e}"))?;
                 f.flush().map_err(|e| format!("güncelleyiciye yazılamadı: {e}"))?;

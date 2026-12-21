@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use elab_update::github::{
     Channel, MAX_RELEASES_JSON_BYTES, RELEASES_API_URL, parse_releases, select_release,
 };
 use elab_update::ipc::{
-    MAX_LINE_BYTES, PIPE_NAME, SERVICE_NAME, UpdaterRequest, UpdaterResponse, UpdaterState,
+    MAX_LINE_BYTES, PIPE_CLIENT_ACCESS, PIPE_NAME, SERVICE_NAME, UpdaterRequest, UpdaterResponse, UpdaterState,
     UpdaterStatus,
 };
 use windows::Win32::Foundation::{
@@ -35,10 +35,10 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
@@ -60,8 +60,15 @@ const RUNNING: &str = env!("CARGO_PKG_VERSION");
 /// `CREATE_NO_WINDOW | DETACHED_PROCESS`-style flags for helper processes (no console flash).
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// SYSTEM and Administrators: full; interactive users (the teacher): read/write only, so they
-/// can send the fixed commands but never create pipe instances or change the DACL.
-const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// can send the fixed commands but never create pipe instances or change the DACL. `GW` would
+/// include `FILE_CREATE_PIPE_INSTANCE`, hence the explicit mask.
+fn pipe_sddl() -> String {
+    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{PIPE_CLIENT_ACCESS:#x};;;IU)")
+}
+/// A connected client must send its line, and later pick up the answer, within this time;
+/// otherwise four idle connections would occupy every pipe instance (OWASP A04).
+const PIPE_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_POLL: Duration = Duration::from_millis(20);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -511,7 +518,7 @@ fn handle_request(shared: &Arc<Shared>, req: UpdaterRequest) -> UpdaterResponse 
 // ---------------------------------------------------------------------------------------
 
 unsafe fn create_pipe(first: bool) -> HANDLE {
-    let sddl = wide(PIPE_SDDL);
+    let sddl = wide(&pipe_sddl());
     let name = wide(PIPE_NAME);
     let mut psd = PSECURITY_DESCRIPTOR::default();
     let ok = unsafe {
@@ -544,24 +551,52 @@ unsafe fn create_pipe(first: bool) -> HANDLE {
     h
 }
 
+/// Bytes waiting in the pipe; `None` once the client has closed its end.
+fn pipe_available(h: HANDLE) -> Option<usize> {
+    let mut avail = 0u32;
+    // SAFETY: `h` is a connected pipe instance owned by the caller.
+    unsafe { PeekNamedPipe(h, None, 0, None, Some(&mut avail), None) }.ok()?;
+    Some(avail as usize)
+}
+
+/// Reads one request line; `None` on disconnect, timeout or oversize.
+fn read_request_line(mut file: &std::fs::File, h: HANDLE) -> Option<String> {
+    let deadline = Instant::now() + PIPE_CLIENT_TIMEOUT;
+    let mut line: Vec<u8> = Vec::new();
+    while Instant::now() < deadline && line.len() < MAX_LINE_BYTES {
+        let n = pipe_available(h)?.min(MAX_LINE_BYTES - line.len());
+        if n == 0 {
+            std::thread::sleep(PIPE_POLL);
+            continue;
+        }
+        let start = line.len();
+        line.resize(start + n, 0);
+        file.read_exact(&mut line[start..]).ok()?;
+        if let Some(end) = line[start..].iter().position(|b| *b == b'\n') {
+            line.truncate(start + end);
+            return String::from_utf8(line).ok();
+        }
+    }
+    None
+}
+
 fn serve_client(shared: &Arc<Shared>, h: HANDLE) {
     // SAFETY: `h` is a connected pipe instance we own; the File closes it on drop.
     let file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
-    let mut reader = BufReader::new((&file).take(MAX_LINE_BYTES as u64));
-    let mut line = String::new();
-    let resp = match reader.read_line(&mut line) {
-        Ok(_) => match serde_json::from_str::<UpdaterRequest>(line.trim()) {
-            Ok(req) => handle_request(shared, req),
-            Err(_) => UpdaterResponse { ok: false, message: "bilinmeyen komut".into(), status: shared.snapshot() },
-        },
-        Err(_) => return,
+    let Some(line) = read_request_line(&file, h) else { return };
+    let resp = match serde_json::from_str::<UpdaterRequest>(line.trim()) {
+        Ok(req) => handle_request(shared, req),
+        Err(_) => UpdaterResponse { ok: false, message: "bilinmeyen komut".into(), status: shared.snapshot() },
     };
     let Ok(mut out) = serde_json::to_vec(&resp) else { return };
     out.push(b'\n');
     let mut w = &file;
     if w.write_all(&out).is_ok() {
-        unsafe {
-            let _ = FlushFileBuffers(h);
+        // The answer fits the pipe buffer. Wait (bounded, unlike FlushFileBuffers) until the
+        // client has read it and hung up.
+        let deadline = Instant::now() + PIPE_CLIENT_TIMEOUT;
+        while Instant::now() < deadline && pipe_available(h).is_some() {
+            std::thread::sleep(PIPE_POLL);
         }
     }
 }
@@ -588,8 +623,7 @@ fn pipe_server(shared: Arc<Shared>) {
             }
             continue;
         }
-        // One thread per connection (max 4 instances): a client that connects and never
-        // writes cannot block the others.
+        // One thread per connection (max 4 instances), each bounded by PIPE_CLIENT_TIMEOUT.
         let s = shared.clone();
         let raw = h.0 as isize;
         std::thread::spawn(move || serve_client(&s, HANDLE(raw as *mut _)));
