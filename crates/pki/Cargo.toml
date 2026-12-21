@@ -20,4 +20,3 @@ serde.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
