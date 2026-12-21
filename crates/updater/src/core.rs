@@ -15,7 +15,7 @@ pub const FIRST_CHECK_DELAY_SECS: u64 = 30 * 60;
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// "Şimdi kontrol et" is throttled (unauthenticated GitHub API: 60 requests/hour per IP,
 /// shared by every PC behind the school NAT).
-pub const MIN_MANUAL_CHECK_GAP_SECS: i64 = 60;
+pub const MIN_MANUAL_CHECK_GAP_SECS: i64 = 10;
 
 /// Staging directory: `C:\Program Files\ELab\guncelleme\`. It lives under Program Files on
 /// purpose: standard users cannot write there, so nobody can swap the verified Setup.exe

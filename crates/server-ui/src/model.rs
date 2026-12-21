@@ -1339,8 +1339,14 @@ impl AppState {
 
     pub fn check_updates_now(&mut self) {
         if let Some(b) = &self.bridge {
+            if self.updater_error.is_none()
+                && let Some(u) = &mut self.updater
+                && matches!(u.state, elab_update::ipc::UpdaterState::Idle | elab_update::ipc::UpdaterState::Error)
+            {
+                u.state = elab_update::ipc::UpdaterState::Checking;
+                u.last_error.clear();
+            }
             b.send(UiCommand::CheckUpdates);
-            self.status_banner = Some("GitHub'da yeni sürüm aranıyor...".into());
         }
     }
 

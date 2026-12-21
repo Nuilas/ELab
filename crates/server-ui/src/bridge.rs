@@ -192,9 +192,18 @@ pub fn spawn_system_tray(handle: AppHandle<AppState>, bridge: LiveBridge) -> Opt
     .ok()
 }
 
-async fn poll_updater(handle: &AppHandle<AppState>) {
+async fn poll_updater(handle: &AppHandle<AppState>) -> bool {
     let r = elab_server_core::rest::updater_call(elab_update::ipc::UpdaterRequest::Status).await;
+    let busy = matches!(
+        r.as_ref().map(|resp| resp.status.state),
+        Ok(
+            elab_update::ipc::UpdaterState::Checking
+                | elab_update::ipc::UpdaterState::Downloading
+                | elab_update::ipc::UpdaterState::Installing
+        )
+    );
     apply_updater_reply(handle, r, false);
+    busy
 }
 
 /// Stores the updater answer in the UI; `announce` also shows its message as a toast.
@@ -424,6 +433,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut synced_initial_online = false;
             let mut rss_tick: u8 = 0;
             let mut updater_tick: u32 = 0;
+            let mut updater_fast_ticks: u8 = 0;
             let toast_timers: Arc<
                 std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
             > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -433,8 +443,14 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     biased;
                     maybe_cmd = rx.recv() => {
                         let Some(cmd) = maybe_cmd else { break };
+                        if matches!(cmd, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
+                            updater_fast_ticks = 20;
+                        }
                         apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, cmd).await;
                         while let Ok(more) = rx.try_recv() {
+                            if matches!(more, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
+                                updater_fast_ticks = 20;
+                            }
                             apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, more).await;
                         }
                         continue;
@@ -442,10 +458,15 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     _ = tick.tick() => {}
                 }
 
-                // Updater service status every ~10 s (first poll right away); a REST
-                // `POST /api/update/restart` is picked up here as well.
-                if updater_tick.is_multiple_of(20) {
-                    poll_updater(&handle).await;
+                // Poll updater at 2 Hz while a check/download/install is active (and for ~10 s
+                // after a manual check or channel switch), dropping back to every ~10 s when idle.
+                if updater_fast_ticks > 0 || updater_tick.is_multiple_of(20) {
+                    let busy = poll_updater(&handle).await;
+                    if busy {
+                        updater_fast_ticks = updater_fast_ticks.max(4);
+                    } else {
+                        updater_fast_ticks = updater_fast_ticks.saturating_sub(1);
+                    }
                 }
                 updater_tick = updater_tick.wrapping_add(1);
                 if std::mem::take(&mut sessions.lock().await.restart_for_update) {

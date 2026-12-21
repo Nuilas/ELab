@@ -456,14 +456,17 @@ fn handle_request(shared: &Arc<Shared>, req: UpdaterRequest) -> UpdaterResponse 
     let (ok, message) = match req {
         UpdaterRequest::Status => (true, String::new()),
         UpdaterRequest::Check => {
-            let st = shared.snapshot();
-            let busy = matches!(st.state, UpdaterState::Checking | UpdaterState::Downloading | UpdaterState::Installing);
+            let mut g = shared.lock();
+            let busy = matches!(g.status.state, UpdaterState::Checking | UpdaterState::Downloading | UpdaterState::Installing);
             if busy {
                 (true, "Kontrol zaten sürüyor.".to_owned())
-            } else if st.state != UpdaterState::Error && now_unix() - st.last_check_unix < MIN_MANUAL_CHECK_GAP_SECS {
+            } else if g.status.state != UpdaterState::Error && now_unix() - g.status.last_check_unix < MIN_MANUAL_CHECK_GAP_SECS {
                 (true, "Az önce kontrol edildi.".to_owned())
             } else {
-                shared.lock().check_requested = true;
+                g.status.state = UpdaterState::Checking;
+                g.status.last_error.clear();
+                g.check_requested = true;
+                drop(g);
                 shared.wake.notify_all();
                 (true, "GitHub'da yeni sürüm aranıyor.".to_owned())
             }
