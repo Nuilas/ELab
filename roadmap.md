@@ -92,7 +92,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 
 #### 0b. Geliştirme PC'sinde Rune Windows Spike
 - [x] Kök `Cargo.toml` iskeletini kur: `resolver = "3"`, `anomalyco/rune` tam commit `rev` sabitleme ve `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) eşlemesi.
-- [x] `deny.toml` (`allow-git = ["https://github.com/anomalyco/rune"]`, GPLv3 uyumlu lisans izin listesi) ve CI için `check_rune_pins.py` doğrulama adımını ekle.
+- [x] `deny.toml` (`allow-git = ["https://github.com/anomalyco/rune"]`, GPLv3 uyumlu lisans izin listesi) ve CI'da Rune `rev` eşleşme denetimi (`ci.yml` içindeki adım).
 - [x] `server-ui` derleme profilinde `lto = "thin"`, `client`/`elabctl` için `lto = "fat"` yapılandır.
 - [ ] Aşağıdaki 5 teknik riski spike ile doğrula:
   1. **Sistem tepsisi + pencere gizleme:** Rune dahili `tray/` modülüyle ana pencere kapatıldığında uygulamanın çıkmadan tepside yaşaması ve tepsiden/arka plan `tokio` kanalından pencerenin yeniden uyandırılması.
@@ -147,8 +147,8 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - WoL denetimi (`--fix-wol` opsiyonel), tek kullanımlık imzalı kaldırma kodu (10 dk) ve uzaktan kaldırma.
 
 #### 4. Güncelleme Altyapısı (`crates/update` — `#![forbid(unsafe_code)]`)
-- [x] `minisign` (Ed25519) imza doğrulaması (gömülü `keys/elab.pub`), sürüm geri düşürme reddi.
-- [x] Sunucu: açılıştan 30 dk sonra GitHub Releases kontrolü, tek tık sessiz Inno Setup güncellemesi, "Dosyadan güncelle" desteği.
+- [x] Ed25519 imzalı `.epkg` doğrulaması (derlemede gömülen açık anahtar; `minisign` biçimi kullanılmaz), sürüm geri düşürme reddi.
+- [x] Sunucu: açılıştan 30 dk sonra GitHub Releases kontrolü, tek tık sessiz Inno Setup güncellemesi ("Dosyadan güncelle" 2026-12-20 kararıyla kaldırıldı, plan §0).
 - [x] İstemci güncelleme durum makinesi (`update.json`):
   - UWF kapalı PC'lerde doğrudan `C:\Program Files\ELab\` içinde `elab-client update-apply` + 2 dk sağlık kontrolü + geri alma.
   - UWF açık PC'lerde (Aşama 2 ile devreye girer) geçici `Winlogon\Shell` (`elab-client.exe ui --updating` → işlem/hata/zaman aşımında `explorer.exe` geri yükleme garantili) + UWF kapat → güncelle → doğrula → UWF aç + WoL ile açılanları sonunda kapat.
@@ -156,7 +156,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 #### 5. CLI & MCP (`crates/elabctl`)
 - [x] `clap` alt komutları: `hosts`, `lock`, `unlock`, `message`, `layout`, `screenshot`, `power`, `wake`, `bench`, `revoke`, `uninstall`, `uninstall-code`, `info`, `enroll`, `backup`, `update`, `mcp`.
 - [x] `--json`, `--dry-run`, sabit çıkış kodları (`0/1/2/3/4`), `X-Lab-Actor` başlığı.
-- [x] `elabctl mcp` (`rmcp`, stdio): dar yetkili `mcp.token`, KVKK gereği `screenshot` varsayılan kapalı.
+- [x] `elabctl mcp` (stdio üzerinde kendi küçük JSON-RPC katmanımız; `rmcp` kullanılmıyor): dar yetkili `mcp.token`, KVKK gereği `screenshot` varsayılan kapalı.
 
 #### 6. Pro Rune Sunucu Arayüzü (`crates/server-ui`)
 - [x] `rune_kit::shell` kabuğu: daraltılabilir `Sidebar`, bağlamsal 4 gruplu `Toolbar`, katlanabilir sağ ayrıntı çekmecesi, alt durum çubuğu (`SegmentedControl` + küçük resim `Slider` + `procwatch` RAM).
@@ -166,7 +166,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [x] `rune-headless` altın PNG ve erişilebilirlik ağacı test paketi.
 
 #### 7. Paketleme & CI (`.github/workflows/`)
-- [x] `ci.yml`: `cargo test`, `clippy`, `cargo deny`, `cargo audit`, `check_rune_pins.py`, `rune-headless` testleri.
+- [x] `ci.yml`: `cargo test`, `clippy`, `cargo deny` (açıklar, lisanslar, kaynaklar; `cargo audit` ile aynı RustSec verisi), Rune `rev` denetimi, `rune-headless` testleri.
 - [x] `release.yml`: korumalı `release` ortamında `windows-latest` derleme, `ELab-Setup.exe` (Inno Setup: Öğretmen / Öğrenci seçimi, Win11 24H2+ & Win10 22H2 denetimi, sessiz parametreler), imzalı istemci paketi, `SHA256SUMS`, GitHub artifact attestation.
 
 **Aşama 1a Pilot & Kabul Ölçütleri (Okulda 3 PC → 15 PC):**
@@ -210,7 +210,9 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 **Amaç:** Metinde piksel keskinliği + videoda akıcı 30 fps; öğrenci sayısından bağımsız ağ yükü.
 
 #### İş Paketleri
-- [x] `crates/stream` (`#![forbid(unsafe_code)]` + `cargo fuzz`): yayın paket başlığı, 64×64 karo ve ayrı imleç mesajları, AES-256-GCM (yayın başına mTLS üzerinden taze anahtar, replay korumalı nonce), RaptorQ FEC (%5–20 dinamik yedek), kare içi pacing.
+- [x] `crates/stream` (`#![forbid(unsafe_code)]`): yayın paket başlığı, 64×64 karo ve ayrı imleç mesajları, AES-256-GCM (yayın başına mTLS üzerinden taze anahtar, replay korumalı nonce), kare içi pacing.
+- [ ] `crates/stream`: RaptorQ FEC (%5–20 dinamik yedek) — henüz yazılmadı.
+- [ ] `crates/stream`: paket/karo/imleç ayrıştırıcıları için `cargo fuzz` hedefleri.
 - [x] `crates/client/src/screen/`:
   - DXGI Desktop Duplication yakalama (değişen/taşınan dikdörtgenler; `DXGI_ERROR_ACCESS_LOST` toparlama).
   - Bölge sınıflandırma: az değişen karolar fark + `zstd` kayıpsız; çok değişen bölgeler kopyasız D3D11 Video Processor (BGRA→NV12) + `IMFDXGIDeviceManager` Media Foundation donanımsal H.264 (`CODECAPI_AVLowLatencyMode`, B-kare yok, kademeli yenileme/GDR; 0,5 sn durgunlukta kayıpsız netleştirme).
@@ -261,7 +263,9 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 
 #### İş Paketleri
 - [x] `crates/proto` + `crates/stream`:
-  - `fx_put`, `fx_get`, `fx_manifest`, `fx_data`, `fx_result`, `fx_list`, `fx_listing`, `fx_op` (+ `cargo fuzz`).
+  - `fx_put`, `fx_get`, `fx_manifest`, `fx_data`, `fx_result`, `fx_list`, `fx_listing`, `fx_op`. 16 KiB başlığa sığmayan dosya ve site listeleri çerçeve gövdesinde taşınır.
+- [ ] Aşama 4'ten kalanlar (henüz yazılmadı):
+  - `fx_*` ayrıştırıcıları için `cargo fuzz` hedefleri.
   - **Blok bazlı güvenilir çok noktaya dosya gönderimi** (≥ 3 PC ve > 5 MB): 1–4 MB RaptorQ kaynak blokları, AES-256-GCM, blok bitmap NACK tamamlama (TLS), en yavaş PC diskine göre backpressure/pacing.
 - [x] `crates/client/src/files/`:
   - Yerel profil kısaltmaları (`Masaüstü`, `Belgeler`, `İndirilenler`) `WTSQueryUserToken` + `SHGetKnownFolderPath` ile çözülür (**OneDrive kapsam dışı**).
@@ -302,6 +306,6 @@ Her aşama kapanmadan önce şu kontrollerin tamamı yeşil olmalıdır:
 | **A03 Enjeksiyon** | İstemci metinleri kontrol karakterlerinden temizlenir, Rune `text(...)` ile işlenir (Markdown kapalı); `_liste.csv` `=+-@` kaçışlı; `hosts` yalnız doğrulanmış alan adı → `0.0.0.0`/`::` | 1a, 3, 4 |
 | **A04 Güvensiz Tasarım** | `Winlogon\Shell` güncelleme güvenlik ağı (elektrik kesintisinde `explorer.exe` geri yükleme); WFP sabit GUID temizliği; toplama disk kotası + 4 PC eşzamanlılık sınırı | 1a, 3, 4 |
 | **A05 Yanlış Yapılandırma** | REST yalnız `127.0.0.1:7080` + `Host` denetimi; `LimitBlankPasswordUse=1`; öğrenci PC'de yalnız 1b'de `7445/udp` (yerel alt ağ + AES-GCM) | 1a, 1b |
-| **A06 Bileşenler** | `cargo audit`, `cargo deny` (`allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, `check_rune_pins.py` ile `[patch.crates-io]` uyumu | 0b ve tüm aşamalar |
-| **A08 Bütünlük** | `minisign` Ed25519 güncelleme doğrulaması, sürüm geri düşürme reddi, `SHA256SUMS` + GitHub attestation, alınan dosyalarda `Zone.Identifier` ADS + SHA-256 | 1a, 4 |
+| **A06 Bileşenler** | `cargo deny` (RustSec açıkları dahil; `allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, CI'daki Rune `rev` denetimi ile `[patch.crates-io]` uyumu | 0b ve tüm aşamalar |
+| **A08 Bütünlük** | Ed25519 (`.epkg`) güncelleme doğrulaması, sürüm geri düşürme reddi, `SHA256SUMS` + GitHub attestation, alınan dosyalarda `Zone.Identifier` ADS + SHA-256 | 1a, 4 |
 | **A09 Loglama** | Tüm eylemler (`app`/`elabctl`/`mcp`), acil panel denemeleri, kurcalama olayları `audit.log`'a JSON satırı olarak yazılır (dönemlik saklama) | 1a ve sonrası |

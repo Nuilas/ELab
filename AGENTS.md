@@ -59,7 +59,7 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 | `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
 | `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `capture` (GDI yakalama), `remote_viewer` (ayrı izleme/kontrol penceresi), `icons` |
 | `crates/elabctl` | CLI ve `elabctl mcp` |
-| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (servis/pipe/yardımcı, unsafe Win32), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
+| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
 | `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu; `src/bin/epkg.rs` imzalama aracı |
 | `crates/updater` | `elab-updater.exe`: öğretmen PC güncelleyici servisi `ELabGuncelleyici` (GitHub yoklama, kurulum) |
 | `crates/stream` | Ekran akışı paketleri (AES-256-GCM, tekrar penceresi) |
