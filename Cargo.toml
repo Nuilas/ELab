@@ -103,3 +103,11 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952
 lto = "thin"
 panic = "abort"
 strip = true
+
+# Hızlı yerel test derlemesi (`cargo build --profile dev-release -p elab-server-ui`):
+# thin-LTO olmadan ~15-25 sn'de derler; gerçek yayınlar `[profile.release]` kullanmaya devam eder.
+[profile.dev-release]
+inherits = "release"
+lto = false
+incremental = true
+strip = false
