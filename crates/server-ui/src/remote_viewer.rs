@@ -40,6 +40,16 @@ pub fn letterbox_rect(
     }
 }
 
+/// Client size for a new viewer window: the remote screen pixel for pixel, or as large as
+/// `(max_w, max_h)` allows with the same aspect ratio. A smaller window makes text unreadable.
+pub fn initial_client_size(src_w: i32, src_h: i32, max_w: i32, max_h: i32) -> (i32, i32) {
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h);
+    }
+    let (_, _, w, h) = letterbox_rect(src_w, src_h, 0, 0, max_w, max_h);
+    (w, h)
+}
+
 /// Maps a viewer client-area point `(px, py)` inside the letterboxed image rect `(rx, ry, rw, rh)`
 /// to the `0..=65535` absolute coordinate space required by `RemoteInputMsg` / `SendInput`.
 /// Returns `None` if the point lies on the toolbar or black letterbox bars.
@@ -279,10 +289,11 @@ mod win_impl {
         DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE,
         FillRect, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
-        SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+        SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
@@ -296,7 +307,8 @@ mod win_impl {
         WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
         WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
-        WS_CLIPCHILDREN, WS_DISABLED, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        WS_CLIPCHILDREN, WS_DISABLED, WS_OVERLAPPEDWINDOW, WS_VISIBLE, IsZoomed, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetWindowPos,
     };
     use windows::core::{Interface, PCWSTR};
 
@@ -703,6 +715,8 @@ mod win_impl {
                 let src_rc = RECT { left: 0, top: 0, right: sw as i32, bottom: sh as i32 };
                 let (lx, ly, lw, lh) = letterbox;
                 let dst_rc = RECT { left: lx, top: ly, right: lx + lw, bottom: ly + lh };
+                // Driver "enhancements" (noise reduction, edge filters) smear text.
+                self.video_context.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
                 self.video_context.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rc));
                 self.video_context.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rc));
                 self.video_context.VideoProcessorSetOutputTargetRect(
@@ -748,6 +762,8 @@ mod win_impl {
         d3d_disabled: bool,
         ui_font: HFONT,
         last_title: String,
+        /// The window was fitted to the remote screen; later sizes are the teacher's choice.
+        fitted: bool,
         last_move_sent: Instant,
         last_control_label: bool,
         stopped_notified: bool,
@@ -781,6 +797,49 @@ mod win_impl {
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Grows the viewer to the remote screen's size inside the monitor's work area. Must be called
+    /// without a live `WindowContext` borrow: `WM_SIZE` arrives before `SetWindowPos` returns.
+    unsafe fn fit_window_to_remote(hwnd: HWND, src_w: u16, src_h: u16) {
+        unsafe {
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                return;
+            }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                return;
+            }
+            let mut frame = RECT::default();
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            if AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, Default::default(), dpi)
+                .is_err()
+            {
+                return;
+            }
+            let (frame_w, frame_h) = (frame.right - frame.left, frame.bottom - frame.top);
+            let work = mi.rcWork;
+            let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+            let (cw, ch) = super::initial_client_size(
+                i32::from(src_w),
+                i32::from(src_h),
+                (work_w - frame_w).max(320),
+                (work_h - frame_h).max(240),
+            );
+            let (w, h) = (cw + frame_w, ch + frame_h);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                work.left + (work_w - w) / 2,
+                work.top + (work_h - h) / 2,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn canvas_rect(hwnd: HWND, src_w: u16, src_h: u16) -> (i32, i32, i32, i32) {
@@ -879,7 +938,7 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_REFRESH_ID => {
-                let (should_close, dirty, bring_to_front, release_cap, title_update) = {
+                let (should_close, dirty, bring_to_front, release_cap, title_update, fit) = {
                     let ctx = unsafe { &mut *ptr };
                     let (should_close, dirty, control, bring_to_front, width, height, stalled) = ctx
                         .shared
@@ -893,7 +952,7 @@ mod win_impl {
                         })
                         .unwrap_or((true, false, false, false, 0, 0, false));
                     if should_close {
-                        (true, false, false, false, None)
+                        (true, false, false, false, None, None)
                     } else {
                         let mut release_cap = false;
                         if control != ctx.last_control_label {
@@ -909,7 +968,9 @@ mod win_impl {
                         } else {
                             None
                         };
-                        (false, dirty, bring_to_front, release_cap, title_upd)
+                        let fit = (!ctx.fitted && width > 0 && height > 0).then_some((width, height));
+                        ctx.fitted |= fit.is_some();
+                        (false, dirty, bring_to_front, release_cap, title_upd, fit)
                     }
                 };
                 if should_close {
@@ -917,6 +978,9 @@ mod win_impl {
                         let _ = DestroyWindow(hwnd);
                     }
                     return LRESULT(0);
+                }
+                if let Some((w, h)) = fit {
+                    unsafe { fit_window_to_remote(hwnd, w, h) };
                 }
                 if let Some(wtitle) = title_update {
                     unsafe {
@@ -1629,6 +1693,7 @@ mod win_impl {
                 d3d_disabled: false,
                 ui_font,
                 last_title: title,
+                fitted: false,
                 last_move_sent: Instant::now()
                     .checked_sub(Duration::from_secs(1))
                     .unwrap_or_else(Instant::now),
@@ -1665,6 +1730,13 @@ mod win_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_opens_pixel_for_pixel_when_it_fits() {
+        assert_eq!(initial_client_size(1920, 1080, 2544, 1353), (1920, 1080));
+        assert_eq!(initial_client_size(1920, 1080, 1904, 1001), (1779, 1001));
+        assert_eq!(initial_client_size(3840, 2160, 1904, 1200), (1904, 1071));
+    }
 
     #[test]
     fn letterbox_and_abs_coordinate_mapping_reject_black_bars() {

@@ -348,6 +348,22 @@ pub(super) fn inject_remote_input_win(ev: &RemoteInputMsg) {
     }
 }
 
+fn queue_tile_chunks(chunks: Vec<EncodedRemoteChunk>) {
+    for ch in chunks {
+        queue_helper_reply(PipeReply::RemoteTiles {
+            seq: ch.seq,
+            screen_w: ch.screen_w,
+            screen_h: ch.screen_h,
+            cursor: ch.cursor,
+            tiles: ch.tiles,
+            payload: ch.payload,
+            frame_end: ch.frame_end,
+            h264: false,
+            keyframe: false,
+        });
+    }
+}
+
 pub(super) fn ensure_remote_capture_thread() {
     if REMOTE_THREAD_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -357,7 +373,7 @@ pub(super) fn ensure_remote_capture_thread() {
         let mut h264_enc: Option<(u16, u16, MfH264Encoder)> = None;
         let mut h264_disabled = false;
         let mut h264_prev_bgra: Vec<u8> = Vec::new();
-        let mut h264_prev_cursor: Option<RemoteCursor> = None;
+        let mut still = StillTracker::default();
         let mut h264_ticks_since_kf: u32 = 30;
         let mut h264_seq: u64 = 0;
         let mut h264_out: Vec<u8> = Vec::new();
@@ -375,7 +391,7 @@ pub(super) fn ensure_remote_capture_thread() {
                               h264_enc: &mut Option<(u16, u16, MfH264Encoder)>,
                               h264_disabled: &mut bool,
                               h264_prev_bgra: &mut Vec<u8>,
-                              h264_prev_cursor: &mut Option<RemoteCursor>,
+                              still: &mut StillTracker,
                               h264_ticks_since_kf: &mut u32,
                               h264_seq: &mut u64,
                               h264_out: &mut Vec<u8>| {
@@ -400,16 +416,48 @@ pub(super) fn ensure_remote_capture_thread() {
                     // Header advertises the even-cropped size; the server rejects a cursor
                     // outside it (odd 1365/767 screens), so clamp into `ew x eh`.
                     let cursor = cursor.map(|c| RemoteCursor { x: c.x.min(ew - 1), y: c.y.min(eh - 1) });
+                    let changed = if force_kf {
+                        usize::MAX
+                    } else {
+                        count_changed_tiles(h264_prev_bgra, bgra, w, h, REMOTE_CALM_TILES + 1)
+                    };
+                    match still.next(changed, w == ew && h == eh) {
+                        RemoteStep::Tiles { full } => {
+                            if changed > 0 {
+                                h264_prev_bgra.copy_from_slice(bgra);
+                            }
+                            if full {
+                                encoder.force_keyframe();
+                            }
+                            let Ok(chunks) = encoder.encode_frame(w, h, bgra, cursor) else {
+                                still.reset();
+                                return;
+                            };
+                            if still.heartbeat_due(!chunks.is_empty()) {
+                                queue_helper_reply(PipeReply::RemoteTiles {
+                                    seq: *h264_seq,
+                                    screen_w: w,
+                                    screen_h: h,
+                                    cursor,
+                                    tiles: Vec::new(),
+                                    payload: Vec::new(),
+                                    frame_end: true,
+                                    h264: false,
+                                    keyframe: false,
+                                });
+                            }
+                            queue_tile_chunks(chunks);
+                            return;
+                        }
+                        RemoteStep::Idle if *h264_ticks_since_kf < 150 => {
+                            *h264_ticks_since_kf += 1;
+                            return;
+                        }
+                        RemoteStep::Idle | RemoteStep::Video => {}
+                    }
                     let need_kf = force_kf
                         || h264_prev_bgra.len() != bgra.len()
                         || *h264_ticks_since_kf >= 150;
-                    let unchanged = !need_kf
-                        && h264_prev_bgra.as_slice() == bgra
-                        && *h264_prev_cursor == cursor;
-                    if unchanged {
-                        *h264_ticks_since_kf = h264_ticks_since_kf.saturating_add(1);
-                        return;
-                    }
                     if let Some(is_kf) = enc.encode(bgra, usize::from(w), need_kf, h264_out)
                         && h264_out.len() <= elab_proto::remote::REMOTE_H264_MAX_BYTES
                     {
@@ -431,7 +479,6 @@ pub(super) fn ensure_remote_capture_thread() {
                         } else {
                             h264_prev_bgra.copy_from_slice(bgra);
                         }
-                        *h264_prev_cursor = cursor;
                         *h264_ticks_since_kf = if is_kf { 0 } else { h264_ticks_since_kf.saturating_add(1) };
                         return;
                     }
@@ -439,19 +486,7 @@ pub(super) fn ensure_remote_capture_thread() {
                 }
             }
             if let Ok(chunks) = encoder.encode_frame(w, h, bgra, cursor) {
-                for ch in chunks {
-                    queue_helper_reply(PipeReply::RemoteTiles {
-                        seq: ch.seq,
-                        screen_w: ch.screen_w,
-                        screen_h: ch.screen_h,
-                        cursor: ch.cursor,
-                        tiles: ch.tiles,
-                        payload: ch.payload,
-                        frame_end: ch.frame_end,
-                        h264: false,
-                        keyframe: false,
-                    });
-                }
+                queue_tile_chunks(chunks);
             }
         };
 
@@ -461,7 +496,7 @@ pub(super) fn ensure_remote_capture_thread() {
                 h264_enc = None;
                 h264_disabled = false;
                 h264_prev_bgra.clear();
-                h264_prev_cursor = None;
+                still.reset();
                 h264_ticks_since_kf = 150;
                 surface = None;
                 dxgi = None;
@@ -542,7 +577,7 @@ pub(super) fn ensure_remote_capture_thread() {
                             &mut h264_enc,
                             &mut h264_disabled,
                             &mut h264_prev_bgra,
-                            &mut h264_prev_cursor,
+                            &mut still,
                             &mut h264_ticks_since_kf,
                             &mut h264_seq,
                             &mut h264_out,
@@ -571,7 +606,7 @@ pub(super) fn ensure_remote_capture_thread() {
                             &mut h264_enc,
                             &mut h264_disabled,
                             &mut h264_prev_bgra,
-                            &mut h264_prev_cursor,
+                            &mut still,
                             &mut h264_ticks_since_kf,
                             &mut h264_seq,
                             &mut h264_out,

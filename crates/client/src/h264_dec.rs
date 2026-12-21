@@ -812,6 +812,8 @@ mod win_impl {
                 let src_rc = RECT { left: 0, top: 0, right: self.src_w as i32, bottom: self.src_h as i32 };
                 let (lx, ly, lw, lh) = letterbox;
                 let dst_rc = RECT { left: lx, top: ly, right: lx + lw, bottom: ly + lh };
+                // Driver "enhancements" (noise reduction, edge filters) smear text.
+                self.video_context.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
                 self.video_context.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rc));
                 self.video_context.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rc));
                 self.video_context.VideoProcessorSetOutputTargetRect(
@@ -970,19 +972,13 @@ mod win_impl {
                                             .copy_from_slice(&src[y * pitch..y * pitch + rb]);
                                     }
                                 } else {
-                                    let sx = ((src_w as u64) << 16) / (dst_w as u64);
-                                    let sy = ((src_h as u64) << 16) / (dst_h as u64);
-                                    for dy in 0..dst_h {
-                                        let src_y = ((dy as u64 * sy) >> 16).min((src_h - 1) as u64) as usize;
-                                        let s_row = &src[src_y * pitch..];
-                                        let d_row = &mut self.last_bgra[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-                                        for dx in 0..dst_w {
-                                            let src_x = ((dx as u64 * sx) >> 16).min((src_w - 1) as u64) as usize;
-                                            let sp = src_x * 4;
-                                            let dp = dx * 4;
-                                            d_row[dp..dp + 4].copy_from_slice(&s_row[sp..sp + 4]);
-                                        }
-                                    }
+                                    crate::remote::downscale_bgra_area(
+                                        src,
+                                        pitch,
+                                        (src_w, src_h),
+                                        (dst_w, dst_h),
+                                        &mut self.last_bgra,
+                                    );
                                 }
                                 self.last_w = dst_w as u16;
                                 self.last_h = dst_h as u16;

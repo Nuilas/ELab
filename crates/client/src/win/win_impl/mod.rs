@@ -137,7 +137,10 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 use crate::h264_dec::{
     D3D11Presenter, DxgiCaptureOutcome, DxgiRemoteCapturer, MfH264Decoder, MfH264Encoder,
 };
-use crate::remote::{RemoteTileEncoder, clamp_remote_dimensions, scale_cursor_to_remote};
+use crate::remote::{
+    EncodedRemoteChunk, REMOTE_CALM_TILES, RemoteStep, RemoteTileEncoder, StillTracker,
+    clamp_remote_dimensions, count_changed_tiles, scale_cursor_to_remote,
+};
 use crate::state::{PipeCommand, PipeReply};
 use crate::win::{
     ELAB_INPUT_TAG, RemoteTilesReply, SECURE_CMD_PIPE, SECURE_REP_PIPE, ShowFrameBuffer,

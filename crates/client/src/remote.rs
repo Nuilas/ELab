@@ -72,6 +72,165 @@ pub fn scale_cursor_to_remote(
     Some(RemoteCursor { x: sx, y: sy })
 }
 
+/// Changed tiles per tick that still count as "calm" (typing, a blinking caret, a clock) and are
+/// cheap enough to send lossless; anything bigger is motion and goes through H.264.
+pub const REMOTE_CALM_TILES: usize = 8;
+/// Calm ticks (~0.5 s) after which the picture is repeated lossless (plan.md §13 "Netleştirme").
+const REMOTE_CALM_TICKS: u32 = 15;
+/// Idle ticks (~5 s) after which an empty frame keeps the teacher's 10 s stall warning away.
+const REMOTE_HEARTBEAT_TICKS: u32 = 150;
+
+/// How to send the current capture of a remote view/control session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteStep {
+    /// Moving picture, or an H.264 frame that sharpens the previous one.
+    Video,
+    /// Lossless tiles: all of them (`full`, right after video) or those changed since the last step.
+    Tiles { full: bool },
+    /// Calm picture that cannot be sent as tiles.
+    Idle,
+}
+
+/// Switches a remote session from H.264 to lossless tiles once the picture is calm. H.264 halves
+/// the colour resolution and a lone keyframe is blurred, so text would otherwise stay unreadable.
+#[derive(Debug, Default)]
+pub struct StillTracker {
+    calm_ticks: u32,
+    idle_ticks: u32,
+    sharp: bool,
+}
+
+impl StillTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `changed_tiles` counts tiles that differ from the previous capture (`usize::MAX` = new
+    /// picture); `tiles_possible` is false for odd screen sizes, which H.264 has to crop.
+    pub fn next(&mut self, changed_tiles: usize, tiles_possible: bool) -> RemoteStep {
+        if changed_tiles > REMOTE_CALM_TILES {
+            self.reset();
+            return RemoteStep::Video;
+        }
+        self.calm_ticks = self.calm_ticks.saturating_add(1);
+        if self.calm_ticks < REMOTE_CALM_TICKS && !self.sharp {
+            RemoteStep::Video
+        } else if tiles_possible {
+            // The teacher side may have dropped its tile picture while H.264 was running.
+            let full = !std::mem::replace(&mut self.sharp, true);
+            RemoteStep::Tiles { full }
+        } else {
+            RemoteStep::Idle
+        }
+    }
+
+    /// Call once per tile step; returns `true` when an empty heartbeat frame is due.
+    pub fn heartbeat_due(&mut self, sent_something: bool) -> bool {
+        self.idle_ticks = if sent_something { 0 } else { self.idle_ticks + 1 };
+        let due = self.idle_ticks >= REMOTE_HEARTBEAT_TICKS;
+        if due {
+            self.idle_ticks = 0;
+        }
+        due
+    }
+}
+
+/// Counts 64×64 tiles that differ between two equally sized BGRA pictures, stopping at `limit`.
+pub fn count_changed_tiles(prev: &[u8], cur: &[u8], w: u16, h: u16, limit: usize) -> usize {
+    let (w, h) = (usize::from(w), usize::from(h));
+    if prev.len() != cur.len() || cur.len() != w * h * 4 {
+        return usize::MAX;
+    }
+    if prev == cur {
+        return 0;
+    }
+    let edge = usize::from(REMOTE_TILE);
+    let mut changed = 0;
+    for y in (0..h).step_by(edge) {
+        for x in (0..w).step_by(edge) {
+            let row = edge.min(w - x) * 4;
+            let differs = (y..h.min(y + edge)).any(|r| {
+                let off = (r * w + x) * 4;
+                prev[off..off + row] != cur[off..off + row]
+            });
+            if differs {
+                changed += 1;
+                if changed >= limit {
+                    return changed;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Source pixels and weights (sum 256) covering each destination pixel of one axis.
+fn area_weights(src: usize, dst: usize) -> Vec<(usize, Vec<u32>)> {
+    (0..dst)
+        .map(|d| {
+            // In units of 1/dst source pixels every destination pixel covers exactly `src` units.
+            let (start, end) = (d * src, (d + 1) * src);
+            let first = start / dst;
+            let last = (end - 1) / dst;
+            let mut acc = 0usize;
+            let mut used = 0u32;
+            let weights = (first..=last)
+                .map(|s| {
+                    acc += end.min((s + 1) * dst) - start.max(s * dst);
+                    let upto = (acc * 256 / src) as u32;
+                    let weight = upto - used;
+                    used = upto;
+                    weight
+                })
+                .collect();
+            (first, weights)
+        })
+        .collect()
+}
+
+/// Shrinks top-down BGRA by averaging the covered area. Skipping pixels instead (nearest
+/// neighbour) drops strokes of small letters.
+pub fn downscale_bgra_area(
+    src: &[u8],
+    pitch: usize,
+    (sw, sh): (usize, usize),
+    (dw, dh): (usize, usize),
+    out: &mut Vec<u8>,
+) -> bool {
+    if dw == 0 || dh == 0 || dw > sw || dh > sh || pitch < sw * 4 || src.len() < pitch * sh {
+        return false;
+    }
+    out.resize(dw * dh * 4, 0);
+    let columns = area_weights(sw, dw);
+    let mut sum = vec![0u32; dw * 3];
+    for ((first_row, row_weights), dst_row) in
+        area_weights(sh, dh).iter().zip(out.chunks_exact_mut(dw * 4))
+    {
+        sum.fill(0);
+        for (i, &wy) in row_weights.iter().enumerate() {
+            let row = &src[(first_row + i) * pitch..][..sw * 4];
+            for ((first_col, col_weights), acc) in columns.iter().zip(sum.as_chunks_mut::<3>().0) {
+                let mut px = [0u32; 3];
+                for (p, &wx) in row[first_col * 4..].as_chunks::<4>().0.iter().zip(col_weights) {
+                    for c in 0..3 {
+                        px[c] += u32::from(p[c]) * wx;
+                    }
+                }
+                for c in 0..3 {
+                    acc[c] += px[c] * wy;
+                }
+            }
+        }
+        for (d, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(sum.as_chunks::<3>().0) {
+            for c in 0..3 {
+                d[c] = ((acc[c] + 32_768) >> 16).min(255) as u8;
+            }
+            d[3] = 255;
+        }
+    }
+    true
+}
+
 /// One wire-ready chunk of changed 64×64 zstd tiles produced by [`RemoteTileEncoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedRemoteChunk {
@@ -546,6 +705,57 @@ mod tests {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].tiles.len(), 1);
         assert_eq!((diff[0].tiles[0].x, diff[0].tiles[0].y), (128, 64));
+    }
+
+    #[test]
+    fn calm_picture_switches_to_lossless_and_motion_back_to_video() {
+        let mut t = StillTracker::default();
+        assert_eq!(t.next(usize::MAX, true), RemoteStep::Video);
+        let steps: Vec<_> = (0..20).map(|_| t.next(0, true)).collect();
+        assert!(steps[..14].iter().all(|s| *s == RemoteStep::Video));
+        assert_eq!(steps[14], RemoteStep::Tiles { full: true });
+        assert!(steps[15..].iter().all(|s| *s == RemoteStep::Tiles { full: false }));
+        // Typing stays lossless, scrolling or video does not.
+        assert_eq!(t.next(REMOTE_CALM_TILES, true), RemoteStep::Tiles { full: false });
+        assert_eq!(t.next(REMOTE_CALM_TILES + 1, true), RemoteStep::Video);
+        assert_eq!(t.next(0, true), RemoteStep::Video);
+
+        assert!((0..149).all(|_| !t.heartbeat_due(false)));
+        assert!(t.heartbeat_due(false));
+        assert!(!t.heartbeat_due(false));
+    }
+
+    #[test]
+    fn changed_tiles_are_counted_up_to_the_limit() {
+        let a = vec![0u8; 130 * 70 * 4];
+        let mut b = a.clone();
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 9), 0);
+        b[0] = 1;
+        let last = b.len() - 1;
+        b[last] = 1;
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 9), 2);
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 1), 1);
+        assert_eq!(count_changed_tiles(&a[4..], &b, 130, 70, 9), usize::MAX);
+    }
+
+    #[test]
+    fn area_downscale_keeps_thin_lines_and_flat_colours() {
+        // White 8x8 picture with a one pixel wide black column at every possible position.
+        for line in 0..8 {
+            let mut src = vec![255u8; 8 * 8 * 4];
+            for y in 0..8 {
+                src[(y * 8 + line) * 4..][..3].fill(0);
+            }
+            let mut out = Vec::new();
+            assert!(downscale_bgra_area(&src, 32, (8, 8), (6, 6), &mut out));
+            assert_eq!(out.len(), 6 * 6 * 4);
+            assert!(out.as_chunks::<4>().0.iter().take(6).any(|p| p[0] < 160), "line {line} lost");
+        }
+        let flat = [10u8, 20, 30, 255].repeat(9 * 9);
+        let mut out = Vec::new();
+        assert!(downscale_bgra_area(&flat, 36, (9, 9), (4, 5), &mut out));
+        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [10, 20, 30, 255]));
+        assert!(!downscale_bgra_area(&flat, 36, (9, 9), (10, 5), &mut out));
     }
 
     #[test]
