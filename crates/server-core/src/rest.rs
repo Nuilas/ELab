@@ -124,6 +124,9 @@ fn check_host_header(headers: &HeaderMap) -> Result<(), StatusCode> {
 /// Maximum per-file and total sizes loaded into memory by `POST /api/files/send` (OWASP A04).
 const MAX_SEND_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SEND_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+/// Same limit the client enforces per `FxPut` job.
+const MAX_SEND_FILES: usize = 500;
+const OUTDATED_CLIENT_MSG: &str = "PC'nin istemci sürümü bu kadar çok dosyayı desteklemiyor (istemciyi güncelleyin)";
 
 /// Sanitizes the informational `x-lab-actor` header to prevent log/CRLF injection and actor spoofing
 /// (OWASP A09). The authenticated role (`admin:`) always precedes the client label.
@@ -1126,9 +1129,12 @@ async fn post_files_send(
     if req.paths.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "gönderilecek dosya yolu belirtilmedi"));
     }
+    if req.paths.len() > MAX_SEND_FILES {
+        return Err(api_err(StatusCode::BAD_REQUEST, "tek seferde en fazla 500 dosya gönderilebilir"));
+    }
 
     let paths_for_io = req.paths.clone();
-    let (payload_files, errors) = tokio::task::spawn_blocking(move || {
+    let (payload_files, mut errors) = tokio::task::spawn_blocking(move || {
         let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut errors: Vec<serde_json::Value> = Vec::new();
@@ -1202,8 +1208,11 @@ async fn post_files_send(
         st.persist(&hub);
     }
 
-    let dispatched =
+    let sent =
         crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &req.to, payload_files).await;
+    if sent.outdated > 0 {
+        errors.push(serde_json::json!({ "reason": format!("{} {OUTDATED_CLIENT_MSG}", sent.outdated) }));
+    }
 
     Ok(Json(serde_json::json!({
         "ok": errors.is_empty(),
@@ -1213,7 +1222,7 @@ async fn post_files_send(
         "sent_count": sent_count,
         "paths_count": sent_count,
         "targets": targets,
-        "dispatched": dispatched,
+        "dispatched": sent.dispatched,
         "errors": errors
     })))
 }
@@ -1334,7 +1343,7 @@ async fn post_files_collect(
     };
     let mut dispatched = 0usize;
     for tx in senders {
-        if tx.control.send(fx_get.clone()).await.is_ok() {
+        if tx.send_collect(&job_id, fx_get.clone()).await {
             dispatched += 1;
         }
     }
@@ -1360,12 +1369,15 @@ pub async fn send_files_from_ui(
     if paths.is_empty() {
         return Err("gönderilecek en az bir dosya seçin".into());
     }
+    if paths.len() > MAX_SEND_FILES {
+        return Err("tek seferde en fazla 500 dosya gönderilebilir".into());
+    }
     let targets = {
         let hub = st.hub.lock().await;
         hub.resolve_targets(selector).map_err(|e| e.to_string())?
     };
     let paths_for_io = paths.clone();
-    let (payload_files, errors) = tokio::task::spawn_blocking(move || {
+    let (payload_files, mut errors) = tokio::task::spawn_blocking(move || {
         let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut errors: Vec<String> = Vec::new();
@@ -1434,9 +1446,19 @@ pub async fn send_files_from_ui(
         );
         st.persist(&hub);
     }
-    let dispatched =
+    let sent =
         crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &to, payload_files).await;
-    Ok((sent_count, dispatched, errors))
+    if sent.outdated > 0 {
+        errors.push(format!("{} {OUTDATED_CLIENT_MSG}", sent.outdated));
+    }
+    if sent.dispatched == 0 {
+        // Never report "0 PC'ye gönderildi" as a success (AGENTS §4.6).
+        if errors.is_empty() {
+            errors.push("seçili bilgisayarlardan hiçbirine ulaşılamadı".into());
+        }
+        return Err(errors.join("; "));
+    }
+    Ok((sent_count, sent.dispatched, errors))
 }
 
 /// UI-facing file collection helper sharing the exact same validation, atomic `hub -> sessions`
@@ -1509,7 +1531,7 @@ pub async fn collect_files_from_ui(
     };
     let mut dispatched = 0usize;
     for tx in senders {
-        if tx.control.send(fx_get.clone()).await.is_ok() {
+        if tx.send_collect(&job_id, fx_get.clone()).await {
             dispatched += 1;
         }
     }
@@ -1793,7 +1815,7 @@ pub async fn start_client_update(
         }
     }
     for (id, ver) in &online {
-        crate::transport::resume_client_update(&st.hub, &st.sessions, id, ver).await;
+        crate::transport::resume_client_update(&st.hub, &st.sessions, st.store.as_ref(), id, ver).await;
     }
     let view = {
         let s = st.sessions.lock().await;

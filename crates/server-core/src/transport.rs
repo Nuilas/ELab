@@ -20,7 +20,8 @@ use elab_pki::{LabCa, SpakeSide};
 use elab_proto::messages::{
     ClientAction, CollectNaming, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply,
     FgAppMsg, FreezeStateEvent, FxFileMeta, FxManifestHeader, FxPutHeader, HelloMsg,
-    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg,
+    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg, decode_list_header,
+    encode_list_header,
 };
 use elab_proto::remote::{RemoteCtlMsg, RemoteFrameHeader, validate_ctl};
 use elab_proto::{
@@ -86,6 +87,9 @@ pub const MAX_IN_MEMORY_COLLECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COLLECT_SAVED_RECORDS: usize = 10_000;
 /// Bounded per-PC `request_id -> action` history kept on an active mTLS session (OWASP A04).
 pub const MAX_PENDING_ACTIONS_PER_HOST: usize = 32;
+/// Client-triggered USB events written to `audit.log` per session and minute. The rest stay in
+/// memory only, so one PC cannot rotate real history out of the bounded log (OWASP A04/A09).
+const MAX_USB_AUDITS_PER_MIN: u32 = 20;
 
 /// Metadata record for a file received during an active Phase 4 `files collect` job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +210,9 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
     }
 }
 
+/// `(request_id, short action name, results still expected)`.
+type PendingAction = (String, &'static str, usize);
+
 #[derive(Clone)]
 pub struct ClientTx {
     pub control: mpsc::Sender<Frame>,
@@ -218,8 +225,20 @@ pub struct ClientTx {
     pub server_local_ip: String,
     /// Student PC's observed IPv4 address from the accepted TLS socket (used for low-latency UDP unicast).
     pub peer_ip: Option<Ipv4Addr>,
-    /// Bounded `request_id -> short action name` ring for this session (dropped on disconnect).
-    pending_actions: Arc<std::sync::Mutex<VecDeque<(String, &'static str)>>>,
+    /// `Hello.list_payload`: long lists may be sent in the frame payload.
+    pub list_payload: bool,
+    /// Bounded `request_id -> (short action name, expected results)` ring for this session
+    /// (dropped on disconnect). A file job answers once per file under one id.
+    pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
+}
+
+/// Outcome of `send_files_to_targets`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilesDispatch {
+    /// PCs that were sent every file.
+    pub dispatched: usize,
+    /// PCs skipped because their client is too old for a file list of this length.
+    pub outdated: usize,
 }
 
 pub(crate) fn collect_broadcast_peer_ips(
@@ -485,25 +504,43 @@ impl ClientTx {
             generation,
             server_local_ip,
             peer_ip,
+            list_payload: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
         }
     }
 
-    fn record_pending_action(&self, req_id: String, action: &'static str) {
+    /// Sends an `FxGet` and expects one `Result`, so a failed collection reaches the teacher.
+    /// (Clients before 0.1.1-beta.4 never answer; their entry simply ages out of the ring.)
+    pub async fn send_collect(&self, job_id: &str, fx_get: Frame) -> bool {
+        self.record_pending_action(job_id.to_owned(), "fx_get", 1);
+        let sent = self.control.send(fx_get).await.is_ok();
+        if !sent {
+            let _ = self.remove_pending_action(job_id);
+        }
+        sent
+    }
+
+    fn record_pending_action(&self, req_id: String, action: &'static str, results: usize) {
         if let Ok(mut q) = self.pending_actions.lock() {
             while q.len() >= MAX_PENDING_ACTIONS_PER_HOST {
                 q.pop_front();
             }
-            q.push_back((req_id, action));
+            q.push_back((req_id, action, results.max(1)));
         }
     }
 
     pub fn remove_pending_action(&self, req_id: &str) -> Option<&'static str> {
         let mut q = self.pending_actions.lock().ok()?;
-        let pos = q.iter().position(|(id, _)| id == req_id)?;
-        q.remove(pos).map(|(_, act)| act)
+        let pos = q.iter().position(|(id, _, _)| id == req_id)?;
+        let entry = q.get_mut(pos)?;
+        let action = entry.1;
+        entry.2 = entry.2.saturating_sub(1);
+        if entry.2 == 0 {
+            q.remove(pos);
+        }
+        Some(action)
     }
 
     pub fn pending_action_count(&self) -> usize {
@@ -518,21 +555,20 @@ impl ClientTx {
     /// (e.g. the update job) **before** the command can reach the client.
     pub async fn send_action_with_id(&self, req_id: String, action: ClientAction) -> Result<String, String> {
         let action_name = client_action_short_name(&action);
-        let header_json = serde_json::to_string(&CommandMsg {
+        let (header_json, payload) = encode_list_header(CommandMsg {
             request_id: req_id.clone(),
             action,
-        })
-        .map_err(|e| e.to_string())?;
-        if header_json.len() > elab_proto::MAX_HEADER_BYTES {
-            return Err("komut başlığı 16 KiB sınırını aşıyor".to_owned());
+        })?;
+        if !payload.is_empty() && !self.list_payload {
+            return Err("istemci sürümü bu uzunlukta listeyi desteklemiyor; istemciyi güncelleyin".to_owned());
         }
         let frame = Frame {
             kind: FrameKind::Cmd,
             header_json,
-            payload: Vec::new(),
+            payload,
         };
         // Register before queuing so a fast client Result never races ahead of lookup.
-        self.record_pending_action(req_id.clone(), action_name);
+        self.record_pending_action(req_id.clone(), action_name, 1);
         if self.control.send(frame).await.is_err() {
             let _ = self.remove_pending_action(&req_id);
             return Err("istemci bağlantısı kapalı".to_owned());
@@ -676,6 +712,7 @@ pub async fn send_wol_packet(mac_str: &str, peer_ip: Option<Ipv4Addr>) -> std::i
 pub async fn resume_client_update(
     hub: &Arc<Mutex<ServerHub>>,
     sessions: &Arc<Mutex<LiveSessions>>,
+    store: Option<&Arc<ServerStore>>,
     host_id: &str,
     installed_version: &str,
 ) {
@@ -698,7 +735,14 @@ pub async fn resume_client_update(
     };
     if let Some(ver) = auto_started {
         drop(s);
-        hub.lock().await.audit.record("server", "update.clients_auto", vec![host_id.to_owned()], ver);
+        audit_and_persist(
+            &mut *hub.lock().await,
+            store.map(Arc::as_ref),
+            "server",
+            "update.clients_auto",
+            host_id,
+            &ver,
+        );
         s = sessions.lock().await;
     }
     let Some(job) = s.client_update.as_mut() else {
@@ -711,6 +755,7 @@ pub async fn resume_client_update(
             let (job_id, manifest, payload) = (job.job_id.clone(), job.manifest.clone(), job.payload.clone());
             drop(s);
             let (hub, sessions, host_id) = (hub.clone(), sessions.clone(), host_id.to_owned());
+            let store = store.cloned();
             // Transfer runs in its own task: never block this session's reader or hold the lock.
             tokio::spawn(async move {
                 let mut cur_tx = tx;
@@ -779,7 +824,14 @@ pub async fn resume_client_update(
                             e
                         }
                     };
-                    hub.lock().await.audit.record("server", "update.client_sent", vec![host_id.clone()], detail);
+                    audit_and_persist(
+                        &mut *hub.lock().await,
+                        store.as_deref(),
+                        "server",
+                        "update.client_sent",
+                        &host_id,
+                        &detail,
+                    );
                     if let Some(newer_tx) = next_tx_if_reconnected {
                         cur_tx = newer_tx;
                         continue;
@@ -791,11 +843,25 @@ pub async fn resume_client_update(
         HelloDecision::DoneShutdown => {
             drop(s);
             let _ = tx.send_action(ClientAction::Power { kind: elab_proto::messages::PowerKind::Shutdown }).await;
-            hub.lock().await.audit.record("server", "update.client_done_shutdown", vec![host_id.to_owned()], "WoL ile açılmıştı");
+            audit_and_persist(
+                &mut *hub.lock().await,
+                store.map(Arc::as_ref),
+                "server",
+                "update.client_done_shutdown",
+                host_id,
+                "WoL ile açılmıştı",
+            );
         }
         HelloDecision::Done => {
             drop(s);
-            hub.lock().await.audit.record("server", "update.client_done", vec![host_id.to_owned()], installed_version.to_owned());
+            audit_and_persist(
+                &mut *hub.lock().await,
+                store.map(Arc::as_ref),
+                "server",
+                "update.client_done",
+                host_id,
+                installed_version,
+            );
         }
         HelloDecision::NotTargeted | HelloDecision::Wait => {}
     }
@@ -874,7 +940,7 @@ pub async fn send_files_to_targets(
     job_id: &str,
     target_dir: &str,
     files: Vec<(String, Vec<u8>)>,
-) -> usize {
+) -> FilesDispatch {
     let job_id_owned = job_id.to_owned();
     let (metas, prepared_files) = tokio::task::spawn_blocking(move || {
         let mut metas = Vec::with_capacity(files.len());
@@ -894,33 +960,30 @@ pub async fn send_files_to_targets(
     .await
     .unwrap_or_default();
 
-    let put_frame = Frame {
-        kind: FrameKind::FxPut,
-        header_json: serde_json::to_string(&FxPutHeader {
-            job_id: job_id.to_owned(),
-            target_dir: target_dir.to_owned(),
-            overwrite: OverwritePolicy::Overwrite,
-            files: metas,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let Ok((header_json, payload)) = encode_list_header(FxPutHeader {
+        job_id: job_id.to_owned(),
+        target_dir: target_dir.to_owned(),
+        overwrite: OverwritePolicy::Overwrite,
+        files: metas,
+    }) else {
+        return FilesDispatch::default();
     };
-    if put_frame.header_json.len() > elab_proto::MAX_HEADER_BYTES {
-        return 0;
-    }
+    let needs_list_payload = !payload.is_empty();
+    let put_frame = Frame { kind: FrameKind::FxPut, header_json, payload };
 
-    let senders: Vec<ClientTx> = {
+    let mut senders: Vec<ClientTx> = {
         let s = sessions.lock().await;
         targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
     };
+    let online = senders.len();
+    senders.retain(|tx| tx.list_payload || !needs_list_payload);
+    let outdated = online - senders.len();
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let shared_files = Arc::new(prepared_files);
     let shared_put = Arc::new(put_frame);
     let mut handles = Vec::with_capacity(senders.len());
     for tx in senders {
-        for _ in 0..shared_files.len().max(1) {
-            tx.record_pending_action(job_id.to_owned(), "fx_put");
-        }
+        tx.record_pending_action(job_id.to_owned(), "fx_put", shared_files.len());
         let permit = sem.clone().acquire_owned().await.ok();
         let files_ref = shared_files.clone();
         let put_ref = shared_put.clone();
@@ -965,7 +1028,7 @@ pub async fn send_files_to_targets(
             dispatched += 1;
         }
     }
-    dispatched
+    FilesDispatch { dispatched, outdated }
 }
 
 /// Handles a single TLS 1.3 connection (works on both live `TcpStream` and in-memory `DuplexStream`).
@@ -1300,7 +1363,8 @@ where
 
         s.next_generation += 1;
         let g = s.next_generation;
-        let tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
+        let mut tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
+        tx.list_payload = hello.list_payload;
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
@@ -1340,8 +1404,10 @@ where
     // Push authoritative server config (emergency Argon2id hash, hotkey, safety-net) on every Hello.
     let _ = session_tx.send_action(cfg_action).await;
     // Then the current blocked-sites list, so a PC that missed list edits while offline catches up.
-    if let Some(sites_action) = sites_action {
-        let _ = session_tx.send_action(sites_action).await;
+    if let Some(sites_action) = sites_action
+        && let Err(e) = session_tx.send_action(sites_action).await
+    {
+        audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
         let _ = session_tx.control.send(show_frame).await;
@@ -1350,7 +1416,7 @@ where
         None
     };
     drop(session_tx);
-    resume_client_update(&hub, &sessions, &host_id, &hello.app_version).await;
+    resume_client_update(&hub, &sessions, store.as_ref(), &host_id, &hello.app_version).await;
 
     // Priority writer task: control frames strictly preempt bulk frames (plan.md §3)
     let writer_shutdown = shutdown_tx.clone();
@@ -1388,6 +1454,7 @@ where
 
     // Reader loop with 60s idle timeout + immediate termination on revoke/writer error (plan.md §3)
     let mut fx_partial: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    let mut usb_audit_window = (tokio::time::Instant::now(), 0u32);
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -1596,22 +1663,32 @@ where
                             });
                         }
                         RestrictEventMsg::UsbBlockedAttach { device_kind, vendor_model } => {
-                            h.audit.record(
+                            if usb_audit_window.0.elapsed() >= Duration::from_secs(60) {
+                                usb_audit_window = (tokio::time::Instant::now(), 0);
+                            }
+                            usb_audit_window.1 = usb_audit_window.1.saturating_add(1);
+                            let to_disk = usb_audit_window.1 <= MAX_USB_AUDITS_PER_MIN;
+                            let detail = format!(
+                                "{}: {}",
+                                sanitize_display_text(&device_kind, 32),
+                                sanitize_display_text(&vendor_model, 48)
+                            );
+                            audit_and_persist(
+                                &mut h,
+                                store.as_deref().filter(|_| to_disk),
                                 &host_id,
                                 "restrict.usb_attach_blocked",
-                                vec![host_id.clone()],
-                                format!(
-                                    "{}: {}",
-                                    sanitize_display_text(&device_kind, 32),
-                                    sanitize_display_text(&vendor_model, 48)
-                                ),
+                                &host_id,
+                                &detail,
                             );
                         }
                     }
                 }
             }
             FrameKind::FxManifest => {
-                let Ok(manifest) = serde_json::from_str::<FxManifestHeader>(&frame.header_json) else {
+                let Ok(manifest) = decode_list_header::<FxManifestHeader>(&frame.header_json, &frame.payload) else {
+                    let mut h = hub.lock().await;
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.bad_manifest", &host_id, "dropped");
                     break;
                 };
                 let mut h = hub.lock().await;
@@ -1622,7 +1699,7 @@ where
                     _ => false,
                 };
                 if !accepted {
-                    h.audit.record(&host_id, "fx.unsolicited_or_quota_drop", vec![host_id.clone()], "dropped");
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.unsolicited_or_quota_drop", &host_id, "dropped");
                     break; // Immediate disconnect on unsolicited/quota violation (plan.md §13)
                 }
             }
@@ -1647,7 +1724,8 @@ where
                         _ => (false, None, String::new()),
                     };
                     if !res.0 {
-                        h.audit.record(&host_id, "fx.unsolicited_data_drop", vec![host_id.clone(), rel_path.to_owned()], "dropped");
+                        let path = sanitize_display_text(rel_path, 200);
+                        audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.unsolicited_data_drop", &host_id, &path);
                     }
                     res
                 };
@@ -2092,6 +2170,7 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 120,
             folder_total_mb: 1024,
+            list_payload: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2174,6 +2253,7 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
         };
         write_frame(
             &mut cli,
@@ -2282,6 +2362,7 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
         };
         write_frame(
             &mut cli,
@@ -2362,6 +2443,26 @@ mod tests {
         assert_eq!(tx_ring.pending_action_count(), MAX_PENDING_ACTIONS_PER_HOST);
         assert_eq!(tx_ring.remove_pending_action(&ids[0]), None, "oldest entry must be evicted");
         assert_eq!(tx_ring.remove_pending_action(ids.last().unwrap()), Some("unlock"));
+        // A file job answers once per file; it must take one slot and match exactly that often.
+        tx_ring.record_pending_action("job".into(), "fx_put", 100);
+        assert!(tx_ring.pending_action_count() <= MAX_PENDING_ACTIONS_PER_HOST);
+        for _ in 0..100 {
+            assert_eq!(tx_ring.remove_pending_action("job"), Some("fx_put"));
+        }
+        assert_eq!(tx_ring.remove_pending_action("job"), None);
+
+        // Old client: a list it would read as empty is refused, never sent.
+        let long = ClientAction::SitesSet {
+            enabled: true,
+            version: 1,
+            domains: (0..2000).map(|i| format!("site{i}.example.com")).collect(),
+        };
+        assert!(tx_ring.send_action(long.clone()).await.is_err());
+        assert!(ctrl_rx.try_recv().is_err());
+        let mut tx_new = tx_ring.clone();
+        tx_new.list_payload = true;
+        tx_new.send_action(long).await.unwrap();
+        assert!(!ctrl_rx.try_recv().unwrap().payload.is_empty());
 
         // 2. End-to-end mTLS: client Result updates HostRecord::last_result and logs cmd.result_error.
         let ca = Arc::new(LabCa::generate("BT Lab 1").unwrap());
@@ -2411,6 +2512,7 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
         };
         write_frame(
             &mut cli,

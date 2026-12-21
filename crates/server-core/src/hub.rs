@@ -436,21 +436,8 @@ impl ServerHub {
                 clean.push(norm);
             }
         }
-        let next_version = self.sites_version + 1;
-        let preview = elab_proto::messages::ClientAction::SitesSet {
-            version: next_version,
-            enabled: true,
-            domains: clean.clone(),
-        };
-        if let Ok(json_len) = serde_json::to_vec(&preview).map(|v| v.len())
-            && json_len > elab_proto::MAX_HEADER_BYTES.saturating_sub(512)
-        {
-            return Err(HubError::Validation(ValidationError::SiteListTooLarge(
-                clean.len(),
-            )));
-        }
         self.blocked_sites = clean;
-        self.sites_version = next_version;
+        self.sites_version += 1;
         self.audit.record(actor, "sites.put", vec![format!("v{}", self.sites_version)], "ok");
         Ok(self.sites_version)
     }
@@ -526,6 +513,9 @@ mod tests {
             hub.replace_blocked_sites("admin", &too_many),
             Err(HubError::Validation(ValidationError::SiteListTooLarge(_)))
         ));
+        // The documented maximum itself is accepted (it travels in the frame payload).
+        assert!(hub.replace_blocked_sites("admin", &too_many[1..]).is_ok());
+        assert_eq!(hub.blocked_sites.len(), elab_proto::MAX_SITE_LIST_LEN);
 
         for i in 0..600 {
             let id = format!("PC-{i:03}");

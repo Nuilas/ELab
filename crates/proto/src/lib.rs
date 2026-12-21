@@ -28,6 +28,9 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const BULK_CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_FG_ICON_BYTES: usize = 8 * 1024;
 pub const MAX_SITE_LIST_LEN: usize = 5000;
+/// Upper bound for a list moved from the JSON header into the frame payload
+/// (`messages::encode_list_header`): 5000 domains or 500 file entries fit comfortably.
+pub const MAX_LIST_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Binary frame type tag (1 byte).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

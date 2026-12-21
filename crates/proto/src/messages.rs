@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::{MAX_HEADER_BYTES, MAX_LIST_PAYLOAD_BYTES};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -43,6 +46,10 @@ pub struct HelloMsg {
     pub freeze: FreezeSummary,
     pub folder_used_mb: u32,
     pub folder_total_mb: u32,
+    /// The client understands lists carried in the frame payload (`encode_list_header`). Older
+    /// clients omit it; sending them such a frame would look like an *empty* list.
+    #[serde(default)]
+    pub list_payload: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,4 +253,120 @@ pub struct FxManifestHeader {
     pub job_id: String,
     pub files: Vec<FxFileMeta>,
     pub total_bytes: u64,
+}
+
+/// Header with one potentially long list. The JSON header of a frame is capped at 16 KiB, which
+/// holds only ~100 file entries, so longer lists travel in the frame payload instead.
+pub trait ListHeader: Serialize + DeserializeOwned {
+    type Item: Serialize + DeserializeOwned;
+    /// The list, or `None` when this message carries none.
+    fn list_mut(&mut self) -> Option<&mut Vec<Self::Item>>;
+}
+
+impl ListHeader for FxPutHeader {
+    type Item = FxFileMeta;
+    fn list_mut(&mut self) -> Option<&mut Vec<FxFileMeta>> {
+        Some(&mut self.files)
+    }
+}
+
+impl ListHeader for FxManifestHeader {
+    type Item = FxFileMeta;
+    fn list_mut(&mut self) -> Option<&mut Vec<FxFileMeta>> {
+        Some(&mut self.files)
+    }
+}
+
+impl ListHeader for CommandMsg {
+    type Item = String;
+    fn list_mut(&mut self) -> Option<&mut Vec<String>> {
+        match &mut self.action {
+            ClientAction::SitesSet { domains, .. } => Some(domains),
+            _ => None,
+        }
+    }
+}
+
+/// Encodes `(header_json, payload)`. The payload stays empty (old wire format) while the header
+/// fits; otherwise the list moves to the payload as a JSON array and the header list is empty.
+pub fn encode_list_header<H: ListHeader>(mut msg: H) -> Result<(String, Vec<u8>), String> {
+    let header = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+    if header.len() <= MAX_HEADER_BYTES {
+        return Ok((header, Vec::new()));
+    }
+    let list = msg.list_mut().map(std::mem::take).ok_or("ileti başlığı 16 KiB sınırını aşıyor")?;
+    let payload = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_LIST_PAYLOAD_BYTES {
+        return Err("liste 4 MiB sınırını aşıyor".into());
+    }
+    let header = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+    if header.len() > MAX_HEADER_BYTES {
+        return Err("ileti başlığı 16 KiB sınırını aşıyor".into());
+    }
+    Ok((header, payload))
+}
+
+/// Inverse of `encode_list_header`; rejects a payload on messages without a list and ambiguous
+/// frames that carry the list twice.
+pub fn decode_list_header<H: ListHeader>(header_json: &str, payload: &[u8]) -> Result<H, String> {
+    let mut msg: H = serde_json::from_str(header_json).map_err(|e| e.to_string())?;
+    if payload.is_empty() {
+        return Ok(msg);
+    }
+    if payload.len() > MAX_LIST_PAYLOAD_BYTES {
+        return Err("liste 4 MiB sınırını aşıyor".into());
+    }
+    let list = msg.list_mut().ok_or("bu ileti gövde taşıyamaz")?;
+    if !list.is_empty() {
+        return Err("liste hem başlıkta hem gövdede".into());
+    }
+    *list = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod list_header_tests {
+    use super::*;
+
+    fn manifest(n: usize) -> FxManifestHeader {
+        FxManifestHeader {
+            job_id: "job-1".into(),
+            files: (0..n)
+                .map(|i| FxFileMeta { rel_path: format!("Ödev/cevap-{i}.docx"), size: 1, sha256: "ab".repeat(32) })
+                .collect(),
+            total_bytes: n as u64,
+        }
+    }
+
+    #[test]
+    fn short_lists_keep_the_old_wire_format_and_long_ones_move_to_the_payload() {
+        let small = manifest(3);
+        let (h, p) = encode_list_header(small.clone()).unwrap();
+        assert!(p.is_empty());
+        assert_eq!(h, serde_json::to_string(&small).unwrap());
+
+        let big = manifest(500);
+        let (h, p) = encode_list_header(big.clone()).unwrap();
+        assert!(h.len() <= MAX_HEADER_BYTES && !p.is_empty());
+        assert_eq!(decode_list_header::<FxManifestHeader>(&h, &p).unwrap(), big);
+    }
+
+    #[test]
+    fn full_site_list_roundtrips_and_misplaced_payloads_are_rejected() {
+        let cmd = CommandMsg {
+            request_id: "r".into(),
+            action: ClientAction::SitesSet {
+                enabled: true,
+                version: 7,
+                domains: (0..crate::MAX_SITE_LIST_LEN).map(|i| format!("site{i}.example.com")).collect(),
+            },
+        };
+        let (h, p) = encode_list_header(cmd.clone()).unwrap();
+        assert_eq!(decode_list_header::<CommandMsg>(&h, &p).unwrap(), cmd);
+
+        let unlock = serde_json::to_string(&CommandMsg { request_id: "r".into(), action: ClientAction::Unlock }).unwrap();
+        assert!(decode_list_header::<CommandMsg>(&unlock, b"[]").is_err());
+        let twice = serde_json::to_string(&manifest(1)).unwrap();
+        assert!(decode_list_header::<FxManifestHeader>(&twice, b"[]").is_err());
+    }
 }

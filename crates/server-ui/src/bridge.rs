@@ -880,6 +880,16 @@ fn persist_hub_and_audit(store: &ServerStore, hub: &ServerHub) {
     }
 }
 
+fn report_sites_push_failures(handle: &AppHandle<AppState>, failed: usize) {
+    if failed > 0 {
+        handle.update(move |ui, _| {
+            ui.status_banner = Some(format!(
+                "Site listesi {failed} PC'ye gönderilemedi (bağlantı kapalı ya da istemci sürümü eski)."
+            ));
+        });
+    }
+}
+
 async fn apply_ui_command(
     handle: &AppHandle<AppState>,
     store: &Arc<ServerStore>,
@@ -1143,20 +1153,33 @@ async fn apply_ui_command(
                 (h.sites_version, h.blocked_sites.clone())
             };
             let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
+            let mut failed = 0usize;
             for tx in all_tx {
-                let _ = tx
+                let sent = tx
                     .send_action(ClientAction::SitesSet {
                         enabled,
                         version: ver,
                         domains: domains.clone(),
                     })
                     .await;
+                failed += usize::from(sent.is_err());
             }
+            report_sites_push_failures(handle, failed);
         }
         UiCommand::ReplaceSites { domains } => {
             let (ver, clean, active_hosts) = {
                 let mut h = hub.lock().await;
-                let _ = h.replace_blocked_sites("app", &domains);
+                if let Err(e) = h.replace_blocked_sites("app", &domains) {
+                    // The UI edited its own copy first: show the list that is really in force.
+                    let (current, ver) = (h.blocked_sites.clone(), h.sites_version);
+                    drop(h);
+                    handle.update(move |ui, _| {
+                        ui.blocked_sites = current;
+                        ui.sites_version = ver;
+                        ui.status_banner = Some(format!("Site listesi kaydedilemedi: {e}"));
+                    });
+                    return;
+                }
                 persist_hub_and_audit(store, &h);
                 let active: Vec<String> = h
                     .hosts
@@ -1170,15 +1193,18 @@ async fn apply_ui_command(
                 let s = sessions.lock().await;
                 active_hosts.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
             };
+            let mut failed = 0usize;
             for tx in senders {
-                let _ = tx
+                let sent = tx
                     .send_action(ClientAction::SitesSet {
                         enabled: true,
                         version: ver,
                         domains: clean.clone(),
                     })
                     .await;
+                failed += usize::from(sent.is_err());
             }
+            report_sites_push_failures(handle, failed);
         }
         UiCommand::SetBroadcast { active, target_host_ids, source_host_id } => {
             let prev_student_src = sessions

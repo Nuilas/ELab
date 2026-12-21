@@ -1472,23 +1472,27 @@ fn create_dir_all_checked(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates and writes a received file atomically after system-path checks. The destination is
-/// resolved on disk (junctions, 8.3 aliases and symlinks only resolve there) and the canonical final
-/// path is re-checked against the canonical root before one byte is written.
+/// Validates and writes a received file atomically. `create_dir_all_checked` refuses links on the
+/// way; `win::safe_fs` then proves on the opened temp file, before one byte is written, that it
+/// really lies under `target_dir` even if a folder was swapped in the meantime.
 pub fn write_received_file(target_dir: &str, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
     ensure_not_system_folder(target_dir).map_err(|e| e.to_string())?;
     elab_proto::validate::validate_relative_path(rel_path).map_err(|e| e.to_string())?;
-    let dest = Path::new(target_dir).join(rel_path);
+    // `components()` normalizes repeated and trailing separators for the comparison below.
+    let root: std::path::PathBuf = Path::new(target_dir).components().collect();
+    let dest = root.join(rel_path);
     let parent = dest.parent().ok_or_else(|| "hedef klasör yok".to_string())?;
-    create_dir_all_checked(parent)?;
-    let real_parent = crate::files::canonicalize_and_verify(parent, Path::new(target_dir))
-        .map_err(|e| e.to_string())?;
     let file_name = dest.file_name().ok_or_else(|| "hedef dosya adı yok".to_string())?;
-    let final_path = real_parent.join(file_name);
-    if final_path.exists() && crate::files::is_reparse_or_symlink(&final_path) {
-        return Err("hedef dosya reparse noktası".into());
+    create_dir_all_checked(parent)?;
+    #[cfg(windows)]
+    {
+        crate::win::safe_fs::write_under_root(parent, file_name, &root, bytes)
     }
-    crate::state::write_atomic(&final_path, bytes).map_err(|e| e.to_string())
+    #[cfg(not(windows))]
+    {
+        let _ = (file_name, bytes);
+        Err("yalnız Windows'ta desteklenir".into())
+    }
 }
 
 #[cfg(test)]

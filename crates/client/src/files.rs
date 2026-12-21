@@ -3,38 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
-
 use elab_proto::validate::{ValidationError, ensure_not_system_folder, split_profile_shortcut};
 
 use crate::win::is_forbidden_reparse_tag;
-
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Strips Windows `\\?\` verbatim prefix returned by `std::fs::canonicalize` before validation.
 fn strip_verbatim_prefix(p: &str) -> &str {
     p.strip_prefix(r"\\?\UNC\")
         .or_else(|| p.strip_prefix(r"\\?\"))
         .unwrap_or(p)
-}
-
-/// Returns `true` if `path` is a symlink or Windows reparse point (junction/mount point),
-/// or if metadata cannot be read safely.
-pub fn is_reparse_or_symlink(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }
-            #[cfg(not(windows))]
-            {
-                meta.file_type().is_symlink()
-            }
-        }
-        Err(_) => true,
-    }
 }
 
 /// Resolves teacher shortcuts (`Masaüstü`, `Belgeler`, `İndirilenler`) against the active
@@ -82,32 +59,13 @@ pub fn verify_final_path(reparse_tag: Option<u32>, final_path: &str, expected_ro
     let fp_clean = strip_verbatim_prefix(final_path);
     let root_clean = strip_verbatim_prefix(expected_root);
     ensure_not_system_folder(fp_clean)?;
-    let fp = fp_clean.replace('/', "\\").to_ascii_lowercase();
-    let root = root_clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let fp = fp_clean.replace('/', "\\").to_lowercase();
+    let root = root_clean.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     if fp == root || fp.starts_with(&format!("{root}\\")) {
         Ok(())
     } else {
         Err(ValidationError::UnsafePath("hedef kök dışına yönlendirme tespit edildi".into()))
     }
-}
-
-/// Production-path reparse + canonicalization check used by both `write_received_file` (FxPut)
-/// and `handle_fx_get` (FxGet) so a SYSTEM-privileged client never escapes `expected_root`
-/// or touches protected Windows directories via junctions/symlinks (OWASP A01/A03).
-pub fn canonicalize_and_verify(path: &Path, expected_root: &Path) -> Result<PathBuf, ValidationError> {
-    if is_reparse_or_symlink(path) || is_reparse_or_symlink(expected_root) {
-        return Err(ValidationError::UnsafePath("symlink veya junction reddedildi".into()));
-    }
-    let canon_root = std::fs::canonicalize(expected_root)
-        .map_err(|_| ValidationError::UnsafePath("kök dizin çözümlenemedi".into()))?;
-    let canon_path = std::fs::canonicalize(path)
-        .map_err(|_| ValidationError::UnsafePath("hedef yol çözümlenemedi".into()))?;
-    verify_final_path(
-        None,
-        &canon_path.to_string_lossy(),
-        &canon_root.to_string_lossy(),
-    )?;
-    Ok(canon_path)
 }
 
 #[cfg(test)]
