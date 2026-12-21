@@ -158,9 +158,27 @@ impl ShowGdiCache {
 
 pub(super) static SHOW_GDI: Mutex<ShowGdiCache> = Mutex::new(ShowGdiCache::empty());
 
+/// Starts tile drawing from the picture on screen, so a partly received pass never shows holes.
+pub(super) fn refresh_stale_staging() {
+    if !SHOW_STAGING_STALE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(mut staging) = SHOW_STAGING.lock() else { return };
+    let Ok(front) = SHOW_FB.lock() else { return };
+    if (staging.width, staging.height) == (front.width, front.height)
+        && staging.bgra.len() == front.bgra.len()
+    {
+        staging.bgra.copy_from_slice(&front.bgra);
+    }
+}
+
 /// Atomically copies the staging framebuffer into the visible front framebuffer.
 /// Lock order is strictly `SHOW_STAGING` -> `SHOW_FB` everywhere to avoid deadlocks.
 pub(super) fn commit_staging_to_front() -> bool {
+    // A newer H.264 frame is already visible; never replace it with the older tiles.
+    if SHOW_STAGING_STALE.load(Ordering::Acquire) {
+        return false;
+    }
     let Ok(staging) = SHOW_STAGING.lock() else { return false };
     if staging.width == 0 || staging.height == 0 || staging.bgra.is_empty() {
         return false;

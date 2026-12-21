@@ -504,6 +504,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             PipeCommand::ShowStart { width, height, windowed } => {
                                 SHOW_WINDOWED.store(windowed, Ordering::Relaxed);
                                 SHOW_D3D11_DISABLED.store(false, Ordering::Relaxed);
+                                SHOW_STAGING_STALE.store(false, Ordering::Release);
                                 if let Ok(mut dec) = SHOW_H264_DEC.lock() {
                                     *dec = MfH264Decoder::new(width, height);
                                 }
@@ -537,6 +538,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                         fb.width = w;
                                         fb.height = h;
                                         std::mem::swap(&mut fb.bgra, &mut h264_decode_buf);
+                                        SHOW_STAGING_STALE.store(true, Ordering::Release);
                                     }
                                     let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                     if !hwnd.0.is_null() {
@@ -545,6 +547,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 }
                             }
                             PipeCommand::ShowTile { x, y, w, h, bgra } => {
+                                refresh_stale_staging();
                                 if SHOW_STAGING.lock().map(|mut fb| fb.blit_tile(x, y, w, h, &bgra)).unwrap_or(false) {
                                     let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                     if !hwnd.0.is_null() && !SHOW_REPAINT_PENDING.swap(true, Ordering::AcqRel)

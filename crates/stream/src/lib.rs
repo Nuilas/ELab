@@ -288,6 +288,57 @@ impl StreamSealer {
         self.seal_tile_into_hint(seq, x, y, w, h, bgra, false, out).map(|_| ())
     }
 
+    /// Lossless-only variant of [`Self::seal_tile_into`]: returns `Ok(false)` and writes nothing if
+    /// the zstd payload does not fit a single MTU, so the caller can split the tile and retry.
+    /// A 16x16 tile (1 KiB raw) always fits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_seal_tile_lossless_into(
+        &mut self,
+        seq: u64,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        bgra: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, StreamError> {
+        let expected = (w as usize) * (h as usize) * 4;
+        if w == 0 || h == 0 || w > TILE_SIZE || h > TILE_SIZE || bgra.len() != expected {
+            return Err(StreamError::TileOutOfBounds);
+        }
+        let len = self
+            .compressor
+            .compress_to_buffer(bgra, &mut self.zstd_buf)
+            .map_err(|e| StreamError::Zstd(e.to_string()))?;
+        if len > MAX_SINGLE_MTU_PAYLOAD {
+            return Ok(false);
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..4].copy_from_slice(&self.session_tag);
+        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+        let start = out.len();
+        out.reserve(12 + 8 + len + 16);
+        out.extend_from_slice(&nonce_bytes);
+        for v in [x, y, w, h] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&self.zstd_buf[..len]);
+        match self.cipher.encrypt_in_place_detached(
+            Nonce::from_slice(&nonce_bytes),
+            b"",
+            &mut out[start + 12..],
+        ) {
+            Ok(tag) => {
+                out.extend_from_slice(tag.as_slice());
+                Ok(true)
+            }
+            Err(_) => {
+                out.truncate(start);
+                Err(StreamError::EncryptFailed)
+            }
+        }
+    }
+
     /// Seals one encrypted single-MTU H.264 Annex-B chunk directly into `out`.
     /// Inner header: `[0xFFFF | frame_id(BE) | chunk_idx(BE) | (chunk_total | keyframe_bit)(BE)]`.
     #[allow(clippy::too_many_arguments)]

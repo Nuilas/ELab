@@ -268,6 +268,40 @@ pub fn extract_tile_bgra(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H264Step {
+    Keyframe,
+    Delta,
+    /// Unchanged picture: 0 bytes.
+    Skip,
+    /// Unchanged picture sent once more as lossless tiles instead of H.264.
+    Lossless,
+}
+
+/// What to encode this tick; `still_ticks` counts ticks without a change since the last keyframe.
+///
+/// H.264 halves the colour resolution and has to fit a bit budget, which leaves small text hard to
+/// read. A picture that stands still (frozen, slide, document) therefore gets half a second of
+/// sharpening delta frames and after one second a lossless pass, repeated one second later and
+/// then every 10 s for PCs that lost packets. New PCs request their own keyframe. One second also
+/// keeps a blinking caret (~0.5 s) from triggering lossless passes.
+fn next_h264_step(unchanged: bool, still_ticks: u32, ticks_since_kf: u32, fps: u32) -> H264Step {
+    if !unchanged || still_ticks < fps / 2 {
+        return if ticks_since_kf >= fps { H264Step::Keyframe } else { H264Step::Delta };
+    }
+    let lossless = still_ticks == fps
+        || (still_ticks >= fps * 2 && (still_ticks - fps * 2).is_multiple_of(fps * 10));
+    if lossless { H264Step::Lossless } else { H264Step::Skip }
+}
+
+/// Packets of one lossless pass after which complex (photo-like) areas fall back to JPEG, so a
+/// pass stays below the students' 4 MiB receive buffer.
+const MAX_LOSSLESS_PACKETS: usize = 2_500;
+/// Pacing of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles and Wi-Fi
+/// drops large bursts.
+const STILL_BURST_PACKETS: usize = 64;
+const STILL_BURST_INTERVAL: Duration = Duration::from_millis(16);
+
 struct TileJob {
     seq: u64,
     idx: usize,
@@ -325,6 +359,68 @@ impl TileWorker {
             }
         }
     }
+
+    /// Queues the whole picture as tiles plus the end-of-frame marker. Student clients of every
+    /// version understand this: it is the wire format of the non-H.264 fallback.
+    fn seal_still_frame(&mut self, frame: &CapturedFrame, seq: &mut u64, stop_flag: &AtomicBool) {
+        for y in (0..frame.height).step_by(usize::from(TILE_SIZE)) {
+            for x in (0..frame.width).step_by(usize::from(TILE_SIZE)) {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let w = TILE_SIZE.min(frame.width - x);
+                let h = TILE_SIZE.min(frame.height - y);
+                self.seal_still_tile(frame, seq, (x, y, w, h));
+            }
+        }
+        let start = self.pkt_buf.len();
+        if let Some(next) = seq.checked_add(1)
+            && self.sealer.seal_eof_into(*seq, &mut self.pkt_buf).is_ok()
+        {
+            self.pkt_ranges.push(start..self.pkt_buf.len());
+            *seq = next;
+        }
+    }
+
+    /// Splits a tile into quarters until each part fits one datagram without loss.
+    fn seal_still_tile(
+        &mut self,
+        frame: &CapturedFrame,
+        seq: &mut u64,
+        (x, y, w, h): (u16, u16, u16, u16),
+    ) {
+        let Some(next) = seq.checked_add(1) else { return };
+        if !extract_tile_bgra(frame, x, y, w, h, &mut self.tile_buf) {
+            return;
+        }
+        let start = self.pkt_buf.len();
+        let lossless = self
+            .sealer
+            .try_seal_tile_lossless_into(*seq, x, y, w, h, &self.tile_buf, &mut self.pkt_buf);
+        let sealed = match lossless {
+            Ok(true) => true,
+            Ok(false) if w > 32 || h > 32 || self.pkt_ranges.len() < MAX_LOSSLESS_PACKETS => {
+                let (lw, th) = (w.div_ceil(2), h.div_ceil(2));
+                for (py, ph) in [(y, th), (y + th, h - th)] {
+                    for (px, pw) in [(x, lw), (x + lw, w - lw)] {
+                        if pw > 0 && ph > 0 {
+                            self.seal_still_tile(frame, seq, (px, py, pw, ph));
+                        }
+                    }
+                }
+                return;
+            }
+            Ok(false) => self
+                .sealer
+                .seal_tile_into(*seq, x, y, w, h, &self.tile_buf, &mut self.pkt_buf)
+                .is_ok(),
+            Err(_) => false,
+        };
+        if sealed {
+            self.pkt_ranges.push(start..self.pkt_buf.len());
+            *seq = next;
+        }
+    }
 }
 
 /// Persistent blocking-thread encoder state for teacher screen broadcast.
@@ -337,6 +433,10 @@ struct BroadcastEncoderState {
     h264_frame: EncodedVideoFrame,
     h264_frame_id: u16,
     h264_ticks_since_kf: u32,
+    /// Ticks since the picture last changed or a keyframe reset its quality.
+    h264_still_ticks: u32,
+    /// This tick produced a lossless pass, which is sent paced instead of as one burst.
+    still_pass: bool,
     target_fps: u32,
     max_w: u16,
     max_h: u16,
@@ -362,6 +462,7 @@ impl BroadcastEncoderState {
             w.pkt_ranges.clear();
         }
         self.jobs.clear();
+        self.still_pass = false;
         if !capturer(&mut self.frame_buf) {
             return;
         }
@@ -401,11 +502,31 @@ impl BroadcastEncoderState {
                 self.h264_ticks_since_kf = self.target_fps;
             }
             if let Some((_, _, enc)) = self.h264_enc.as_mut() {
-                let force_kf =
-                    force_full || !self.has_prev || self.h264_ticks_since_kf >= self.target_fps;
-                // Static desktop optimization: send 0 bytes when pixels did not change and no IDR is due.
-                if !force_kf && self.has_prev && self.frame_buf.bgra == self.prev_frame {
+                let unchanged = self.has_prev && self.frame_buf.bgra == self.prev_frame;
+                let step = if force_full || !self.has_prev {
+                    H264Step::Keyframe
+                } else {
+                    next_h264_step(
+                        unchanged,
+                        self.h264_still_ticks,
+                        self.h264_ticks_since_kf,
+                        self.target_fps,
+                    )
+                };
+                let force_kf = step == H264Step::Keyframe;
+                self.h264_still_ticks = if unchanged && !force_kf {
+                    self.h264_still_ticks.saturating_add(1)
+                } else {
+                    0
+                };
+                if matches!(step, H264Step::Skip | H264Step::Lossless) {
                     self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
+                    if step == H264Step::Lossless
+                        && let Some(worker) = self.workers.first_mut()
+                    {
+                        worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
+                        self.still_pass = true;
+                    }
                     return;
                 }
                 if enc(&self.frame_buf.bgra, force_kf, &mut self.h264_frame)
@@ -648,6 +769,8 @@ pub fn start_broadcast_sender(
             h264_frame: EncodedVideoFrame::default(),
             h264_frame_id: 1,
             h264_ticks_since_kf: target_fps,
+            h264_still_ticks: 0,
+            still_pass: false,
             target_fps,
             max_w: msg.width,
             max_h: msg.height,
@@ -693,6 +816,7 @@ pub fn start_broadcast_sender(
                 BroadcastMode::Multicast => false,
             };
             let mut sent = 0usize;
+            let pass_start = tokio::time::Instant::now();
             for worker in &enc.workers {
                 for range in &worker.pkt_ranges {
                     if stop_flag.load(Ordering::Relaxed) {
@@ -712,7 +836,10 @@ pub fn start_broadcast_sender(
                     };
                     if sent_ok {
                         sent += 1;
-                        if sent.is_multiple_of(64) {
+                        if enc.still_pass && sent.is_multiple_of(STILL_BURST_PACKETS) {
+                            let bursts = (sent / STILL_BURST_PACKETS) as u32;
+                            tokio::time::sleep_until(pass_start + STILL_BURST_INTERVAL * bursts).await;
+                        } else if sent.is_multiple_of(64) {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -808,6 +935,64 @@ mod tests {
         assert!(freeze.is_pending());
         freeze.resume();
         assert!(!cap(&mut out));
+    }
+
+    #[test]
+    fn unchanged_picture_is_sharpened_and_then_sent_lossless() {
+        let fps = 30;
+        // Keyframe just sent, picture never changes again.
+        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step(true, t, t, fps)).collect();
+        assert!(steps[..15].iter().all(|s| *s == H264Step::Delta));
+        let lossless: Vec<_> =
+            (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
+        assert_eq!(lossless, [30, 60, 360]);
+        assert!(!steps.contains(&H264Step::Keyframe));
+        // Moving pictures keep the one-second recovery interval.
+        assert_eq!(next_h264_step(false, 0, fps - 1, fps), H264Step::Delta);
+        assert_eq!(next_h264_step(false, 0, fps, fps), H264Step::Keyframe);
+    }
+
+    #[test]
+    fn still_frame_reaches_the_student_pixel_for_pixel() {
+        let key_b64 = crate::rest::new_show_session_key_b64();
+        let (key, tag) = derive_stream_crypto("sess-1", &key_b64).unwrap();
+        let (w, h) = (150u16, 90u16);
+        // Left half flat, right half incompressible noise that needs 16x16 parts.
+        let mut state = 1u32;
+        let mut bgra = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                for _ in 0..4 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bgra.push(if x < 75 { 40 } else { (state >> 24) as u8 });
+                }
+            }
+        }
+        let frame = CapturedFrame { width: w, height: h, bgra };
+        let mut worker = TileWorker::new(&key, tag).unwrap();
+        let mut seq = 1;
+        worker.seal_still_frame(&frame, &mut seq, &AtomicBool::new(false));
+        assert_eq!(seq as usize, worker.pkt_ranges.len() + 1);
+
+        let mut opener = StreamOpener::new(&key, tag).unwrap();
+        let mut seen = vec![0u8; frame.bgra.len()];
+        let mut finished = false;
+        for r in &worker.pkt_ranges {
+            assert!(r.len() <= 12 + 8 + elab_stream::MAX_SINGLE_MTU_PAYLOAD + 16);
+            match opener.open_packet_event(&worker.pkt_buf[r.clone()], w, h).unwrap() {
+                elab_stream::StreamEvent::Tile(t) => {
+                    let row = usize::from(t.w) * 4;
+                    for (i, line) in t.bgra.chunks_exact(row).enumerate() {
+                        let at = ((usize::from(t.y) + i) * usize::from(w) + usize::from(t.x)) * 4;
+                        seen[at..at + row].copy_from_slice(line);
+                    }
+                }
+                elab_stream::StreamEvent::EndOfFrame { .. } => finished = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(finished);
+        assert!(seen == frame.bgra);
     }
 
     #[test]

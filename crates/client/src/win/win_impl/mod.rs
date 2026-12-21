@@ -196,6 +196,9 @@ static SHOW_STAGING: Mutex<ShowFrameBuffer> = Mutex::new(ShowFrameBuffer {
     height: 0,
     bgra: Vec::new(),
 });
+/// An H.264 frame reached `SHOW_FB` after the last tile: `SHOW_STAGING` holds an older picture and
+/// must be refreshed before tiles (lossless pass over a still picture) are drawn into it.
+static SHOW_STAGING_STALE: AtomicBool = AtomicBool::new(false);
 /// Visible front framebuffer swapped atomically from `SHOW_STAGING` on `EndOfFrame` (`ShowCommit`).
 static SHOW_FB: Mutex<ShowFrameBuffer> = Mutex::new(ShowFrameBuffer {
     width: 0,
