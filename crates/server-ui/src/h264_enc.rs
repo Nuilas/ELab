@@ -97,7 +97,7 @@ mod win_impl {
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-        IMFMediaType, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
         METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
@@ -107,7 +107,7 @@ mod win_impl {
         MFMediaType_Video, MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base,
@@ -133,11 +133,22 @@ mod win_impl {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
+    fn shutdown_mft(mft: &IMFTransform) {
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                let _ = sh.Shutdown();
+            }
+        }
+    }
+
     pub struct MfH264Encoder {
         mft: IMFTransform,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
         async_need_input: u32,
+        is_hardware: bool,
+        hw_stall_ticks: u32,
         _dxgi_mgr: Option<IMFDXGIDeviceManager>,
         _d3d_device: Option<ID3D11Device>,
         width: usize,
@@ -147,6 +158,12 @@ mod win_impl {
         nv12_buf: Vec<u8>,
         mft_provides_samples: bool,
         out_buf_size: u32,
+    }
+
+    impl Drop for MfH264Encoder {
+        fn drop(&mut self) {
+            shutdown_mft(&self.mft);
+        }
     }
 
     // SAFETY: `MfH264Encoder` is created and exclusively owned by the single broadcast blocking
@@ -338,6 +355,8 @@ mod win_impl {
                     codec_api,
                     event_gen,
                     async_need_input: 0,
+                    is_hardware: true,
+                    hw_stall_ticks: 0,
                     _dxgi_mgr: dxgi_mgr,
                     _d3d_device: d3d_device,
                     width: w_even as usize,
@@ -355,6 +374,45 @@ mod win_impl {
     }
 
     impl MfH264Encoder {
+        fn new_software(w_even: u32, h_even: u32, fps: u32) -> Option<Self> {
+            unsafe {
+                let mft: IMFTransform =
+                    CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
+                let (codec_api, mft_provides_samples, out_buf_size) =
+                    configure_encoder_mft(&mft, w_even, h_even, fps)?;
+                Some(Self {
+                    mft,
+                    codec_api,
+                    event_gen: None,
+                    async_need_input: 0,
+                    is_hardware: false,
+                    hw_stall_ticks: 0,
+                    _dxgi_mgr: None,
+                    _d3d_device: None,
+                    width: w_even as usize,
+                    height: h_even as usize,
+                    fps: fps.max(15),
+                    frame_idx: 0,
+                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
+                    mft_provides_samples,
+                    out_buf_size,
+                })
+            }
+        }
+
+        fn fallback_to_software(&mut self) -> bool {
+            if !self.is_hardware {
+                return false;
+            }
+            if let Some(sw) = Self::new_software(self.width as u32, self.height as u32, self.fps) {
+                // Dropping the old `self` calls `shutdown_mft` on the failing hardware encoder.
+                *self = sw;
+                true
+            } else {
+                false
+            }
+        }
+
         pub fn new(w: u16, h: u16, fps: u32) -> Option<Self> {
             let w_even = (w & !1) as u32;
             let h_even = (h & !1) as u32;
@@ -368,27 +426,7 @@ mod win_impl {
             if let Some(hw) = try_new_hardware(w_even, h_even, fps) {
                 return Some(hw);
             }
-            unsafe {
-                let mft: IMFTransform =
-                    CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
-                let (codec_api, mft_provides_samples, out_buf_size) =
-                    configure_encoder_mft(&mft, w_even, h_even, fps)?;
-                Some(Self {
-                    mft,
-                    codec_api,
-                    event_gen: None,
-                    async_need_input: 0,
-                    _dxgi_mgr: None,
-                    _d3d_device: None,
-                    width: w_even as usize,
-                    height: h_even as usize,
-                    fps: fps.max(15),
-                    frame_idx: 0,
-                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
-                    mft_provides_samples,
-                    out_buf_size,
-                })
-            }
+            Self::new_software(w_even, h_even, fps)
         }
 
         unsafe fn drain_one_output(&self, out: &mut EncodedVideoFrame) -> Result<bool, windows::core::HRESULT> {
@@ -457,6 +495,8 @@ mod win_impl {
                 // Async hardware MFT: poll ready events first (non-blocking) to track input slots
                 // and collect any already-finished access units.
                 if let Some(eg) = self.event_gen.clone() {
+                    let mut stream_change = false;
+                    let mut event_err = false;
                     for _ in 0..8 {
                         match eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0)) {
                             Ok(ev) => {
@@ -464,15 +504,39 @@ mod win_impl {
                                 if ty == METransformNeedInput.0 as u32 {
                                     self.async_need_input = self.async_need_input.saturating_add(1);
                                 } else if ty == METransformHaveOutput.0 as u32 {
-                                    let _ = self.drain_one_output(out);
+                                    match self.drain_one_output(out) {
+                                        Err(code) if code == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                            stream_change = true;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(_) => break,
+                            Err(_) => {
+                                event_err = true;
+                                break;
+                            }
                         }
                     }
-                    if self.async_need_input == 0 {
+                    if stream_change || event_err {
+                        self.hw_stall_ticks = self.hw_stall_ticks.saturating_add(10);
+                        if self.fallback_to_software() {
+                            return self.encode(bgra, true, out);
+                        }
                         return !out.annex_b.is_empty();
+                    }
+                    if self.async_need_input == 0 {
+                        if !out.annex_b.is_empty() {
+                            self.hw_stall_ticks = 0;
+                            return true;
+                        }
+                        self.hw_stall_ticks = self.hw_stall_ticks.saturating_add(1);
+                        if self.hw_stall_ticks >= 30 && self.fallback_to_software() {
+                            return self.encode(bgra, true, out);
+                        }
+                        return false;
                     }
                 }
 
@@ -502,11 +566,19 @@ mod win_impl {
 
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    if self.is_hardware {
+                        self.hw_stall_ticks = self.hw_stall_ticks.saturating_add(5);
+                        if self.hw_stall_ticks >= 10 && self.fallback_to_software() {
+                            return self.encode(bgra, true, out);
+                        }
+                    }
                     return false;
                 }
 
                 if let Some(eg) = self.event_gen.clone() {
                     self.async_need_input = self.async_need_input.saturating_sub(1);
+                    let mut stream_change = false;
+                    let mut event_err = false;
                     for _ in 0..8 {
                         match eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0)) {
                             Ok(ev) => {
@@ -514,14 +586,37 @@ mod win_impl {
                                 if ty == METransformNeedInput.0 as u32 {
                                     self.async_need_input = self.async_need_input.saturating_add(1);
                                 } else if ty == METransformHaveOutput.0 as u32 {
-                                    let _ = self.drain_one_output(out);
+                                    match self.drain_one_output(out) {
+                                        Err(code) if code == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                            stream_change = true;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(_) => break,
+                            Err(_) => {
+                                event_err = true;
+                                break;
+                            }
                         }
                     }
-                    return !out.annex_b.is_empty();
+                    if !out.annex_b.is_empty() {
+                        self.hw_stall_ticks = 0;
+                        return true;
+                    }
+                    if stream_change || event_err {
+                        if self.fallback_to_software() {
+                            return self.encode(bgra, true, out);
+                        }
+                        return false;
+                    }
+                    self.hw_stall_ticks = self.hw_stall_ticks.saturating_add(1);
+                    if self.hw_stall_ticks >= 30 && self.fallback_to_software() {
+                        return self.encode(bgra, true, out);
+                    }
+                    return false;
                 }
 
                 // Synchronous MFT: drain any produced H.264 access units immediately.
@@ -533,7 +628,19 @@ mod win_impl {
                         Err(_) => break,
                     }
                 }
-                !out.annex_b.is_empty()
+                if !out.annex_b.is_empty() {
+                    self.hw_stall_ticks = 0;
+                    true
+                } else if self.is_hardware {
+                    self.hw_stall_ticks = self.hw_stall_ticks.saturating_add(1);
+                    if self.hw_stall_ticks >= 30 && self.fallback_to_software() {
+                        self.encode(bgra, true, out)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             }
         }
     }

@@ -167,16 +167,16 @@ mod win_impl {
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-        ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
-        MF_E_NO_MORE_TYPES,
+        ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFShutdown,
+        IMFTransform, MF_E_NO_MORE_TYPES,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
         MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFMediaType_Video,
         MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base,
@@ -202,11 +202,22 @@ mod win_impl {
         ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
     }
 
+    fn shutdown_mft(mft: &IMFTransform) {
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                let _ = sh.Shutdown();
+            }
+        }
+    }
+
     /// Low-latency Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`).
     /// Attaches an `IMFDXGIDeviceManager` when hardware D3D11 is available so Windows enables
     /// DXVA hardware decoding transparently, falling back to CPU decoding otherwise.
     pub struct MfH264Decoder {
         mft: IMFTransform,
+        using_dxva: bool,
+        dxva_lock_failures: u32,
         _dxgi_mgr: Option<IMFDXGIDeviceManager>,
         _d3d_device: Option<ID3D11Device>,
         expected_w: usize,
@@ -224,6 +235,12 @@ mod win_impl {
 
     // SAFETY: Exclusively owned by the single helper pipe reader thread.
     unsafe impl Send for MfH264Decoder {}
+
+    impl Drop for MfH264Decoder {
+        fn drop(&mut self) {
+            shutdown_mft(&self.mft);
+        }
+    }
 
     fn create_d3d11_dxgi_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
         unsafe {
@@ -304,8 +321,11 @@ mod win_impl {
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
                 }
 
+                let using_dxva = dxgi_mgr.is_some();
                 let mut dec = Self {
                     mft,
+                    using_dxva,
+                    dxva_lock_failures: 0,
                     _dxgi_mgr: dxgi_mgr,
                     _d3d_device: d3d_device,
                     expected_w: usize::from(expected_w),
@@ -324,6 +344,21 @@ mod win_impl {
                 let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                 Some(dec)
+            }
+        }
+
+        fn fallback_to_cpu(&mut self) -> bool {
+            if !self.using_dxva {
+                return false;
+            }
+            if let Some(cpu) =
+                Self::build_with_dxva(self.expected_w as u16, self.expected_h as u16, false)
+            {
+                // Dropping the old `self` calls `shutdown_mft` on the failing DXVA decoder.
+                *self = cpu;
+                true
+            } else {
+                false
             }
         }
 
@@ -446,6 +481,7 @@ mod win_impl {
 
                     match hr {
                         Ok(()) => {
+                            let mut ok_this_sample = false;
                             if let Some(s) = returned_sample
                                 && let Ok(cbuf) = s.ConvertToContiguousBuffer()
                             {
@@ -465,8 +501,21 @@ mod win_impl {
                                         out_bgra,
                                     ) {
                                         decoded_dims = Some((self.display_w as u16, self.display_h as u16));
+                                        ok_this_sample = true;
                                     }
                                     let _ = cbuf.Unlock();
+                                }
+                            }
+                            if ok_this_sample {
+                                self.dxva_lock_failures = 0;
+                            } else if self.using_dxva {
+                                self.dxva_lock_failures = self.dxva_lock_failures.saturating_add(1);
+                                if self.dxva_lock_failures >= 5 && self.fallback_to_cpu() {
+                                    return if is_keyframe {
+                                        self.decode(annex_b, true, out_bgra)
+                                    } else {
+                                        None
+                                    };
                                 }
                             }
                         }
