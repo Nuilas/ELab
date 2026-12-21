@@ -138,7 +138,8 @@ mod win_impl {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
         D3D11_CPU_ACCESS_WRITE,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAP_WRITE_DISCARD,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
         D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -147,7 +148,8 @@ mod win_impl {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
         D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
         D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11CreateDevice,
-        D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11Texture2D,
         ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
         ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView,
@@ -165,13 +167,16 @@ mod win_impl {
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-        ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
+        ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+        MF_E_NO_MORE_TYPES,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video,
         MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base,
@@ -198,8 +203,12 @@ mod win_impl {
     }
 
     /// Low-latency Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`).
+    /// Attaches an `IMFDXGIDeviceManager` when hardware D3D11 is available so Windows enables
+    /// DXVA hardware decoding transparently, falling back to CPU decoding otherwise.
     pub struct MfH264Decoder {
         mft: IMFTransform,
+        _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+        _d3d_device: Option<ID3D11Device>,
         expected_w: usize,
         expected_h: usize,
         coded_w: usize,
@@ -216,13 +225,57 @@ mod win_impl {
     // SAFETY: Exclusively owned by the single helper pipe reader thread.
     unsafe impl Send for MfH264Decoder {}
 
+    fn create_d3d11_dxgi_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .ok()?;
+            let device = device?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let mut reset_token = 0u32;
+            let mut mgr: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).ok()?;
+            let mgr = mgr?;
+            mgr.ResetDevice(&device, reset_token).ok()?;
+            Some((device, mgr))
+        }
+    }
+
     impl MfH264Decoder {
-        pub fn new(expected_w: u16, expected_h: u16) -> Option<Self> {
-            ensure_mf_started();
+        fn build_with_dxva(expected_w: u16, expected_h: u16, use_dxva: bool) -> Option<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let mft: IMFTransform =
                     CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
+
+                let (d3d_device, dxgi_mgr) = if use_dxva {
+                    match create_d3d11_dxgi_manager() {
+                        Some((dev, mgr)) => {
+                            if mft
+                                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                                .is_ok()
+                            {
+                                (Some(dev), Some(mgr))
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
 
                 if let Ok(attrs) = mft.GetAttributes() {
                     let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -253,6 +306,8 @@ mod win_impl {
 
                 let mut dec = Self {
                     mft,
+                    _dxgi_mgr: dxgi_mgr,
+                    _d3d_device: d3d_device,
                     expected_w: usize::from(expected_w),
                     expected_h: usize::from(expected_h),
                     coded_w: usize::from(expected_w),
@@ -270,6 +325,15 @@ mod win_impl {
                 let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                 Some(dec)
             }
+        }
+
+        pub fn new(expected_w: u16, expected_h: u16) -> Option<Self> {
+            ensure_mf_started();
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            Self::build_with_dxva(expected_w, expected_h, true)
+                .or_else(|| Self::build_with_dxva(expected_w, expected_h, false))
         }
 
         fn configure_nv12_output(&mut self) -> bool {
