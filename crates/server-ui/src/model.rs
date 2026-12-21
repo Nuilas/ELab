@@ -225,6 +225,8 @@ pub struct AppState {
     pub enroll_code: String,
     pub unlock_on_disconnect: bool,
     pub mcp_screenshot_enabled: bool,
+    pub broadcast_fps: u32,
+    pub broadcast_mode: elab_server_core::broadcast::BroadcastMode,
     pub emergency_configured: bool,
     pub emergency_pass_edit: rune::TextEdit,
     pub backup_path_edit: rune::TextEdit,
@@ -288,6 +290,8 @@ impl AppState {
             enroll_code: "------".into(),
             unlock_on_disconnect: true,
             mcp_screenshot_enabled: false,
+            broadcast_fps: 30,
+            broadcast_mode: elab_server_core::broadcast::BroadcastMode::Auto,
             emergency_configured: false,
             emergency_pass_edit: rune::TextEdit::default(),
             backup_path_edit: rune::TextEdit::default(),
@@ -429,6 +433,8 @@ impl AppState {
             enroll_code: "482 917".into(),
             unlock_on_disconnect: true,
             mcp_screenshot_enabled: false,
+            broadcast_fps: 30,
+            broadcast_mode: elab_server_core::broadcast::BroadcastMode::Auto,
             emergency_configured: false,
             emergency_pass_edit: rune::TextEdit::default(),
             backup_path_edit: rune::TextEdit::default(),
@@ -1309,6 +1315,8 @@ impl AppState {
             b.send(UiCommand::SetSettings {
                 unlock_on_disconnect: self.unlock_on_disconnect,
                 mcp_screenshot: self.mcp_screenshot_enabled,
+                broadcast_fps: self.broadcast_fps,
+                broadcast_mode: self.broadcast_mode,
             });
         }
     }

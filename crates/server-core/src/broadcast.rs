@@ -7,15 +7,73 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use elab_proto::messages::ShowStartMsg;
 use elab_stream::{StreamSealer, TILE_SIZE, multicast_group_from_ca};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
+
+/// Delivery mode for teacher screen broadcast (`7445/udp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BroadcastMode {
+    /// Unicast for 1..=MAX_UNICAST_PEERS (Wi-Fi/VM safe), multicast above that.
+    #[default]
+    Auto,
+    /// Always send a single multicast stream (`239.255.x.y`).
+    Multicast,
+    /// Always send unicast copies directly to each active target student PC.
+    Unicast,
+}
+
+impl BroadcastMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Multicast => 1,
+            Self::Unicast => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Multicast,
+            2 => Self::Unicast,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Multicast => "multicast",
+            Self::Unicast => "unicast",
+        }
+    }
+}
+
+/// Normalizes configured broadcast FPS to the supported values (`30` or `60`).
+pub const fn normalize_broadcast_fps(fps: u32) -> u32 {
+    if fps >= 60 { 60 } else { 30 }
+}
+
+/// Runtime options passed when starting a broadcast sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastOptions {
+    pub fps: u32,
+    pub mode: BroadcastMode,
+}
+
+impl Default for BroadcastOptions {
+    fn default() -> Self {
+        Self { fps: 30, mode: BroadcastMode::Auto }
+    }
+}
 
 /// Top-down 32-bit BGRA frame captured from the teacher display.
 #[derive(Clone, Debug, Default)]
@@ -83,6 +141,7 @@ pub struct BroadcastSender {
     stop: Arc<AtomicBool>,
     force_full_refresh: Arc<AtomicBool>,
     unicast_peers: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    mode: Arc<AtomicU8>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -99,6 +158,11 @@ impl BroadcastSender {
         if let Ok(mut g) = self.unicast_peers.lock() {
             *g = peers;
         }
+    }
+
+    /// Updates delivery mode (`Auto` / `Multicast` / `Unicast`) without restarting the stream.
+    pub fn set_mode(&self, mode: BroadcastMode) {
+        self.mode.store(mode.as_u8(), Ordering::Release);
     }
 }
 
@@ -207,6 +271,7 @@ struct BroadcastEncoderState {
     h264_frame: EncodedVideoFrame,
     h264_frame_id: u16,
     h264_ticks_since_kf: u32,
+    target_fps: u32,
     max_w: u16,
     max_h: u16,
     seq: u64,
@@ -264,13 +329,14 @@ impl BroadcastEncoderState {
                 self.h264_enc = None;
             }
             if self.h264_enc.is_none()
-                && let Some(enc) = factory(w, h, 30)
+                && let Some(enc) = factory(w, h, self.target_fps)
             {
                 self.h264_enc = Some((w, h, enc));
-                self.h264_ticks_since_kf = 30;
+                self.h264_ticks_since_kf = self.target_fps;
             }
             if let Some((_, _, enc)) = self.h264_enc.as_mut() {
-                let force_kf = force_full || !self.has_prev || self.h264_ticks_since_kf >= 30;
+                let force_kf =
+                    force_full || !self.has_prev || self.h264_ticks_since_kf >= self.target_fps;
                 // Static desktop optimization: send 0 bytes when pixels did not change and no IDR is due.
                 if !force_kf && self.has_prev && self.frame_buf.bgra == self.prev_frame {
                     self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
@@ -358,8 +424,9 @@ impl BroadcastEncoderState {
             }
         }
         // Fast initial sweep (every 2 ticks for ~2s) so newly joined students converge quickly,
-        // then calm rolling refresh (every 8 ticks, ~4.5s full sweep at 30 FPS).
-        let refresh_stride = if self.tick_idx < 60 { 2 } else { 8 };
+        // then calm rolling refresh (every 8 ticks).
+        let fast_ticks = (self.target_fps as usize).saturating_mul(2);
+        let refresh_stride = if self.tick_idx < fast_ticks { 2 } else { 8 };
         let refresh_row = if rows > 0 && self.tick_idx.is_multiple_of(refresh_stride) {
             Some((self.tick_idx / refresh_stride) % rows)
         } else {
@@ -465,16 +532,15 @@ impl BroadcastEncoderState {
     }
 }
 
-/// Spawns the live `7445/udp` (TTL=1) encrypted tile broadcaster.
-/// Static screen regions send 0 bytes; changed 64x64 tiles are hybrid-compressed in parallel
-/// across 4 worker threads (lossless zstd when <= 1320 B, else JPEG so every datagram fits
-/// in a single MTU without IP fragmentation) and sealed with AES-256-GCM at up to 30 FPS.
-/// Uses UDP unicast for 1..=6 peers (full Wi-Fi link speed + MAC ACK) and multicast above that.
+/// Spawns the live `7445/udp` (TTL=1) encrypted broadcaster.
+/// Static screen regions send 0 bytes; prefers H.264 Low-Latency stream with 64x64 hybrid
+/// zstd/JPEG tile fallback sealed with AES-256-GCM at the configured FPS (30 or 60).
 pub fn start_broadcast_sender(
     msg: ShowStartMsg,
     capturer: FrameCapturer,
     h264_factory: Option<VideoEncoderFactory>,
     initial_peers: Vec<Ipv4Addr>,
+    options: BroadcastOptions,
 ) -> BroadcastSender {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -482,6 +548,9 @@ pub fn start_broadcast_sender(
     let refresh_flag = force_full_refresh.clone();
     let unicast_peers = Arc::new(std::sync::Mutex::new(initial_peers));
     let peers_ref = unicast_peers.clone();
+    let mode = Arc::new(AtomicU8::new(options.mode.as_u8()));
+    let mode_ref = mode.clone();
+    let target_fps = normalize_broadcast_fps(options.fps);
 
     let task = tokio::spawn(async move {
         let Ok(mcast) = msg.multicast_group.parse::<Ipv4Addr>() else {
@@ -512,7 +581,8 @@ pub fn start_broadcast_sender(
             h264_enc: None,
             h264_frame: EncodedVideoFrame::default(),
             h264_frame_id: 1,
-            h264_ticks_since_kf: 60,
+            h264_ticks_since_kf: target_fps,
+            target_fps,
             max_w: msg.width,
             max_h: msg.height,
             seq: 1,
@@ -524,7 +594,8 @@ pub fn start_broadcast_sender(
             jobs: Vec::with_capacity(512),
             tick_idx: 0,
         });
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        let tick_ms = if target_fps >= 60 { 16 } else { 33 };
+        let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -548,7 +619,13 @@ pub fn start_broadcast_sender(
             };
 
             let peers_snap: Vec<Ipv4Addr> = peers_ref.lock().map(|g| g.clone()).unwrap_or_default();
-            let use_unicast = !peers_snap.is_empty() && peers_snap.len() <= MAX_UNICAST_PEERS;
+            let use_unicast = match BroadcastMode::from_u8(mode_ref.load(Ordering::Acquire)) {
+                BroadcastMode::Auto => {
+                    !peers_snap.is_empty() && peers_snap.len() <= MAX_UNICAST_PEERS
+                }
+                BroadcastMode::Unicast => !peers_snap.is_empty(),
+                BroadcastMode::Multicast => false,
+            };
             let mut sent = 0usize;
             for worker in &enc.workers {
                 for range in &worker.pkt_ranges {
@@ -583,6 +660,7 @@ pub fn start_broadcast_sender(
         stop,
         force_full_refresh,
         unicast_peers,
+        mode,
         task,
     }
 }

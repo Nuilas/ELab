@@ -1071,7 +1071,7 @@ fn settings_tab_matches(tab: SettingsTab, query: &str) -> bool {
     let keywords = match tab {
         SettingsTab::Freeze => "dondurma uwf overlay bakım çöz temizle labveri o:",
         SettingsTab::Restrictions => "kısıtlama site engel hosts oyun alan adı uwf",
-        SettingsTab::General => "genel görünüm tema koyu açık sistem bağlantı kilit mcp kvkk gizlilik",
+        SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp kvkk gizlilik",
         SettingsTab::Enroll => "kayıt kaldırma istemci kod pin pc",
         SettingsTab::Security => "güvenlik ca sertifika parmak izi anahtar",
         SettingsTab::Maintenance => "güncelleme yedek sürüm github kanal test kararlı yeniden başlat backup",
@@ -1146,6 +1146,92 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .child(appearance_seg),
                 ),
         )
+        .child(el().h(6.0))
+        .child(settings_group_title("Yayın Seçenekleri", k))
+        .child({
+            use elab_server_core::broadcast::BroadcastMode;
+            let fps_seg = row()
+                .padding(2.0)
+                .gap(2.0)
+                .radius(8.0)
+                .fill(sp.seg_bg)
+                .border(1.0, sp.card_border)
+                .child(seg_btn(
+                    "fps-30".into(),
+                    "30 FPS",
+                    s.broadcast_fps < 60,
+                    sp,
+                    k,
+                    |st: &mut AppState| {
+                        st.broadcast_fps = 30;
+                        st.sync_settings_to_bridge();
+                    },
+                ))
+                .child(seg_btn(
+                    "fps-60".into(),
+                    "60 FPS",
+                    s.broadcast_fps >= 60,
+                    sp,
+                    k,
+                    |st: &mut AppState| {
+                        st.broadcast_fps = 60;
+                        st.sync_settings_to_bridge();
+                    },
+                ));
+            let mode_seg = row()
+                .padding(2.0)
+                .gap(2.0)
+                .radius(8.0)
+                .fill(sp.seg_bg)
+                .border(1.0, sp.card_border)
+                .child(seg_btn(
+                    "bmode-auto".into(),
+                    "Otomatik",
+                    s.broadcast_mode == BroadcastMode::Auto,
+                    sp,
+                    k,
+                    |st: &mut AppState| {
+                        st.broadcast_mode = BroadcastMode::Auto;
+                        st.sync_settings_to_bridge();
+                    },
+                ))
+                .child(seg_btn(
+                    "bmode-mcast".into(),
+                    "Multicast",
+                    s.broadcast_mode == BroadcastMode::Multicast,
+                    sp,
+                    k,
+                    |st: &mut AppState| {
+                        st.broadcast_mode = BroadcastMode::Multicast;
+                        st.sync_settings_to_bridge();
+                    },
+                ))
+                .child(seg_btn(
+                    "bmode-ucast".into(),
+                    "Unicast",
+                    s.broadcast_mode == BroadcastMode::Unicast,
+                    sp,
+                    k,
+                    |st: &mut AppState| {
+                        st.broadcast_mode = BroadcastMode::Unicast;
+                        st.sync_settings_to_bridge();
+                    },
+                ));
+            omp_card(sp)
+                .child(settings_row(
+                    "Yayın akıcılığı",
+                    "60 FPS daha akıcıdır; bir sonraki yayında geçerli olur (10 Mbps tavan).",
+                    fps_seg,
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Yayın yöntemi",
+                    "Otomatik: 1–6 PC'de unicast (Wi-Fi/VM uyumlu), 7+ PC'de multicast.",
+                    mode_seg,
+                    k,
+                ))
+        })
         .child(el().h(6.0))
         .child(settings_group_title("Bağlantı ve Gizlilik", k))
         .child(

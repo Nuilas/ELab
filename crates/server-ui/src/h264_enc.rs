@@ -153,7 +153,7 @@ mod win_impl {
                     CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
 
                 let codec_api: Option<ICodecAPI> = mft.cast().ok();
-                let target_bps = 6_000_000u32;
+                let target_bps = if fps >= 60 { 10_000_000u32 } else { 6_000_000u32 };
                 let gop_frames = fps.max(15);
                 let apply_low_latency = |api: &ICodecAPI| {
                     let v_true = VARIANT::from(true);
@@ -165,7 +165,7 @@ mod win_impl {
                     let v_zero = VARIANT::from(0u32);
                     let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_zero);
-                    let v_buf = VARIANT::from(300_000u32);
+                    let v_buf = VARIANT::from(if fps >= 60 { 500_000u32 } else { 300_000u32 });
                     let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
                     let v_gop = VARIANT::from(gop_frames);
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);

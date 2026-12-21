@@ -312,8 +312,18 @@ pub fn start_live_broadcast_with_source(
     }
     let initial_peers = collect_broadcast_peer_ips(&sessions.senders, &excluded_hosts);
     let h264_factory = sessions.h264_encoder_factory.clone();
+    let options = crate::broadcast::BroadcastOptions {
+        fps: hub.broadcast_fps,
+        mode: hub.broadcast_mode,
+    };
     let sender = effective_capturer.map(|capturer| {
-        crate::broadcast::start_broadcast_sender(msg.clone(), capturer, h264_factory, initial_peers)
+        crate::broadcast::start_broadcast_sender(
+            msg.clone(),
+            capturer,
+            h264_factory,
+            initial_peers,
+            options,
+        )
     });
     sessions.broadcast = Some(ActiveBroadcast {
         sender,

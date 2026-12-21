@@ -53,7 +53,12 @@ pub enum UiCommand {
     ToggleEnroll { open: bool },
     RotateEnrollCode,
     DecideMcpApproval { approval_id: String, approved: bool },
-    SetSettings { unlock_on_disconnect: bool, mcp_screenshot: bool },
+    SetSettings {
+        unlock_on_disconnect: bool,
+        mcp_screenshot: bool,
+        broadcast_fps: u32,
+        broadcast_mode: elab_server_core::broadcast::BroadcastMode,
+    },
     SetEmergencyPassword { password: String },
     StartClientUpdate,
     CheckUpdates,
@@ -666,6 +671,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     (!h.emergency_hash.is_empty()).hash(&mut hasher);
                     h.unlock_on_disconnect.hash(&mut hasher);
                     h.mcp_screenshot_enabled.hash(&mut hasher);
+                    h.broadcast_fps.hash(&mut hasher);
+                    h.broadcast_mode.hash(&mut hasher);
                     h.alerts.len().hash(&mut hasher);
                     if let Some(e) = h.audit.recent(1).last() {
                         e.timestamp.hash(&mut hasher);
@@ -748,6 +755,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         emergency_configured,
                         unlock_on_disconnect,
                         mcp_screenshot_enabled,
+                        broadcast_fps,
+                        broadcast_mode,
                         audit_snap,
                     ) = {
                         let mut h = hub.lock().await;
@@ -776,6 +785,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             !h.emergency_hash.is_empty(),
                             h.unlock_on_disconnect,
                             h.mcp_screenshot_enabled,
+                            h.broadcast_fps,
+                            h.broadcast_mode,
                             h.audit.clone(),
                         )
                     };
@@ -833,6 +844,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         ui.emergency_configured = emergency_configured;
                         ui.unlock_on_disconnect = unlock_on_disconnect;
                         ui.mcp_screenshot_enabled = mcp_screenshot_enabled;
+                        ui.broadcast_fps = broadcast_fps;
+                        ui.broadcast_mode = broadcast_mode;
                         ui.audit = audit_snap;
                         let new_upd_ver = update_summary.as_ref().map(|u| u.version.clone());
                         let old_upd_ver = ui.update_job.as_ref().map(|u| u.version.clone());
@@ -1350,18 +1363,34 @@ async fn apply_ui_command(
             let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
             let _ = elab_server_core::rest::decide_approval(&shared, "app", &approval_id, approved).await;
         }
-        UiCommand::SetSettings { unlock_on_disconnect, mcp_screenshot } => {
+        UiCommand::SetSettings {
+            unlock_on_disconnect,
+            mcp_screenshot,
+            broadcast_fps,
+            broadcast_mode,
+        } => {
+            let fps = elab_server_core::broadcast::normalize_broadcast_fps(broadcast_fps);
             {
                 let mut h = hub.lock().await;
                 h.unlock_on_disconnect = unlock_on_disconnect;
                 h.mcp_screenshot_enabled = mcp_screenshot;
+                h.broadcast_fps = fps;
+                h.broadcast_mode = broadcast_mode;
                 h.audit.record(
                     "app",
                     "settings.update",
                     vec![],
-                    format!("unlock_on_disconnect={unlock_on_disconnect} mcp_screenshot={mcp_screenshot}"),
+                    format!(
+                        "unlock_on_disconnect={unlock_on_disconnect} mcp_screenshot={mcp_screenshot} broadcast_fps={fps} broadcast_mode={}",
+                        broadcast_mode.as_str()
+                    ),
                 );
                 persist_hub_and_audit(store, &h);
+            }
+            if let Some(active) = sessions.lock().await.broadcast.as_ref()
+                && let Some(sender) = active.sender.as_ref()
+            {
+                sender.set_mode(broadcast_mode);
             }
             broadcast_client_config(hub, sessions).await;
         }
