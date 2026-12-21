@@ -247,12 +247,21 @@ async fn revoke_host(
     hub.revoke_host(&actor, &id).map_err(|_| StatusCode::NOT_FOUND)?;
     st.persist(&hub);
     drop(hub);
+    let mut stop_broadcast_targets: Vec<crate::transport::ClientTx> = Vec::new();
+    let mut stopped_student_broadcast = false;
     {
         let mut s = st.sessions.lock().await;
         if let Some(tx) = s.senders.remove(&id) {
             let _ = tx.shutdown.send(true);
         }
-        if let Some(active) = s.broadcast.as_ref()
+        if s.broadcast
+            .as_ref()
+            .is_some_and(|b| b.source_host_id.as_deref() == Some(id.as_str()))
+        {
+            let _ = s.broadcast.take();
+            stopped_student_broadcast = true;
+            stop_broadcast_targets = s.senders.values().cloned().collect();
+        } else if let Some(active) = s.broadcast.as_ref()
             && let Some(sender) = active.sender.as_ref()
         {
             sender.set_unicast_peers(crate::transport::collect_broadcast_peer_ips(
@@ -262,6 +271,21 @@ async fn revoke_host(
         }
         s.thumbs.remove(&id);
         let _ = s.remote.on_disconnect(&id);
+    }
+    if stopped_student_broadcast {
+        let mut hub = st.hub.lock().await;
+        hub.broadcast_active = false;
+        hub.audit.record(&actor, "broadcast.source_revoked", vec![id.clone()], "stopped");
+        st.persist(&hub);
+        drop(hub);
+        let stop_frame = elab_proto::Frame {
+            kind: elab_proto::FrameKind::ShowStop,
+            header_json: "{}".into(),
+            payload: Vec::new(),
+        };
+        for tx in stop_broadcast_targets {
+            let _ = tx.control.send(stop_frame.clone()).await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

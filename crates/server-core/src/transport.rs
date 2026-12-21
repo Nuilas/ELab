@@ -1807,12 +1807,14 @@ where
                 sender.set_unicast_peers(collect_broadcast_peer_ips(&s.senders, &active.excluded_hosts));
             }
             let mut stop_broadcast_targets: Vec<ClientTx> = Vec::new();
+            let mut stopped_student_broadcast = false;
             if s.broadcast
                 .as_ref()
                 .is_some_and(|b| b.source_host_id.as_deref() == Some(host_id.as_str()))
             {
                 let _ = s.broadcast.take();
                 h.broadcast_active = false;
+                stopped_student_broadcast = true;
                 stop_broadcast_targets = s.senders.values().cloned().collect();
             }
             let remote_ended = s.remote.on_disconnect(&host_id);
@@ -1822,7 +1824,7 @@ where
             if let Some(e) = remote_ended {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "remote.ended", &host_id, &e.reason);
             }
-            if !stop_broadcast_targets.is_empty() {
+            if stopped_student_broadcast {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "broadcast.source_disconnected", &host_id, "stopped");
                 drop(s);
                 drop(h);

@@ -436,8 +436,21 @@ impl ServerHub {
                 clean.push(norm);
             }
         }
+        let next_version = self.sites_version + 1;
+        let preview = elab_proto::messages::ClientAction::SitesSet {
+            version: next_version,
+            enabled: true,
+            domains: clean.clone(),
+        };
+        if let Ok(json_len) = serde_json::to_vec(&preview).map(|v| v.len())
+            && json_len > elab_proto::MAX_HEADER_BYTES.saturating_sub(512)
+        {
+            return Err(HubError::Validation(ValidationError::SiteListTooLarge(
+                clean.len(),
+            )));
+        }
         self.blocked_sites = clean;
-        self.sites_version += 1;
+        self.sites_version = next_version;
         self.audit.record(actor, "sites.put", vec![format!("v{}", self.sites_version)], "ok");
         Ok(self.sites_version)
     }
