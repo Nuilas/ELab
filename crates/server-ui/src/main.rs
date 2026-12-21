@@ -18,7 +18,6 @@ mod self_update;
 mod theme;
 mod views;
 
-use elab_proto::PROTOCOL_VERSION;
 use model::{
     AppState, FilterKind, FreezeStatus, MarqueeDrag, MonitorLayout, PcEntry, PcStatus,
     PowerConfirmAction, SettingsTab,
@@ -1204,7 +1203,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if s.settings_open {
         let panel = k.elevate(
-            settings_view(s, dark, PROTOCOL_VERSION, k).token_motion(k.motion.overlay),
+            settings_view(s, dark, k).token_motion(k.motion.overlay),
             &k.elevation.overlay,
         );
         rune_kit_core::headless::Dialog::new("settings-modal")

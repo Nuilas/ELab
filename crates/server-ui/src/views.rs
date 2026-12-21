@@ -1427,39 +1427,85 @@ fn client_version_summary(s: &AppState) -> String {
     out
 }
 
-fn updater_state_text(u: &elab_update::ipc::UpdaterStatus) -> String {
-    use elab_update::ipc::UpdaterState as S;
-    match u.state {
-        S::Idle => match &u.available {
-            Some(r) => format!("{} bulundu", r.version),
-            None => "Güncel".into(),
-        },
-        S::Checking => "GitHub yoklanıyor…".into(),
-        S::Downloading => format!("İndiriliyor… %{}", u.download_percent),
-        S::Ready => format!("{} indirildi ve doğrulandı — üst bardan yeniden başlatın", u.ready_version.as_deref().unwrap_or("?")),
-        S::Installing => "Kuruluyor…".into(),
-        S::Error => format!("Hata: {}", u.last_error),
-    }
-}
-
-/// Ayarlar → Bakım: installed/latest version, release notes, last check, channel.
+/// Ayarlar → Bakım: installed/latest version, release notes, update button, channel.
 fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     use elab_update::github::Channel;
+    use elab_update::ipc::UpdaterState as S;
     let c = &k.c;
-    let status_sub = match (&s.updater, &s.updater_error) {
-        (_, Some(_)) => "Güncelleme servisine ulaşılamıyor.".to_owned(),
-        (None, None) => "Güncelleme servisi soruluyor…".to_owned(),
-        (Some(u), None) => {
-            let last = if u.last_check_unix > 0 {
-                chrono::DateTime::from_timestamp(u.last_check_unix, 0)
-                    .map(|d| d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string())
-                    .unwrap_or_default()
-            } else {
-                "henüz yapılmadı".into()
-            };
-            format!("{} · Son kontrol: {last}", updater_state_text(u))
-        }
+
+    let status_sub: Option<String> = match (&s.updater, &s.updater_error) {
+        (_, Some(_)) => None,
+        (None, None) => None,
+        (Some(u), None) => match u.state {
+            S::Idle => u.available.as_ref().map(|r| format!("{} kullanılabilir", r.version)),
+            S::Checking => None,
+            S::Downloading => None,
+            S::Ready => Some(format!(
+                "{} kuruluma hazır",
+                u.ready_version.as_deref().unwrap_or("Yeni sürüm")
+            )),
+            S::Installing => None,
+            S::Error => Some(format!("Hata: {}", u.last_error)),
+        },
     };
+
+    let update_btn = if s.restart_pending
+        || s.updater.as_ref().is_some_and(|u| u.state == S::Installing)
+    {
+        Button::new("Güncelleniyor…")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|_: &mut AppState| {})
+            .build(k)
+            .key("btn-check-updates")
+    } else if let Some(u) = &s.updater {
+        match u.state {
+            S::Checking => Button::new("Kontrol ediliyor…")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|_: &mut AppState| {})
+                .build(k)
+                .key("btn-check-updates"),
+            S::Downloading => Button::new(format!("İndiriliyor… %{}", u.download_percent))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|_: &mut AppState| {})
+                .build(k)
+                .key("btn-check-updates"),
+            S::Ready => Button::new("Yeniden başlat ve güncelle")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::restart_for_update)
+                .build(k)
+                .key("btn-check-updates"),
+            S::Idle | S::Error | S::Installing => Button::new("Güncelle")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::check_updates_now)
+                .build(k)
+                .key("btn-check-updates"),
+        }
+    } else {
+        Button::new("Güncelle")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(AppState::check_updates_now)
+            .build(k)
+            .key("btn-check-updates")
+    };
+
+    let mut left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(format!("ELab {}", env!("CARGO_PKG_VERSION")))
+                .font(k.ty.small_medium)
+                .color(c.text_base),
+        );
+    if let Some(sub) = status_sub {
+        left = left.child(text(sub).font(k.ty.small).color(c.text_muted));
+    }
 
     let mut card = omp_card(sp).child(
         row()
@@ -1468,28 +1514,8 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             .py(12.0)
             .gap(12.0)
             .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(text(format!("ELab {}", env!("CARGO_PKG_VERSION"))).font(k.ty.small_medium).color(c.text_base))
-                            .child(Badge::new(format!("Protokol {}", elab_proto::PROTOCOL_VERSION)).variant(BadgeVariant::Subtle).build(k)),
-                    )
-                    .child(text(status_sub).font(k.ty.small).color(c.text_muted)),
-            )
-            .child(
-                Button::new("Şimdi kontrol et")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(AppState::check_updates_now)
-                    .build(k)
-                    .key("btn-check-updates"),
-            ),
+            .child(left)
+            .child(update_btn),
     );
 
     if embedded_release_pubkey().is_err() {
@@ -1517,19 +1543,6 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             ),
         );
     } else if let Some(u) = &s.updater {
-        if !u.last_install.is_empty() {
-            card = card.child(settings_row_divider(sp)).child(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .py(10.0)
-                    .gap(12.0)
-                    .center_y()
-                    .child(text("Son kurulum").font(k.ty.small_medium).color(c.text_base))
-                    .child(el().grow(1.0))
-                    .child(text(u.last_install.clone()).font(k.ty.small).color(c.text_muted).truncate()),
-            );
-        }
         if let Some(r) = &u.available {
             let title = if r.prerelease { format!("Yenilikler — {} (Test)", r.version) } else { format!("Yenilikler — {}", r.version) };
             card = card.child(settings_row_divider(sp)).child(
@@ -1808,7 +1821,7 @@ fn settings_audit_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .child(card)
 }
 
-pub(crate) fn settings_view(s: &AppState, dark: bool, proto_version: u16, k: &Kit) -> El {
+pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
     let c = &k.c;
     let sp = SettingsPalette::for_mode(dark);
     let enroll_badge = s.enroll_open.then_some(("Açık", BadgeVariant::Accent));
@@ -1921,12 +1934,6 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, proto_version: u16, k: &Ki
                 .child(
                     text(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .font(k.ty.small)
-                        .color(c.text_faint),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text(format!("proto v{proto_version}"))
-                        .font(k.ty.mono)
                         .color(c.text_faint),
                 ),
         );
