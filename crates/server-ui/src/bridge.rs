@@ -366,7 +366,20 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             crate::self_update::cleanup_old_relaunchers();
             let sessions = Arc::new(Mutex::new(initial_sessions));
 
-            let _tasks = start_live_server_tasks(store.clone(), hub.clone(), sessions.clone()).await;
+            let _tasks = match start_live_server_tasks(store.clone(), hub.clone(), sessions.clone()).await {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    let msg = format!("Sunucu dinleyicisi (7080/7443) başlatılamadı: {e}");
+                    {
+                        let mut h = hub.lock().await;
+                        h.audit.record("app", "server.start_error", vec![], &msg);
+                    }
+                    handle.update(move |ui, _| {
+                        ui.status_banner = Some(msg);
+                    });
+                    None
+                }
+            };
 
             // Dedicated ~30 Hz poller for open remote viewer windows; sleeps 250 ms when idle.
             let remote_sessions_arc = sessions.clone();

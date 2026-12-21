@@ -68,7 +68,10 @@ Name: "{autodesktop}\ELab"; Filename: "{app}\ELab.exe"; Components: teacher
 ; öncesinde tek seferde sıkılaştırılır. Sunucu klasörü için devralma önce SYSTEM + Administrators ile
 ; kesilir, öğretmen hesabı ayrı komutta eklenir.
 Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"; Components: teacher; Flags: runhidden waituntilterminated; StatusMsg: "Sunucu klasörü izinleri sıkılaştırılıyor..."
-Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /grant ""{username}:(OI)(CI)F"""; Components: teacher; Flags: runhidden waituntilterminated
+; Bilgisayar adı ile kullanıcı adı aynı olduğunda (ör. LAB5-OGRETMEN\LAB5-OGRETMEN) yalın
+; `{username}` icacls tarafından bilgisayar domain SID'si olarak çözümlenip kullanıcıyı dışarıda
+; bırakabilir; `domain\kullanıcı` biçimi bu çakışmayı önler.
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /grant ""{%USERDOMAIN|{computername}}\{username}:(OI)(CI)F"""; Components: teacher; Flags: runhidden waituntilterminated
 ; Güncelleyici servisini (yeniden) kaydet ve başlat; staging klasörü {app}\guncelleme
 ; Program Files altında kalır (standart kullanıcı yazamaz).
 Filename: "{app}\elab-updater.exe"; Parameters: "install"; Components: teacher; Flags: runhidden waituntilterminated; StatusMsg: "Güncelleme servisi kuruluyor..."
