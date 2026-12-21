@@ -591,24 +591,65 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     wr.flush().await
 }
 
-/// Sends a real Wake-on-LAN magic packet to both the subnet broadcast and `255.255.255.255` on UDP 9 & 7.
-pub async fn send_wol_packet(mac_str: &str, subnet_broadcast: Option<Ipv4Addr>) -> std::io::Result<()> {
+/// Sends a real Wake-on-LAN magic packet (`6x 0xFF + 16x MAC`) on UDP ports 9 & 7.
+/// When `peer_ip` (last known IPv4 of the target PC) is provided, probes the OS routing table
+/// to bind directly to the lab NIC's local IPv4 and transmits to both the directed `/24` subnet
+/// broadcast and `255.255.255.255` in 2 bursts (prevents multi-NIC Windows from sending WoL out
+/// the wrong virtual/Wi-Fi adapter).
+pub async fn send_wol_packet(mac_str: &str, peer_ip: Option<Ipv4Addr>) -> std::io::Result<()> {
     let mac = parse_mac(mac_str)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let pkt = build_magic_packet(mac);
-    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
-    sock.set_broadcast(true)?;
+
+    let mut bind_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut dest_ips: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
+
+    if let Some(ip) = peer_ip {
+        let o = ip.octets();
+        let bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
+        if !dest_ips.contains(&bcast) {
+            dest_ips.push(bcast);
+        }
+        if !dest_ips.contains(&ip) {
+            dest_ips.push(ip);
+        }
+        // Learn the exact local IPv4 of the NIC that routes to `ip` (0.05 ms, no shell/unsafe).
+        if let Ok(probe) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
+            && probe.connect(SocketAddrV4::new(ip, 9)).await.is_ok()
+            && let Ok(SocketAddr::V4(local)) = probe.local_addr()
+            && !local.ip().is_unspecified()
+            && !local.ip().is_loopback()
+        {
+            bind_ips.push(*local.ip());
+        }
+    }
+    bind_ips.push(Ipv4Addr::UNSPECIFIED);
+
     let mut sent_any = false;
     let mut last_err: Option<std::io::Error> = None;
-    for port in [9u16, 7u16] {
-        match sock.send_to(&pkt, SocketAddrV4::new(Ipv4Addr::BROADCAST, port)).await {
-            Ok(_) => sent_any = true,
-            Err(e) => last_err = Some(e),
+    for burst in 0..2 {
+        if burst > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(bcast) = subnet_broadcast {
-            match sock.send_to(&pkt, SocketAddrV4::new(bcast, port)).await {
-                Ok(_) => sent_any = true,
-                Err(e) => last_err = Some(e),
+        for &bind_ip in &bind_ips {
+            let sock = match UdpSocket::bind(SocketAddrV4::new(bind_ip, 0)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if let Err(e) = sock.set_broadcast(true) {
+                last_err = Some(e);
+                continue;
+            }
+            for &dst_ip in &dest_ips {
+                for port in [9u16, 7u16] {
+                    match sock.send_to(&pkt, SocketAddrV4::new(dst_ip, port)).await {
+                        Ok(_) => sent_any = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
             }
         }
     }

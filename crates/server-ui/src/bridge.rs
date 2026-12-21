@@ -922,15 +922,17 @@ async fn apply_ui_command(
             }
         }
         UiCommand::WakeHost { host_id } => {
-            let mac = {
+            let target = {
                 let mut h = hub.lock().await;
-                let mac = h.hosts.get(&host_id).map(|x| x.mac.clone());
+                let target = h.hosts.get(&host_id).map(|x| {
+                    (x.mac.clone(), x.ip.parse::<std::net::Ipv4Addr>().ok())
+                });
                 h.audit.record("app", "wake", vec![host_id.clone()], "ok");
                 persist_hub_and_audit(store, &h);
-                mac
+                target
             };
-            if let Some(mac) = mac.filter(|m| !m.is_empty()) {
-                let _ = send_wol_packet(&mac, None).await;
+            if let Some((mac, peer_ip)) = target.filter(|(m, _)| !m.is_empty()) {
+                let _ = send_wol_packet(&mac, peer_ip).await;
             }
         }
         UiCommand::PowerHost { host_id, kind } => {

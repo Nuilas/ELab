@@ -749,10 +749,14 @@ async fn dispatch_live_action(
             "show_stop" => hub.broadcast_active = false,
             _ => {}
         }
-        let macs: Vec<String> = if action == "wake" {
+        let macs: Vec<(String, Option<std::net::Ipv4Addr>)> = if action == "wake" {
             targets
                 .iter()
-                .filter_map(|id| hub.hosts.get(id).map(|h| h.mac.clone()))
+                .filter_map(|id| {
+                    hub.hosts.get(id).map(|h| {
+                        (h.mac.clone(), h.ip.parse::<std::net::Ipv4Addr>().ok())
+                    })
+                })
                 .collect()
         } else {
             Vec::new()
@@ -778,8 +782,8 @@ async fn dispatch_live_action(
     let mut offline = 0usize;
 
     if action == "wake" && st.store.is_some() {
-        for mac in &wol_macs {
-            if send_wol_packet(mac, None).await.is_ok() {
+        for (mac, peer_ip) in &wol_macs {
+            if send_wol_packet(mac, *peer_ip).await.is_ok() {
                 dispatched += 1;
             }
         }
@@ -1713,7 +1717,7 @@ pub async fn start_client_update(
             let woken = !h.online && wake && !h.mac.is_empty();
             job.add_target(id, woken, now);
             if woken {
-                wol_macs.push(h.mac.clone());
+                wol_macs.push((h.mac.clone(), h.ip.parse::<std::net::Ipv4Addr>().ok()));
             } else if h.online {
                 online.push((id.clone(), h.app_version.clone()));
             }
@@ -1758,8 +1762,8 @@ pub async fn start_client_update(
     }
     let mut woken = 0usize;
     if st.store.is_some() {
-        for mac in &wol_macs {
-            if send_wol_packet(mac, None).await.is_ok() {
+        for (mac, peer_ip) in &wol_macs {
+            if send_wol_packet(mac, *peer_ip).await.is_ok() {
                 woken += 1;
             }
         }
