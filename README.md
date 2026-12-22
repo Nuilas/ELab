@@ -144,7 +144,7 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 8. `elabctl emergency-password --password-stdin` → tüm PC'lere yayılır.
 
 **C. Dondurma ve O:**
-9. `elabctl freeze setup --all --dondur D: --folder-size 1GB` → UWF kurulur, O: oluşur; yeniden başlatma sonrası canary temiz.
+9. `elabctl freeze setup --all --dondur D: --folder-size 1GB` → UWF kurulur, O: oluşur; yeniden başlatma sonrası canary temiz. Arayüzden: `UWF Kur` → `D:` varsa satırda sorulur → yeniden başlatma → `Kurulumu tamamla`.
 10. Dondurulmuş PC'de `C:\`'ye dosya yaz → yeniden başlat → dosya **gitmiş** olmalı (canary).
 11. `elabctl freeze volumes --all --acik D:`, `freeze exclude --add --path C:\Veri`, `freeze commit --path C:\Veri`.
 12. `elabctl freeze servicing --host PC-01` → bakım modu; `elabctl freeze teardown --host PC-01` → WFP/hosts/USB/Winlogon temiz.

@@ -44,7 +44,8 @@ pub enum UiCommand {
     WakeHost { host_id: String },
     PowerHost { host_id: String, kind: PowerKind },
     SendMessage { target_host_id: Option<String>, text: String, timeout_s: Option<u32> },
-    FreezeSetup { host_id: String },
+    /// `volumes`: `C:` and every extra internal volume (`true` = frozen).
+    FreezeSetup { host_id: String, volumes: std::collections::BTreeMap<String, bool> },
     FreezeHost { host_id: String, enabled: bool, reboot: bool },
     FolderClear { host_id: String },
     IssueUninstallCode { host_id: String },
@@ -1153,17 +1154,17 @@ async fn apply_ui_command(
                     .await;
             }
         }
-        UiCommand::FreezeSetup { host_id } => {
+        UiCommand::FreezeSetup { host_id, volumes } => {
             {
                 let mut h = hub.lock().await;
-                h.audit.record("app", "freeze_setup", vec![host_id.clone()], "C:");
+                h.audit.record("app", "freeze_setup", vec![host_id.clone()], crate::model::describe_volumes(&volumes));
                 persist_hub_and_audit(store, &h);
             }
             let tx = sender_of(sessions, &host_id).await;
             if let Some(tx) = tx {
                 let _ = tx
                     .send_action(ClientAction::FreezeSetup {
-                        volumes: std::collections::BTreeMap::from([("C:".into(), true)]),
+                        volumes,
                         folder_size_mb: 1024,
                     })
                     .await;

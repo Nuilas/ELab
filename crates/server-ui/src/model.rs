@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use elab_pki::generate_6_digit_code;
-use elab_proto::messages::PowerKind;
+use elab_proto::messages::{FREEZE_SETUP_RERUN, PowerKind, UNDECIDED_VOLUMES_PREFIX};
 use elab_proto::validate::validate_domain;
 use elab_server_core::audit::AuditLog;
 use elab_server_core::hub::LastCommandResult;
@@ -159,6 +159,40 @@ pub struct PcEntry {
     pub app_version: String,
 }
 
+impl PcEntry {
+    fn freeze_setup_message(&self) -> Option<&str> {
+        self.last_result.as_ref().filter(|r| r.action == "freeze_setup").map(|r| r.message.as_str())
+    }
+
+    /// The PC asked for another `freeze setup` run (volumes to decide, or a restart in between).
+    pub fn freeze_setup_unfinished(&self) -> bool {
+        self.freeze_setup_message()
+            .is_some_and(|m| m.contains(FREEZE_SETUP_RERUN) || m.contains(UNDECIDED_VOLUMES_PREFIX))
+    }
+}
+
+/// Extra volumes named in a `freeze setup` refusal. The text comes from the client: only plain
+/// drive letters other than `C:` are taken from it.
+fn undecided_volumes(message: &str) -> Vec<String> {
+    let Some((_, list)) = message.split_once(UNDECIDED_VOLUMES_PREFIX) else {
+        return Vec::new();
+    };
+    let found: BTreeSet<String> = list
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':'))
+        .filter(|t| matches!(t.as_bytes(), [l, b':'] if l.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase)
+        .filter(|v| v != "C:")
+        .collect();
+    found.into_iter().collect()
+}
+
+/// `C: donuk, D: açık` for the audit log and the status banner.
+pub fn describe_volumes(volumes: &BTreeMap<String, bool>) -> String {
+    let parts: Vec<String> =
+        volumes.iter().map(|(v, frozen)| format!("{v} {}", if *frozen { "donuk" } else { "açık" })).collect();
+    parts.join(", ")
+}
+
 #[derive(Clone, Debug)]
 pub struct MarqueeDrag {
     pub start: [f32; 2],
@@ -235,6 +269,8 @@ pub struct AppState {
     pub collect_lock_after: bool,
     pub collect_status: Option<CollectStatusSummary>,
     pub pcs: Vec<PcEntry>,
+    /// Teacher's choice per PC for its extra internal volumes (`true` = frozen).
+    pub freeze_volume_choices: BTreeMap<String, BTreeMap<String, bool>>,
     pub selected_id: String,
     pub selected_ids: BTreeSet<String>,
     pub blocked_sites: Vec<String>,
@@ -308,6 +344,7 @@ impl AppState {
             collect_lock_after: false,
             collect_status: None,
             pcs: Vec::new(),
+            freeze_volume_choices: BTreeMap::new(),
             selected_id: String::new(),
             selected_ids: BTreeSet::new(),
             blocked_sites: Vec::new(),
@@ -451,6 +488,7 @@ impl AppState {
             collect_lock_after: false,
             collect_status: None,
             pcs,
+            freeze_volume_choices: BTreeMap::new(),
             selected_id: "PC-04".into(),
             selected_ids: initial_online_ids,
             blocked_sites: vec![
@@ -949,17 +987,52 @@ impl AppState {
         }
     }
 
+    /// Extra internal volumes of a PC that `freeze setup` needs a decision for, with the current
+    /// choice. Frozen is the suggested answer (plan.md §13).
+    pub fn freeze_extra_volumes(&self, host_id: &str) -> BTreeMap<String, bool> {
+        let mut volumes: BTreeMap<String, bool> = self
+            .pcs
+            .iter()
+            .find(|p| p.id == host_id)
+            .and_then(PcEntry::freeze_setup_message)
+            .map(undecided_volumes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v, true))
+            .collect();
+        if let Some(chosen) = self.freeze_volume_choices.get(host_id) {
+            volumes.extend(chosen.clone());
+        }
+        volumes
+    }
+
+    pub fn toggle_freeze_volume(&mut self, host_id: &str, volume: &str) {
+        let mut volumes = self.freeze_extra_volumes(host_id);
+        if let Some(frozen) = volumes.get_mut(volume) {
+            *frozen = !*frozen;
+        }
+        self.freeze_volume_choices.insert(host_id.to_owned(), volumes);
+    }
+
     pub fn freeze_setup_host(&mut self, host_id: String) {
         if self.pcs.iter().find(|p| p.id == host_id).is_some_and(|p| p.status == PcStatus::Offline) {
             self.status_banner = Some(format!("{host_id} çevrimdışı — komut gönderilemedi."));
             return;
         }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::FreezeSetup { host_id: host_id.clone() });
+        // Kept for the second run after the restart, when the PC no longer names the volumes.
+        let extras = self.freeze_extra_volumes(&host_id);
+        if !extras.is_empty() {
+            self.freeze_volume_choices.insert(host_id.clone(), extras.clone());
         }
-        self.audit.record("app", "freeze_setup", vec![host_id.clone()], "C:");
+        let mut volumes = extras;
+        volumes.insert("C:".into(), true);
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::FreezeSetup { host_id: host_id.clone(), volumes: volumes.clone() });
+        }
+        let summary = describe_volumes(&volumes);
+        self.audit.record("app", "freeze_setup", vec![host_id.clone()], summary.clone());
         self.status_banner = Some(format!(
-            "{host_id}: UWF kurulumu (freeze setup) başlatıldı. İşlem sonrası yeniden başlatma gerekebilir."
+            "{host_id}: UWF kurulumu başlatıldı ({summary}). Ek birim varsa Dondurma ekranında sorulur; yeniden başlatma gerekebilir."
         ));
     }
 
@@ -1537,5 +1610,36 @@ impl AppState {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeze_setup_asks_for_the_volumes_the_pc_named() {
+        assert_eq!(
+            undecided_volumes(&format!("{UNDECIDED_VOLUMES_PREFIX} [\"D:\", \"e:\", \"C:\", \"..\\x:\"]")),
+            vec!["D:", "E:"]
+        );
+        assert!(undecided_volumes("BitLocker açık D:").is_empty());
+
+        let mut st = AppState::sample_lab();
+        let id = st.pcs[0].id.clone();
+        st.pcs[0].last_result = Some(LastCommandResult {
+            request_id: "r1".into(),
+            action: "freeze_setup".into(),
+            ok: false,
+            message: format!("{UNDECIDED_VOLUMES_PREFIX} [\"D:\"]"),
+            at_unix: 1,
+        });
+        assert!(st.pcs[0].freeze_setup_unfinished());
+        assert_eq!(st.freeze_extra_volumes(&id), BTreeMap::from([("D:".to_owned(), true)]));
+        st.toggle_freeze_volume(&id, "D:");
+        st.freeze_setup_host(id.clone());
+        // The answer of the first run no longer names the volumes; the choice must survive.
+        st.pcs[0].last_result = None;
+        assert_eq!(st.freeze_extra_volumes(&id), BTreeMap::from([("D:".to_owned(), false)]));
     }
 }

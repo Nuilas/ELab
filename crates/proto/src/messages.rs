@@ -115,6 +115,12 @@ pub enum RestrictEventMsg {
     InternetTamperRestored,
 }
 
+/// Start of the `FreezeSetup` error that lists the internal volumes the teacher has not decided on
+/// (`… ["D:", "E:"]`). The teacher UI reads the list from it; older clients send the same text.
+pub const UNDECIDED_VOLUMES_PREFIX: &str = "karar verilmeyen ek birimler var:";
+/// Part of every `FreezeSetup` answer that asks for a second run (after a restart or decryption).
+pub const FREEZE_SETUP_RERUN: &str = "tekrar çalıştırılmalı";
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerKind {

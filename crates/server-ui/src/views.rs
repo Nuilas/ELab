@@ -60,10 +60,24 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 FreezeStatus::UnsupportedPro => Badge::new("Pro (destek yok)").variant(BadgeVariant::Subtle).build(k),
             };
             let mut actions = row().gap(6.0).center_y();
-            if pc.freeze == FreezeStatus::UwfDisabled {
+            // After the UWF feature is switched on the setup must run once more before freezing.
+            let needs_setup = pc.freeze == FreezeStatus::UwfDisabled
+                || (pc.freeze == FreezeStatus::ThawedByTeacher && pc.freeze_setup_unfinished());
+            let extras = if needs_setup { s.freeze_extra_volumes(&pc.id) } else { Default::default() };
+            if needs_setup {
                 let id_setup = pc.id.clone();
+                for (vol, frozen) in &extras {
+                    let (id_vol, v) = (pc.id.clone(), vol.clone());
+                    actions = actions.child(
+                        Switch::new(*frozen)
+                            .label(format!("{vol} {}", if *frozen { "donuk" } else { "açık" }))
+                            .on_toggle(move |st: &mut AppState| st.toggle_freeze_volume(&id_vol, &v))
+                            .build(k)
+                            .key(format!("frz-vol-{}-{vol}", pc.id)),
+                    );
+                }
                 actions = actions.child(
-                    Button::new("UWF Kur")
+                    Button::new(if pc.freeze == FreezeStatus::UwfDisabled { "UWF Kur" } else { "Kurulumu tamamla" })
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |st: &mut AppState| st.freeze_setup_host(id_setup.clone()))
@@ -121,10 +135,11 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .child(state_badge),
                 )
                 .child(
-                    text(format!(
-                        "{} · {:.1}/8 GB · O: {} MB",
-                        pc.os_label, pc.overlay_gb, pc.folder_mb
-                    ))
+                    text(if extras.is_empty() {
+                        format!("{} · {:.1}/8 GB · O: {} MB", pc.os_label, pc.overlay_gb, pc.folder_mb)
+                    } else {
+                        "Ek birimler de dondurulsun mu? Seçip kurulum düğmesine yeniden basın.".to_owned()
+                    })
                     .font(k.ty.small)
                     .color(c.text_muted)
                     .truncate(),
