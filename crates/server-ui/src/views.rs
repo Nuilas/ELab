@@ -12,7 +12,7 @@ use rune_kit_core::{
 };
 
 use crate::icons;
-use crate::model::{AppState, FreezeStatus, SettingsTab};
+use crate::model::{AppState, FreezeStatus, SettingsTab, UpdateJobSummary};
 use crate::theme::SettingsPalette;
 
 pub(crate) fn section_label(label: &str, k: &Kit) -> El {
@@ -1035,94 +1035,133 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     card
 }
 
-fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+/// Running or finished update of the student PCs: problems first, finished PCs in one line.
+fn client_update_card(job: &UpdateJobSummary, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
-    let update_card = if let Some(job) = &s.update_job {
-        let mut host_rows = col().w_full();
-        for (idx, item) in job.hosts.iter().enumerate() {
-            if idx > 0 {
-                host_rows = host_rows.child(settings_row_divider(sp));
-            }
-            let (lbl, var) = update_status_badge(item.status);
-            let mut r = row()
+    let (done, failed, total) = (job.done_count(), job.failed_count(), job.hosts.len());
+    let finished = job.is_finished();
+    let title = match (finished, failed) {
+        (false, _) => format!("v{} sürümüne güncelleniyor", job.version),
+        (true, 0) => format!("Tüm PC'ler v{} sürümünde", job.version),
+        (true, n) => format!("{n} PC güncellenemedi"),
+    };
+    let size_mb = format!("{:.1}", job.package_kb as f64 / 1024.0).replace('.', ",");
+    let mut header = row()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(k.ty.small_medium).color(c.text_base))
+                .child(
+                    text(format!("{done}/{total} PC güncel · paket {size_mb} MB"))
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    if finished && failed > 0 {
+        header = header.child(
+            Button::new("Yeniden dene")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::start_client_update)
+                .build(k)
+                .key("btn-retry-update"),
+        );
+    }
+    header = header.child(
+        Button::new(if finished { "Kapat" } else { "İptal et" })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(AppState::cancel_update_job)
+            .build(k)
+            .key("btn-cancel-update"),
+    );
+    let mut card = omp_card(sp).child(header);
+    // With one PC its own line already says everything.
+    if !finished && total > 1 {
+        card = card.child(
+            row().w_full().px(16.0).pb(12.0).child(Progress::new(Some(job.progress_ratio())).build(k).w_full()),
+        );
+    }
+
+    let rank = |st: HostUpdateStatus| match st {
+        HostUpdateStatus::Hata | HostUpdateStatus::GeriAlindi => 0,
+        HostUpdateStatus::Ulasilamadi => 1,
+        HostUpdateStatus::Gonderildi => 2,
+        HostUpdateStatus::Bekliyor => 3,
+        HostUpdateStatus::Guncel => 4,
+    };
+    let mut open: Vec<_> = job.hosts.iter().filter(|h| h.status != HostUpdateStatus::Guncel).collect();
+    open.sort_by_key(|h| rank(h.status));
+    for item in &open {
+        let (ic, color) = match rank(item.status) {
+            0 => (&icons::CLEAR, c.danger.fg),
+            1 => (&icons::POWER, c.warning.fg),
+            2 => (&icons::REFRESH, sp.accent),
+            _ => (&icons::MONITOR, c.text_faint),
+        };
+        let text_color = if rank(item.status) < 2 { color } else { c.text_muted };
+        let mut line = row()
+            .key(format!("upd-{}", item.host_id))
+            .w_full()
+            .px(16.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .child(icon(ic, 14.0).color(color))
+            .child(text(item.host_id.clone()).font(k.ty.small_medium).color(c.text_base))
+            .child(text(item.status_text()).font(k.ty.small).color(text_color).wrap().grow(1.0).min_w(0.0));
+        if let Some(p) = item.sending_percent {
+            line = line.child(Progress::new(Some(f32::from(p) / 100.0)).build(k).w(140.0));
+        }
+        card = card.child(settings_row_divider(sp)).child(line);
+    }
+    if done > 0 && !open.is_empty() {
+        let names: Vec<&str> =
+            job.hosts.iter().filter(|h| h.status == HostUpdateStatus::Guncel).map(|h| h.host_id.as_str()).collect();
+        card = card.child(settings_row_divider(sp)).child(
+            row()
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
-                .child(text(item.host_id.clone()).font(k.ty.small_medium).color(c.text_base))
-                .child(Badge::new(lbl).variant(var).build(k));
-            if item.woken_by_wol {
-                r = r.child(Badge::new("WoL").variant(BadgeVariant::Subtle).build(k));
-            }
-            if !item.message.is_empty() {
-                r = r.child(text(item.message.clone()).font(k.ty.small).color(c.text_muted).truncate());
-            }
-            host_rows = host_rows.child(r);
-        }
-        let finished = job.is_finished();
-        let failed = job.failed_count();
-        let (btn_label, btn_variant) = if finished {
-            ("Kapat", ButtonVariant::Neutral)
-        } else {
-            ("İşi iptal et", ButtonVariant::Danger)
-        };
-        let border_color = if finished && failed == 0 {
-            sp.card_border
-        } else if finished {
-            c.warning.border
-        } else {
-            c.border_focus
-        };
-        let mut header = row()
-            .w_full()
-            .px(16.0)
-            .py(12.0)
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(format!(
-                    "İstemci Güncellemesi v{} ({} KB) — {}/{} güncel",
-                    job.version,
-                    job.package_kb,
-                    job.done_count(),
-                    job.hosts.len()
-                ))
-                .font(k.ty.small_medium)
-                .color(c.text_base),
-            );
-        if finished {
-            let (lbl, var) = if failed > 0 {
-                ("Tamamlandı (hata)", BadgeVariant::Warning)
-            } else {
-                ("Tamamlandı", BadgeVariant::Subtle)
-            };
-            header = header.child(Badge::new(lbl).variant(var).build(k));
-        }
-        header = header.child(el().grow(1.0)).child(
-            Button::new(btn_label)
-                .variant(btn_variant)
-                .control_size(ControlSize::Small)
-                .on_press(AppState::cancel_update_job)
-                .build(k)
-                .key("btn-cancel-update"),
+                .child(icon(&icons::CHECK_ALL, 14.0).color(c.text_faint))
+                .child(
+                    text(format!("Güncel: {}", names.join(", ")))
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
-        let mut card = col()
-            .w_full()
-            .radius(10.0)
-            .fill(sp.card_bg)
-            .border(if finished { 1.0 } else { 1.5 }, border_color)
-            .child(header);
-        if !finished {
-            card = card.child(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .pb(12.0)
-                    .child(Progress::new(Some(job.progress_ratio())).build(k).w_full()),
-            );
-        }
-        card.child(settings_row_divider(sp)).child(host_rows)
+    }
+    if open.iter().any(|h| h.status == HostUpdateStatus::Gonderildi) {
+        card = card.child(settings_row_divider(sp)).child(
+            row().w_full().px(16.0).py(10.0).child(
+                text(format!(
+                    "{} dakika içinde yeni sürümle bağlanmayan PC sorunlu olarak gösterilir.",
+                    elab_server_core::update_job::UPDATE_ROLLBACK_DETECT_SECS / 60
+                ))
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+            ),
+        );
+    }
+    card
+}
+
+fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+    let update_card = if let Some(job) = &s.update_job {
+        client_update_card(job, sp, k)
     } else {
         omp_card(sp).child(settings_row(
             "Otomatik istemci güncelleme",

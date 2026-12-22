@@ -85,6 +85,31 @@ pub struct UpdateHostItem {
     pub status: HostUpdateStatus,
     pub message: String,
     pub woken_by_wol: bool,
+    /// Percent of the package sent while the transfer runs.
+    pub sending_percent: Option<u8>,
+    /// Whole minutes in the current state.
+    pub minutes: i64,
+}
+
+impl UpdateHostItem {
+    /// One line for the teacher: what is happening on this PC, or why it stopped.
+    pub fn status_text(&self) -> String {
+        let with_reason = |text: &str| {
+            if self.message.is_empty() { text.to_owned() } else { format!("{text}: {}", self.message) }
+        };
+        match (self.status, self.sending_percent) {
+            (HostUpdateStatus::Gonderildi, Some(p)) => format!("Paket gönderiliyor · %{p}"),
+            (HostUpdateStatus::Gonderildi, None) if self.minutes > 0 => format!("Kuruluyor · {} dk", self.minutes),
+            (HostUpdateStatus::Gonderildi, None) => "Kuruluyor".into(),
+            (HostUpdateStatus::Bekliyor, _) if !self.message.is_empty() => with_reason("Yeniden bağlanması bekleniyor"),
+            (HostUpdateStatus::Bekliyor, _) if self.woken_by_wol => "Uyandırıldı, bağlanması bekleniyor".into(),
+            (HostUpdateStatus::Bekliyor, _) => "Bağlanması bekleniyor".into(),
+            (HostUpdateStatus::Ulasilamadi, _) => "Ulaşılamadı; bağlanınca kendiliğinden güncellenir".into(),
+            (HostUpdateStatus::GeriAlindi, _) => with_reason("Eski sürümde kaldı"),
+            (HostUpdateStatus::Hata, _) => with_reason("Güncellenemedi"),
+            (HostUpdateStatus::Guncel, _) => "Güncel".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

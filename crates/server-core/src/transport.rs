@@ -891,7 +891,7 @@ pub async fn resume_client_update(
                     // Register the request_id before the command is queued: an immediate client
                     // `Result` (e.g. "update already in progress") must match the job.
                     let req_id = Uuid::new_v4().to_string();
-                    {
+                    let sent = {
                         let mut s = sessions.lock().await;
                         match s.client_update.as_mut() {
                             Some(j) if j.job_id == job_id => {
@@ -902,15 +902,15 @@ pub async fn resume_client_update(
                                 {
                                     return;
                                 }
-                                j.mark_sent(&host_id, req_id.clone(), now);
+                                j.mark_sent(&host_id, req_id.clone(), now)
                             }
                             _ => return, // cancelled/replaced meanwhile
                         }
-                    }
+                    };
                     let mut next_tx_if_reconnected: Option<ClientTx> = None;
                     let detail = match send_update_command(&cur_tx, req_id.clone(), &manifest, payload.len(), woken).await {
                         Ok(req_id) => {
-                            match send_update_payload(&cur_tx, &req_id, &payload).await {
+                            match send_update_payload(&cur_tx, &req_id, &payload, &sent).await {
                                 Ok(()) => format!("{} gönderildi ({} bayt)", manifest.version, payload.len()),
                                 Err(e) => {
                                     // Session closed mid-transfer: retry on the next Hello (only if still Gonderildi).

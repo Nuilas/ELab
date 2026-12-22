@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use elab_proto::messages::ClientAction;
 use elab_proto::{BULK_CHUNK_BYTES, Frame, FrameKind};
@@ -36,6 +37,18 @@ pub struct HostUpdateEntry {
     pub woken_by_wol: bool,
     pub message: String,
     pub since_unix: i64,
+    /// Package bytes handed to the connection of this PC (shared with the transfer task).
+    #[serde(skip)]
+    pub sent_bytes: Arc<AtomicU64>,
+}
+
+impl HostUpdateEntry {
+    /// Percent of the package sent; `None` when no transfer runs (also once it is complete).
+    pub fn sending_percent(&self, package_bytes: usize) -> Option<u8> {
+        let (sent, total) = (self.sent_bytes.load(Ordering::Relaxed), package_bytes as u64);
+        (self.status == HostUpdateStatus::Gonderildi && sent < total)
+            .then(|| (sent.saturating_mul(100) / total) as u8)
+    }
 }
 
 /// The signed client package shipped inside `ELab-Setup.exe` (`{app}\elab-client.epkg`).
@@ -160,6 +173,7 @@ impl ClientUpdateJob {
             woken_by_wol,
             message: String::new(),
             since_unix: now_unix,
+            sent_bytes: Arc::default(),
         });
     }
 
@@ -202,11 +216,15 @@ impl ClientUpdateJob {
         }
     }
 
-    pub fn mark_sent(&mut self, host_id: &str, request_id: String, now_unix: i64) {
+    /// The transfer starts now; returns its byte counter.
+    pub fn mark_sent(&mut self, host_id: &str, request_id: String, now_unix: i64) -> Arc<AtomicU64> {
         self.set(host_id, HostUpdateStatus::Gonderildi, "", now_unix);
+        let sent = Arc::<AtomicU64>::default();
         if let Some(e) = self.hosts.get_mut(host_id) {
             e.request_id = Some(request_id);
+            e.sent_bytes = sent.clone();
         }
+        sent
     }
 
     pub fn mark_error(&mut self, host_id: &str, message: &str, now_unix: i64) {
@@ -303,7 +321,12 @@ pub async fn send_update_command(
 
 /// Streams the package in 16 KB `UpdateData` chunks on the bulk queue (lock/message keep
 /// priority). Must run without holding the sessions lock: it waits on network back-pressure.
-pub async fn send_update_payload(tx: &ClientTx, request_id: &str, payload: &[u8]) -> Result<(), String> {
+pub async fn send_update_payload(
+    tx: &ClientTx,
+    request_id: &str,
+    payload: &[u8],
+    sent: &AtomicU64,
+) -> Result<(), String> {
     for (i, chunk) in payload.chunks(BULK_CHUNK_BYTES).enumerate() {
         let frame = Frame {
             kind: FrameKind::UpdateData,
@@ -315,6 +338,7 @@ pub async fn send_update_payload(tx: &ClientTx, request_id: &str, payload: &[u8]
             payload: chunk.to_vec(),
         };
         tx.bulk.send(frame).await.map_err(|_| "istemci bağlantısı kapalı".to_owned())?;
+        sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -377,6 +401,21 @@ mod tests {
         assert!(j.on_result("PC-01", "r1", false, "imza geçersiz", 1003));
         assert_eq!(j.hosts["PC-01"].status, HostUpdateStatus::Hata);
         assert_eq!(j.view(1000 + UPDATE_REACH_TIMEOUT_SECS).hosts["PC-02"].status, HostUpdateStatus::Ulasilamadi);
+    }
+
+    #[test]
+    fn transfer_percent_is_shown_only_while_sending() {
+        let mut j = job();
+        assert_eq!(j.hosts["PC-01"].sending_percent(200), None);
+        let sent = j.mark_sent("PC-01", "r1".into(), 1001);
+        assert_eq!(j.hosts["PC-01"].sending_percent(200), Some(0));
+        sent.store(84, Ordering::Relaxed);
+        assert_eq!(j.view(1002).hosts["PC-01"].sending_percent(200), Some(42));
+        sent.store(200, Ordering::Relaxed);
+        assert_eq!(j.hosts["PC-01"].sending_percent(200), None);
+        // A repeated transfer starts from zero.
+        j.mark_sent("PC-01", "r2".into(), 1010);
+        assert_eq!(j.hosts["PC-01"].sending_percent(200), Some(0));
     }
 
     #[test]

@@ -769,6 +769,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         std::mem::discriminant(&e.status).hash(&mut hasher);
                         e.message.hash(&mut hasher);
                         e.woken_by_wol.hash(&mut hasher);
+                        e.sending_percent(v.package_bytes).hash(&mut hasher);
+                        (now_unix.saturating_sub(e.since_unix) / 60).hash(&mut hasher);
                     }
                 }
 
@@ -852,6 +854,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                                 status: e.status,
                                 message: e.message.clone(),
                                 woken_by_wol: e.woken_by_wol,
+                                sending_percent: e.sending_percent(v.package_bytes),
+                                minutes: now_unix.saturating_sub(e.since_unix) / 60,
                             })
                             .collect(),
                     });

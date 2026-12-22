@@ -832,11 +832,15 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             bd,
             fg,
             format!(
-                "İstemci güncellemesi v{}: {}/{} güncel ({} hata/uyarı)",
+                "Öğrenci PC'leri v{} {}: {}/{} güncel{}",
                 job.version,
+                if finished { "güncellemesi bitti" } else { "sürümüne güncelleniyor" },
                 job.done_count(),
                 job.hosts.len(),
-                job.failed_count()
+                match job.failed_count() {
+                    0 => String::new(),
+                    n => format!(", {n} sorunlu"),
+                }
             ),
             Some(cancel_btn),
             k,
@@ -1722,6 +1726,46 @@ mod tests {
         click(&mut rt, "btn-close-settings");
         assert!(!rt.state.settings_open);
         assert!(rt.find("settings-modal-dialog").is_none());
+    }
+
+    #[test]
+    fn update_card_shows_progress_problems_and_retry() {
+        use elab_update::HostUpdateStatus as U;
+        let host = |id: &str, status, sending_percent, message: &str| model::UpdateHostItem {
+            host_id: id.into(),
+            status,
+            message: message.into(),
+            woken_by_wol: false,
+            sending_percent,
+            minutes: 2,
+        };
+        let sending = host("PC-01", U::Gonderildi, Some(42), "");
+        assert_eq!(sending.status_text(), "Paket gönderiliyor · %42");
+        assert_eq!(host("PC-01", U::Gonderildi, None, "").status_text(), "Kuruluyor · 2 dk");
+        let failed = host("PC-03", U::Hata, None, "disk dolu");
+        assert_eq!(failed.status_text(), "Güncellenemedi: disk dolu");
+
+        let mut state = AppState::sample_lab();
+        state.settings_open = true;
+        state.settings_tab = SettingsTab::Maintenance;
+        state.update_job = Some(model::UpdateJobSummary {
+            version: "0.2.0".into(),
+            package_kb: 4952,
+            hosts: vec![sending, host("PC-02", U::Guncel, None, ""), failed],
+        });
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("upd-PC-01").is_some());
+        assert!(rt.find("upd-PC-02").is_none(), "finished PCs share one line");
+        assert!(rt.find("btn-retry-update").is_none(), "no retry while a PC is still updating");
+
+        rt.state.update_job.as_mut().unwrap().hosts.remove(0);
+        rt.invalidate();
+        rt.frame(1.0);
+        assert!(rt.find("btn-retry-update").is_some());
+        rt.click("btn-cancel-update");
+        assert!(rt.state.update_job.is_none());
     }
 
     #[test]
