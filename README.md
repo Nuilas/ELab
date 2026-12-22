@@ -160,7 +160,7 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
     - **Yayın → Uygulamayı göster**: pencere boyutlandırılır, üstüne başka pencere getirilir (sızmamalı), küçültülür (son görüntü kalmalı), kapatılır (yayın durmalı).
     - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
-18. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB).
+18. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB, toplam 4 GB; aynı anda 4 PC).
 19. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır.
 
 **F. Kaldırma**

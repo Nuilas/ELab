@@ -174,6 +174,20 @@ impl LiveSessions {
         self.collect_naming = Some(naming);
     }
 
+    /// Shows the teacher that a PC of the active collect job was not collected.
+    pub fn push_collect_failure(&mut self, host_id: &str, reason: &str) {
+        if self.collect_saved.len() < MAX_COLLECT_SAVED_RECORDS {
+            self.collect_saved.push(CollectedFileRecord {
+                host_id: host_id.to_owned(),
+                rel_path: "(toplanamadı)".into(),
+                bytes: 0,
+                disk_path: None,
+                write_error: Some(reason.to_owned()),
+                motw_warning: None,
+            });
+        }
+    }
+
     /// Consumes the tracked short action name for `(host_id, request_id)` on the active session.
     pub fn take_pending_action(&self, host_id: &str, request_id: &str) -> Option<&'static str> {
         self.senders
@@ -1636,6 +1650,11 @@ where
                             continue;
                         }
                         let mut h = hub.lock().await;
+                        if action_label == "fx_get"
+                            && let Some(job) = h.active_collect.as_mut().filter(|j| j.job_id == r.request_id)
+                        {
+                            job.finish_pc(&host_id);
+                        }
                         h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &clean_msg, now);
                         // Persist to disk only on failure so normal ok traffic cannot hammer disk I/O (A04).
                         if !r.ok
@@ -1746,6 +1765,11 @@ where
                     audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.unsolicited_or_quota_drop", &host_id, "dropped");
                     break; // Immediate disconnect on unsolicited/quota violation (plan.md §13)
                 }
+                let blocked = h.active_collect.as_ref().map_or(0, |j| j.ignored_count(&host_id));
+                if blocked > 0 {
+                    let detail = format!("{blocked} dosya türü nedeniyle alınmadı");
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.blocked_type", &host_id, &detail);
+                }
             }
             FrameKind::FxData => {
                 let Ok(hdr) = serde_json::from_str::<serde_json::Value>(&frame.header_json) else {
@@ -1759,6 +1783,12 @@ where
                 };
                 let (accepted, expected_size, job_id) = {
                     let mut h = hub.lock().await;
+                    if h.active_collect
+                        .as_mut()
+                        .is_some_and(|j| j.job_id == req_job_id && j.is_ignored(&host_id, rel_path))
+                    {
+                        continue;
+                    }
                     let res = match &mut h.active_collect {
                         Some(job) if job.job_id == req_job_id => {
                             let ok = job.accept_chunk(&host_id, rel_path, frame.payload.len() as u64).is_ok();
@@ -1781,7 +1811,7 @@ where
                 let buf = fx_partial.entry(partial_key.clone()).or_default();
                 buf.extend_from_slice(&frame.payload);
                 if expected_size.is_some_and(|sz| buf.len() as u64 >= sz) {
-                    let completed = fx_partial.remove(&partial_key).unwrap_or_default();
+                    let mut completed = fx_partial.remove(&partial_key).unwrap_or_default();
                     let verified = {
                         let h = hub.lock().await;
                         h.active_collect
@@ -1816,7 +1846,7 @@ where
                             let run_folder_c = run_folder.clone();
                             let host_c = host_id.clone();
                             let rel_c = rel_path.to_owned();
-                            let bytes_for_disk = completed.clone();
+                            let bytes_for_disk = std::mem::take(&mut completed);
                             let (dp, we, mw) = tokio::task::spawn_blocking(move || {
                                 let dest = collect_dest_path(&dir_c, &run_folder_c, naming, &host_c, &rel_c);
                                 let run_dir = dir_c.join(&run_folder_c);

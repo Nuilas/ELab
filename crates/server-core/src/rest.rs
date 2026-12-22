@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -25,7 +26,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
-use crate::files::ActiveCollectJob;
+use crate::files::{ActiveCollectJob, CollectSlot};
 use crate::hub::{LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
 use crate::transport::{LiveSessions, send_wol_packet};
@@ -1309,7 +1310,7 @@ async fn post_files_collect(
         None
     };
 
-    let (job_id, targets, senders) = {
+    let (job_id, targets) = {
         let mut hub = st.hub.lock().await;
         let actor = admin_only(&headers, &hub)?;
         elab_proto::validate::validate_collect_source(&req.from)
@@ -1318,10 +1319,7 @@ async fn post_files_collect(
             .resolve_targets(&req.targets)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         let job_id = Uuid::new_v4().to_string();
-        hub.active_collect = Some(ActiveCollectJob::new(
-            job_id.clone(),
-            crate::files::DEFAULT_MAX_BYTES_PER_PC,
-        ));
+        hub.active_collect = Some(ActiveCollectJob::queued(job_id.clone()));
         hub.audit.record(
             actor,
             "files.collect",
@@ -1331,33 +1329,22 @@ async fn post_files_collect(
         st.persist(&hub);
         let mut s = st.sessions.lock().await;
         s.begin_collect_job_with_naming(job_id.clone(), disk_dir, naming);
-        let senders: Vec<_> = targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
-        (job_id, targets, senders)
+        (job_id, targets)
     };
 
-    let fx_get = Frame {
-        kind: FrameKind::FxGet,
-        header_json: serde_json::to_string(&FxGetHeader {
-            job_id: job_id.clone(),
-            source_dir: req.from,
-            pattern: req.pattern,
-            naming,
-            save_warning_s: if req.save_warning { 30 } else { 0 },
-            lock_after: req.lock_after,
-            delete_after_verify: false,
-            max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
-            max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
-            allow_executables: false,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: req.from,
+        pattern: req.pattern,
+        naming,
+        save_warning_s: if req.save_warning { 30 } else { 0 },
+        lock_after: req.lock_after,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
     };
-    let mut dispatched = 0usize;
-    for tx in senders {
-        if tx.send_collect(&job_id, fx_get.clone()).await {
-            dispatched += 1;
-        }
-    }
+    let dispatched = start_collect_queue(&st, header, &targets).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "job_id": job_id,
@@ -1365,6 +1352,91 @@ async fn post_files_collect(
         "targets": targets,
         "dispatched": dispatched
     })))
+}
+
+fn fx_get_frame(header: &FxGetHeader) -> Frame {
+    Frame {
+        kind: FrameKind::FxGet,
+        header_json: serde_json::to_string(header).unwrap_or_default(),
+        payload: Vec::new(),
+    }
+}
+
+/// Collects from a few PCs at a time (plan.md §13): received files are assembled in memory and a
+/// whole class at once would need gigabytes. Returns the number of online PCs in the queue; the
+/// ones that do not start right away follow in the background.
+async fn start_collect_queue(st: &SharedHub, mut header: FxGetHeader, targets: &[String]) -> usize {
+    let (mut queue, senders) = {
+        let s = st.sessions.lock().await;
+        let queue: VecDeque<String> = targets.iter().filter(|id| s.senders.contains_key(*id)).cloned().collect();
+        let senders: Vec<_> = queue.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
+        (queue, senders)
+    };
+    let queued = queue.len();
+    let warning_s = std::mem::take(&mut header.save_warning_s);
+    if warning_s > 0 {
+        // The countdown (and the lock after it) hits every PC at the same moment, whatever its
+        // place in the queue: a request for zero files. Its answer is not a tracked result.
+        let countdown = fx_get_frame(&FxGetHeader { save_warning_s: warning_s, max_files: 0, ..header.clone() });
+        for tx in senders {
+            let _ = tx.send_control(countdown.clone()).await;
+        }
+    } else {
+        let _ = collect_next(st, &header, &mut queue).await;
+    }
+    if !queue.is_empty() {
+        let st = st.clone();
+        tokio::spawn(async move {
+            if warning_s > 0 {
+                tokio::time::sleep(Duration::from_secs(u64::from(warning_s) + 2)).await;
+            }
+            while collect_next(&st, &header, &mut queue).await && !queue.is_empty() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+    queued
+}
+
+/// Starts queued PCs while slots are free. Returns `false` when the job is over.
+async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque<String>) -> bool {
+    loop {
+        let tx = {
+            let mut hub = st.hub.lock().await;
+            let mut s = st.sessions.lock().await;
+            if s.collect_job_id.as_deref() != Some(header.job_id.as_str()) {
+                return false;
+            }
+            let Some(job) = hub.active_collect.as_mut().filter(|j| j.job_id == header.job_id) else {
+                return false;
+            };
+            match job.next_slot(|pc| s.senders.contains_key(pc)) {
+                CollectSlot::Busy => return true,
+                CollectSlot::TotalReached => {
+                    let skipped: Vec<String> = queue.drain(..).collect();
+                    for pc in &skipped {
+                        s.push_collect_failure(pc, "işlem başına 4 GB sınırı doldu; bu PC için yeniden toplayın");
+                    }
+                    if !skipped.is_empty() {
+                        hub.audit.record("server", "fx.total_limit", skipped, "4 GB");
+                        st.persist(&hub);
+                    }
+                    return false;
+                }
+                CollectSlot::Free => {}
+            }
+            let Some(pc) = queue.pop_front() else {
+                return true;
+            };
+            let Some(tx) = s.senders.get(&pc).cloned() else {
+                s.push_collect_failure(&pc, "sıra gelmeden bağlantısı kesildi");
+                continue;
+            };
+            job.start_pc(&pc);
+            tx
+        };
+        let _ = tx.send_collect(&header.job_id, fx_get_frame(header)).await;
+    }
 }
 
 /// UI-facing file distribution helper sharing the exact same validation, 64 MB / 200 MB limits,
@@ -1501,14 +1573,11 @@ pub async fn collect_files_from_ui(
     elab_proto::validate::validate_collect_source(&from)
         .map_err(|e| format!("geçersiz kaynak klasör: {e}"))?;
 
-    let (job_id, senders, run_folder) = {
+    let (job_id, targets, run_folder) = {
         let mut hub = st.hub.lock().await;
         let targets = hub.resolve_targets(selector).map_err(|e| e.to_string())?;
         let job_id = Uuid::new_v4().to_string();
-        hub.active_collect = Some(ActiveCollectJob::new(
-            job_id.clone(),
-            crate::files::DEFAULT_MAX_BYTES_PER_PC,
-        ));
+        hub.active_collect = Some(ActiveCollectJob::queued(job_id.clone()));
         hub.audit.record(
             "app",
             "files.collect",
@@ -1519,33 +1588,22 @@ pub async fn collect_files_from_ui(
         let mut s = st.sessions.lock().await;
         s.begin_collect_job_with_naming(job_id.clone(), Some(out_dir_path), naming);
         let run_folder = s.collect_folder_name.clone().unwrap_or_else(|| job_id.clone());
-        let senders: Vec<_> = targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
-        (job_id, senders, run_folder)
+        (job_id, targets, run_folder)
     };
 
-    let fx_get = Frame {
-        kind: FrameKind::FxGet,
-        header_json: serde_json::to_string(&FxGetHeader {
-            job_id: job_id.clone(),
-            source_dir: from,
-            pattern: if pattern.trim().is_empty() { "*.*".into() } else { pattern },
-            naming,
-            save_warning_s: if save_warning { 30 } else { 0 },
-            lock_after,
-            delete_after_verify: false,
-            max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
-            max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
-            allow_executables: false,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: from,
+        pattern: if pattern.trim().is_empty() { "*.*".into() } else { pattern },
+        naming,
+        save_warning_s: if save_warning { 30 } else { 0 },
+        lock_after,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
     };
-    let mut dispatched = 0usize;
-    for tx in senders {
-        if tx.send_collect(&job_id, fx_get.clone()).await {
-            dispatched += 1;
-        }
-    }
+    let dispatched = start_collect_queue(st, header, &targets).await;
     let full_out = std::path::Path::new(&out_dir_str)
         .join(&run_folder)
         .to_string_lossy()

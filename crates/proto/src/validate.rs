@@ -14,7 +14,18 @@ const RESERVED_WIN_NAMES: &[&str] = &[
 ];
 
 const BLOCKED_COLLECT_EXTS: &[&str] = &[
-    "exe", "msi", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "hta", "dll",
+    // Programs and installers
+    "exe", "com", "scr", "pif", "cpl", "dll", "msi", "msp", "mst", "msix", "msixbundle", "appx",
+    "appxbundle", "appinstaller", "application", "appref-ms", "gadget", "jar", "xll",
+    // Scripts
+    "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "js", "jse", "ws", "wsf", "wsh",
+    "wsc", "sct", "hta", "msc", "reg", "inf", "chm", "diagcab", "settingcontent-ms",
+    // Shortcuts and shell files: merely showing the folder can contact a server chosen by the
+    // student and leak the teacher's sign-in hash
+    "lnk", "url", "website", "scf", "library-ms", "searchconnector-ms", "search-ms", "theme",
+    "themepack", "deskthemepack", "rdp",
+    // Disk images: files inside carry no Mark-of-the-Web on older Windows
+    "iso", "img", "vhd", "vhdx",
 ];
 
 pub const HOSTS_BEGIN_MARKER: &str = "# ELab başla";
@@ -297,6 +308,11 @@ pub fn validate_collect_source(raw: &str) -> Result<(), ValidationError> {
 pub fn is_blocked_collect_extension(filename: &str) -> bool {
     // Same name Win32 would open: `a.exe.` / `a.exe ` are `a.exe`.
     let filename = filename.trim_end_matches(['.', ' ']);
+    let base = filename.rsplit(['\\', '/']).next().unwrap_or(filename);
+    // Explorer reads icon paths (also network paths) from it when the folder is shown.
+    if base.eq_ignore_ascii_case("desktop.ini") {
+        return true;
+    }
     filename
         .rsplit('.')
         .next()
@@ -395,7 +411,11 @@ mod tests {
         assert!(is_blocked_collect_extension("payload.exe."));
         assert!(is_blocked_collect_extension("payload.EXE "));
         assert!(is_blocked_collect_extension("a.ps1 . "));
+        for name in ["odev.URL", "a.scf", "Belgeler.library-ms", r"x\a.pif", r"sub\Desktop.ini", "b.wsf"] {
+            assert!(is_blocked_collect_extension(name), "{name}");
+        }
         assert!(!is_blocked_collect_extension("rapor.docx"));
+        assert!(!is_blocked_collect_extension("odev.py"));
         assert!(!is_blocked_collect_extension("exe"));
     }
 
