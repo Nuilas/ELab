@@ -349,13 +349,13 @@ Arayüz modern masaüstü tasarım kalıplarıyla `rune` + `rune-kit` (`rune_kit
   - **Sol Gezinti Çubuğu (`Sidebar`, daraltılabilir):** ana çalışma alanlarını gruplar:
     1. *Sınıf:* **İzleme** (ana ekran), **Oda Düzeni**
     2. *Koruma & Sistem:* **Dondurma & O:** (Aşama 2 — Deep Freeze benzeri durum KPI'ları, birim/kanarya/overlay tablosu), **Kısıtlamalar** (Aşama 3 — USB, WAN, `hosts` site listesi)
-    3. *Ders İşlemleri:* **Dosyalar** (Aşama 4 — Gönder / Topla / İşler / Tek PC `FileTree` çift bölme)
+    3. *Ders İşlemleri:* **Dosyalar** (Aşama 4 — tek pencere: solda öğretmen diski, sağda tüm sınıf ya da tek PC)
     4. *Yönetim:* **Kayıt Modu**, **Ayarlar** (Acil panel, Güncelleme, Yedek `.lkb`, API/MCP, Denetim kaydı)
   - **Üst Kalıcı Şeritler (`Callout`):** kapanmayan kırmızı dondurma alarmı, canlı yayın kontrol şeridi (1b, ayrıca yayın sırasında `WS_EX_NOACTIVATE` yüzen şerit — `rune::overlay`), güncelleme şeridi, bekleyen MCP onay sayacı.
   - **Bağlamsal Üst Komut Çubuğu (`Toolbar`):** seçili hedef kapsamını açık gösterir (`Seçili: 3 PC` / `Tüm sınıf`) ve eylemleri **4 mantıksal grupta** sunar (ikincil işlemler alt menülerde `Menu` / `Popover` içinde toplanır):
     - *Dikkat & İletişim:* Kilitle · Kilidi aç · Mesaj (süreli/bağlantılı)
     - *Yayın & Kontrol (1b):* Yayın ▾ (Yayınla / Uygulamayı göster / Ekranı göster; yayın sürerken düğme "Durdur") · İzle / Kontrol et
-    - *Kısıtla & Dosya (3–4):* Kısıtla ▾ (USB / İnternet / Siteler durum anahtarları) · Dosya ▾ (Gönder / Topla)
+    - *Kısıtla & Dosya (3–4):* Kısıtla ▾ (USB / İnternet / Siteler durum anahtarları) · Dosyalar (tek pencere)
     - *Güç:* Güç ▾ (Aç WoL · Yeniden başlat · Kapat · Oturumu kapat)
   - **Ana Çalışma Alanı (3 görünüm modu + filtre çubuğu):**
     - Durum filtre çipleri (`Tümü`, `Çevrimiçi`, `Kilitli`, `Kapalı`, `Alarm`) + anlık arama kutusu (`TextInput` / `Keybind` `Ctrl+K` hızlı komut paleti).
@@ -666,7 +666,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 
 **Aşama 4 (dosya gönderme ve toplama)**
 22. `proto`: `fx_*` mesajları, ad ve yol denetimi (+ fuzz); `client/src/files/`: yol kısaltmaları, yönlendirme denetimi, gönder/topla/listele (yardımcı ve servis yolları)
-23. Sunucu: son gönderim bilgisi, iş kuyruğu, sistem klasörü reddi, istenmemiş verinin reddi, `Zone.Identifier` ADS ile MOTW yazma, `_liste.csv`; arayüz (Dosya gönder, Topla, tek PC `FileTree` çift bölmeli pencere, uyarılar); `elabctl files`, REST
+23. Sunucu: son gönderim bilgisi, iş kuyruğu, sistem klasörü reddi, istenmemiş verinin reddi, `Zone.Identifier` ADS ile MOTW yazma, `_liste.csv`; arayüz (tek pencereli dosya yöneticisi, uyarılar); `elabctl files`, REST
 24. Okulda Aşama 4 dosya pilotu (§13)
 
 ---
@@ -1109,9 +1109,18 @@ Dosya dağıtımı, toplama ve tek PC dosya aktarımı öğretmenin ders akış�
 - **Sistem klasörlerine yazılamaz (2026-12-15 kararı: öğretmen oraya dosya göndermez):** `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData` hedef olarak reddedilir (gönderimde de tek PC penceresinde de). Böylece yanlış tıklama ya da ele geçirilmiş bir yönetim aracı sistem dosyasının üzerine yazamaz.
 - **Hiç erişilemeyen yer:** `C:\ProgramData\ELabIstemci\` (istemci anahtarları, `policy.json`): buradan okunamaz da.
 
+#### Tek pencere (2026-12-22 kararı)
+Gönderme, toplama ve tek PC aktarımı ayrı pencereler değil, iki bölmeli **tek pencerededir** (`server-ui/src/file_manager.rs`):
+- **Sol:** öğretmen PC'sinin diski (geri/ileri/yukarı, yol, arama, sıralama, çoklu seçim).
+- **Sağ, "Tüm sınıf":** hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur) ve PC listesi; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır.
+- **Sağ, tek PC:** o PC'nin diski; klasöre girme, yeni klasör, yeniden adlandırma, silme.
+- Sürükle-bırak iki yönde ve Windows Gezgini'nden sağ bölmeye çalışır. Kaydet uyarısı, kilit, tür ve kayıt yeri "Seçenekler" altındadır.
+- Bir PC'de hata olursa "Başarısızlara yeniden gönder" yalnız o PC'lere, yalnız eksik dosyaları gönderir.
+- Klasör eşitleme ve uzaktan dosya düzenleme yoktur.
+
 #### 1. Dosya gönder
-- Araç çubuğunda "Dosya gönder": dosya ve/veya klasör seç (son 20 gönderim listesi), hedef klasörü yaz, PC'leri seç (seçili / tümü), "Gönder".
-- **Var olan dosya:** "üzerine yaz / atla / yeni adla kaydet" bir kez sorulur, hepsine uygulanır. Hedef klasör gönderimden önce boşaltılmaz (2026-12-15 kararı).
+- Dosya ve/veya klasör seçilir, hedef klasör ve PC'ler belirlenir, "Gönder" denir. Tek seferde en çok 500 dosya, dosya başına 64 MB, toplam 200 MB.
+- **Var olan dosya:** "üzerine yaz / atla / yeni adla kaydet" pencerenin altında bir kez seçilir (varsayılan: yeni adla kaydet), hepsine uygulanır. Eski istemci yalnız üzerine yazabildiği için diğer seçeneklerde güncellenmesi istenir. Hedef klasör gönderimden önce boşaltılmaz (2026-12-15 kararı).
 - Sunucu son gönderimi (klasör, dosya adları, PC'ler) hatırlar; "Topla" penceresi bunları hazır getirir.
 - **Taşıma:** 3 veya daha fazla PC'ye giden 5 MB'tan büyük gönderim `crates/stream` içindeki **blok bazlı güvenilir çok noktaya yayın** kipini kullanır (1–4 MB RaptorQ kaynak blokları, AES-256-GCM, blok bazlı bitmap NACK/tamamlama TLS'ten, en yavaş PC'nin disk yazma hızına göre hız sınırı/backpressure — 1b'deki kayıplı gerçek zamanlı video akışından ayrıdır). Örneğin 15 PC'ye 500 MB ağdan tek kez gider. Daha küçük gönderimler ve çok noktaya yayının çalışmadığı ağ, TLS toplu veri kuyruğundan 16 KB parçalarla gider. Kilit, mesaj gibi komutlar aktarım sürerken bekletilmez.
 - **Ekran yayınıyla aynı anda:** öğretmen ekranı yayınlanırken çok noktaya yayınla dosya da gönderilirse yayın önceliklidir; dosya aktarımı kalan banda göre hız sınırıyla (pacing) gider, yayın takılmaz.
@@ -1166,9 +1175,9 @@ Toplanan\Sınav\2026-12-15 10.40\
 **Sonuç listesi:** her PC için ✓ dosya sayısı ve boyutu / boş / çevrimdışı / oturum yok / sınır aşıldı / açık dosya okunamadı / hata. Liste CSV olarak dışa aktarılabilir.
 
 #### 3. Tek PC ile dosya aktarımı
-- Kartta "Dosyalar": iki bölmeli pencere, solda öğretmen PC'si, sağda öğrenci PC'si. **Bütün disk** gezilebilir (tek kapalı yer yukarıda). İki yönlü sürükle-bırak, yeni klasör, yeniden adlandırma, silme.
-- Silme, yeniden adlandırma ve üzerine yazma onaylıdır. Öğrenci PC'sinde silinen, mümkünse Geri Dönüşüm Kutusu'na gider.
-- Gizli ve sistem dosyaları varsayılan olarak gösterilmez, pencereden açılabilir.
+- Dosyalar penceresinde hedef olarak PC seçilir. **Bütün disk** gezilebilir (kapalı yerler yukarıda; sistem klasörleri listede de görünmez). İki yönlü sürükle-bırak, yeni klasör, yeniden adlandırma, silme.
+- Silme onaylıdır ve **kalıcıdır**: servis SYSTEM olarak çalıştığı için öğrencinin Geri Dönüşüm Kutusu'na taşınmaz. Yeniden adlandırma var olan bir öğenin üzerine yazmaz. Sürücü kökü, profil kökü ile Masaüstü/Belgeler/İndirilenler klasörlerinin kendisi değiştirilemez.
+- Gizli ve sistem dosyaları ile bağlantılar (junction/symlink) gösterilmez.
 - Öğrenciye yalnız ekran kenarındaki gösterge görünür: "Öğretmen dosyalarına erişiyor".
 
 #### Dondurma ve diğer özelliklerle ilişki
@@ -1182,7 +1191,7 @@ Toplanan\Sınav\2026-12-15 10.40\
 #### Protokol
 - `fx_put` (S→İ): iş kimliği, hedef yol, dosya listesi (göreli ad, boyut, SHA-256), seçenekler. Ardından `fx_data` parçaları (S→İ). İstemci `fx_result` ile dosya başına sonucu bildirir.
 - `fx_get` (S→İ): iş kimliği, kaynak yol, desen, adlandırma biçimi, sınırlar. İstemci önce `fx_manifest` (dosya listesi, boyut, SHA-256), sonra `fx_data` parçaları (İ→S) gönderir.
-- `fx_list` / `fx_listing` (S→İ / İ→S): tek PC penceresinde klasör içeriği. `fx_op` (S→İ): yeni klasör, yeniden adlandır, sil.
+- `fx_list` / `fx_listing` (S→İ / İ→S): tek PC görünümünde klasör içeriği (en çok 2000 öğe). `fx_op` (S→İ): yeni klasör, yeniden adlandır, sil; cevabı da `fx_listing` ile gelir. Yalnız `server-ui` içinden açılır (`server-core/src/browse.rs`); REST ve MCP yolu yoktur. Her değişiklik, gezinme ise PC başına 10 dakikada bir audit'e yazılır.
 - **Öğrenci kendiliğinden gönderemez:** sunucu İ→S yönündeki `fx_manifest` / `fx_data` çerçevelerini yalnız kendi açtığı ve hâlâ açık olan bir `fx_get` iş kimliğine bağlıysa, `fx_manifest`'te bildirilen dosyalar ve boyutlar için kabul eder. İş kimliği yoksa, iş kapanmışsa, boyut bildirileni ya da sınırı aşıyorsa bağlantı düşürülür ve audit'e yazılır.
 - Aynı anda en çok 4 PC'den toplanır (öğretmen PC'sinin belleğini, diskini ve ağı tıkamamak için); kalanlar sırayla. 30 sn kaydetme geri sayımı ve ardından kilit bütün PC'lerde aynı anda çalışır.
 

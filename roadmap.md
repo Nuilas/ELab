@@ -48,7 +48,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
      - `Dondurma & O:` *(Aşama 2)* — Deep Freeze Enterprise benzeri KPI filtre kartları (`Donuk`, `İzinsiz kapatıldı`, `Çözük (öğretmen)`, `Pro / Yok`), birim/kanarya/overlay/`O:` tablosu
      - `Kısıtlamalar` *(Aşama 3)* — USB depolama, yalnız WAN internet, `hosts` engelli site listesi ve PC başına uygulanan sürüm
   3. **Ders İşlemleri**
-     - `Dosyalar` *(Aşama 4)* — Dosya Gönder, Topla, Aktif/Son İşler, Tek PC Çift Bölmeli `FileTree`
+     - `Dosyalar` *(Aşama 4)* — Tek pencereli dosya yöneticisi (tüm sınıf / tek PC)
   4. **Yönetim**
      - `Kayıt Modu` — SPAKE2 6 haneli kod, 2 saat sayaç, yeni kaydolanlar, 5 yanlış deneme uyarısı
      - `Ayarlar` — Genel & Ağ · Acil Durum Paneli · Güncelleme · Şifreli Yedek (`.lkb`) · Yönetim API / MCP · Denetim Kaydı (`audit.log`)
@@ -279,7 +279,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - Donuk birim uyarısı ve kapat/yeniden başlat öncesi "toplanmamış gönderim" uyarısı.
   - **MCP'ye tamamen kapalı.**
 - [x] `crates/server-ui` **Dosyalar** görünümü:
-  - Gönder / Topla (canlı klasör ağacı önizlemesi, 30 sn kaydet geri sayımı seçeneği) / Toplama Sonucu tablosu (CSV dışa aktar) / Tek PC çift bölmeli `FileTree` + `rune-transfer` sürükle-bırak penceresi.
+  - Tek pencere (`file_manager`): solda öğretmen diski, sağda tüm sınıf (PC başına ilerleme ve sonuç, yalnız başarısızlara yeniden gönderme, 30 sn kaydet geri sayımı) ya da tek PC'nin diski (gezinme, yeni klasör, yeniden adlandırma, kalıcı silme, iki yönlü sürükle-bırak).
 
 **Aşama 4 Pilot & Kabul Ölçütleri:**
 - 15 PC'ye 500 MB gönderim tek akışta tamamlanır; multicast kapalı ağda TLS'ye düşer.
