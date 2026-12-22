@@ -7,6 +7,80 @@ pub fn has_active_console_session() -> bool {
     unsafe { WTSGetActiveConsoleSessionId() != u32::MAX }
 }
 
+/// Serves one named pipe for the whole life of the service. The single instance is only
+/// disconnected between clients, never closed: a student process therefore cannot take over the
+/// name while the service waits for the next helper (OWASP A01, pipe squatting). `session` runs
+/// only for the verified `expected` PID.
+fn serve_pipe(
+    path: &str,
+    access: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    create: fn(&[u16], windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES) -> HANDLE,
+    expected: impl Fn() -> Option<u32>,
+    mut session: impl FnMut(std::fs::File, u32),
+) {
+    use std::os::windows::io::AsRawHandle;
+    let name = wide(path);
+    let server = loop {
+        if SERVICE_STOP.load(Ordering::Relaxed) {
+            return;
+        }
+        let h = create(&name, access);
+        if h != INVALID_HANDLE_VALUE {
+            // SAFETY: a fresh pipe handle that nothing else owns.
+            break unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let h = HANDLE(server.as_raw_handle());
+    while !SERVICE_STOP.load(Ordering::Relaxed) {
+        // SAFETY: `h` stays valid while `server` lives.
+        let connected = match unsafe { ConnectNamedPipe(h, None) } {
+            Ok(()) => true,
+            Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+        };
+        let mut client_pid = 0u32;
+        let verified = connected
+            && unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_ok()
+            && verify_pipe_client_pid(client_pid, expected());
+        if verified && let Ok(file) = server.try_clone() {
+            session(file, client_pid);
+        }
+        unsafe {
+            let _ = DisconnectNamedPipe(h);
+        }
+        if !verified {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Writes one batch of commands; `false` once the pipe is broken.
+fn write_commands(file: &mut BufWriter<std::fs::File>, cmds: Vec<PipeCommand>) -> bool {
+    let mut wrote_any = false;
+    for cmd in cmds {
+        match write_pipe_command(file, &cmd) {
+            Ok(()) => wrote_any = true,
+            // Pre-write validation failure (0 bytes sent): drop bad frame, keep pipe alive.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(_) => return false,
+        }
+    }
+    !wrote_any || file.flush().is_ok()
+}
+
+/// `true` while a user is logged on at the console (only then a helper can run).
+pub fn has_logged_on_user() -> bool {
+    unsafe {
+        let session_id = WTSGetActiveConsoleSessionId();
+        let mut token = HANDLE::default();
+        let ok = session_id != u32::MAX && WTSQueryUserToken(session_id, &mut token).is_ok();
+        if ok {
+            let _ = CloseHandle(token);
+        }
+        ok
+    }
+}
+
 pub fn start_pipe_and_supervisor_win(
     exe_path: PathBuf,
     pipe: Arc<UiPipeHandle>,
@@ -98,7 +172,7 @@ pub fn start_pipe_and_supervisor_win(
     /// (`GRGW`, never `FILE_CREATE_PIPE_INSTANCE` or `WRITE_DAC`), paired with
     /// `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and
     /// `GetNamedPipeClientProcessId == expected_helper_pid` (OWASP A01).
-    unsafe fn create_ui_pipe(
+    fn create_ui_pipe(
         pipe_name: &[u16],
         access: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
     ) -> HANDLE {
@@ -146,104 +220,28 @@ pub fn start_pipe_and_supervisor_win(
     let cmd_pipe = pipe.clone();
     let cmd_active_pid = active_helper_pid.clone();
     std::thread::spawn(move || {
-        let pipe_name = wide(UI_CMD_PIPE);
-        loop {
-            if SERVICE_STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            let h = unsafe { create_ui_pipe(&pipe_name, PIPE_ACCESS_OUTBOUND) };
-            if h == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-            let connected = match unsafe { ConnectNamedPipe(h, None) } {
-                Ok(()) => true,
-                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
-                Err(_) => false,
-            };
-            if !connected {
-                unsafe { let _ = CloseHandle(h); }
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            let mut client_pid = 0u32;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_ok()
-                && verify_pipe_client_pid(client_pid, cmd_pipe.expected_helper_pid());
-            if !pid_ok {
-                unsafe {
-                    let _ = DisconnectNamedPipe(h);
-                    let _ = CloseHandle(h);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-
+        let expected = || cmd_pipe.expected_helper_pid();
+        serve_pipe(&pipe_path(UI_CMD_PIPE), PIPE_ACCESS_OUTBOUND, create_ui_pipe, expected, |raw_file, client_pid| {
             cmd_active_pid.store(client_pid, Ordering::Release);
-            let raw_file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
             let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
             cmd_pipe.replay_sticky_state();
+            cmd_pipe.set_helper_connected(true);
             while !SERVICE_STOP.load(Ordering::Relaxed)
                 && cmd_active_pid.load(Ordering::Acquire) == client_pid
             {
                 let cmds = cmd_pipe.wait_drain_queued(Duration::from_millis(250));
-                if cmds.is_empty() {
-                    continue;
-                }
-                let mut broken = false;
-                let mut wrote_any = false;
-                for cmd in cmds {
-                    match write_pipe_command(&mut file, &cmd) {
-                        Ok(()) => wrote_any = true,
-                        // Pre-write validation failure (0 bytes sent): drop bad frame, keep pipe alive.
-                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-                        Err(_) => {
-                            broken = true;
-                            break;
-                        }
-                    }
-                }
-                if broken || (wrote_any && file.flush().is_err()) {
+                if !write_commands(&mut file, cmds) {
                     break;
                 }
             }
-        }
+            cmd_pipe.set_helper_connected(false);
+        });
     });
 
     // Thread B2: Unidirectional inbound reply pipe (Helper -> Service), PID-verified
     std::thread::spawn(move || {
-        let pipe_name = wide(UI_REP_PIPE);
-        loop {
-            if SERVICE_STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            let h = unsafe { create_ui_pipe(&pipe_name, PIPE_ACCESS_INBOUND) };
-            if h == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-            let connected = match unsafe { ConnectNamedPipe(h, None) } {
-                Ok(()) => true,
-                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
-                Err(_) => false,
-            };
-            if !connected {
-                unsafe { let _ = CloseHandle(h); }
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            let mut client_pid = 0u32;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_ok()
-                && verify_pipe_client_pid(client_pid, sup_pipe_wake.expected_helper_pid());
-            if !pid_ok {
-                unsafe {
-                    let _ = DisconnectNamedPipe(h);
-                    let _ = CloseHandle(h);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-
-            let read_file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
+        let expected = || sup_pipe_wake.expected_helper_pid();
+        serve_pipe(&pipe_path(UI_REP_PIPE), PIPE_ACCESS_INBOUND, create_ui_pipe, expected, |read_file, client_pid| {
             let mut rd = BufReader::new(read_file);
             let mut resp_line = String::new();
             while let Ok(Some(reply)) = read_pipe_reply_bounded(&mut rd, &mut resp_line) {
@@ -296,7 +294,7 @@ pub fn start_pipe_and_supervisor_win(
             {
                 sup_pipe_wake.notify_pending();
             }
-        }
+        });
     });
 
     // Thread C1..C3: On-demand LocalSystem UAC / Winlogon secure-desktop worker + pipes.
@@ -382,7 +380,7 @@ pub fn start_pipe_and_supervisor_win(
     });
 
     /// LocalSystem-only (`D:(A;;GA;;;SY)`) pipe: neither standard nor admin students can connect.
-    unsafe fn create_system_only_pipe(
+    fn create_system_only_pipe(
         pipe_name: &[u16],
         access: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
     ) -> HANDLE {
@@ -427,102 +425,27 @@ pub fn start_pipe_and_supervisor_win(
     let sec_cmd_pipe = pipe.clone();
     let sec_cmd_pid = sec_active_pid.clone();
     std::thread::spawn(move || {
-        let pipe_name = wide(SECURE_CMD_PIPE);
-        loop {
-            if SERVICE_STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            let h = unsafe { create_system_only_pipe(&pipe_name, PIPE_ACCESS_OUTBOUND) };
-            if h == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-            let connected = match unsafe { ConnectNamedPipe(h, None) } {
-                Ok(()) => true,
-                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
-                Err(_) => false,
-            };
-            if !connected {
-                unsafe { let _ = CloseHandle(h); }
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            let mut client_pid = 0u32;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_ok()
-                && verify_pipe_client_pid(client_pid, sec_cmd_pipe.expected_secure_pid());
-            if !pid_ok {
-                unsafe {
-                    let _ = DisconnectNamedPipe(h);
-                    let _ = CloseHandle(h);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
+        let expected = || sec_cmd_pipe.expected_secure_pid();
+        serve_pipe(&pipe_path(SECURE_CMD_PIPE), PIPE_ACCESS_OUTBOUND, create_system_only_pipe, expected, |raw_file, client_pid| {
             sec_cmd_pid.store(client_pid, Ordering::Release);
-            let raw_file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
             let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
             sec_cmd_pipe.replay_secure_remote();
             while !SERVICE_STOP.load(Ordering::Relaxed)
                 && sec_cmd_pid.load(Ordering::Acquire) == client_pid
             {
                 let cmds = sec_cmd_pipe.wait_drain_secure_queued(Duration::from_millis(250));
-                if cmds.is_empty() {
-                    continue;
-                }
-                let mut broken = false;
-                let mut wrote_any = false;
-                for cmd in cmds {
-                    match write_pipe_command(&mut file, &cmd) {
-                        Ok(()) => wrote_any = true,
-                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-                        Err(_) => {
-                            broken = true;
-                            break;
-                        }
-                    }
-                }
-                if broken || (wrote_any && file.flush().is_err()) {
+                if !write_commands(&mut file, cmds) {
                     break;
                 }
             }
-        }
+        });
     });
 
     let sec_rep_pipe = pipe;
     let sec_rep_pid = sec_active_pid;
     std::thread::spawn(move || {
-        let pipe_name = wide(SECURE_REP_PIPE);
-        loop {
-            if SERVICE_STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            let h = unsafe { create_system_only_pipe(&pipe_name, PIPE_ACCESS_INBOUND) };
-            if h == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-            let connected = match unsafe { ConnectNamedPipe(h, None) } {
-                Ok(()) => true,
-                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
-                Err(_) => false,
-            };
-            if !connected {
-                unsafe { let _ = CloseHandle(h); }
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            let mut client_pid = 0u32;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_ok()
-                && verify_pipe_client_pid(client_pid, sec_rep_pipe.expected_secure_pid());
-            if !pid_ok {
-                unsafe {
-                    let _ = DisconnectNamedPipe(h);
-                    let _ = CloseHandle(h);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            let read_file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
+        let expected = || sec_rep_pipe.expected_secure_pid();
+        serve_pipe(&pipe_path(SECURE_REP_PIPE), PIPE_ACCESS_INBOUND, create_system_only_pipe, expected, |read_file, client_pid| {
             let mut rd = BufReader::new(read_file);
             let mut resp_line = String::new();
             while let Ok(Some(reply)) = read_pipe_reply_bounded(&mut rd, &mut resp_line) {
@@ -557,7 +480,7 @@ pub fn start_pipe_and_supervisor_win(
             {
                 sec_rep_pipe.notify_secure();
             }
-        }
+        });
     });
 
     sup_handle
@@ -599,7 +522,7 @@ pub(super) fn spawn_secure_desktop_worker(exe_path: &Path) -> Result<(u32, HANDL
             return Err(format!("SetTokenInformation(TokenSessionId) başarısız: {e}"));
         }
 
-        let mut cmdline = wide(&format!("\"{}\" secure-desktop", exe_path.display()));
+        let mut cmdline = wide(&format!("\"{}\" secure-desktop{}", exe_path.display(), pipe_arg()));
         let mut desktop = wide(r"winsta0\winlogon");
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -792,7 +715,7 @@ pub fn run_secure_desktop_worker_win() -> Result<(), String> {
     std::thread::spawn(|| {
         try_attach_input_desktop();
         loop {
-            let Some(pipe_f) = open_trusted_system_pipe(SECURE_CMD_PIPE, false) else {
+            let Some(pipe_f) = open_trusted_system_pipe(&pipe_path(SECURE_CMD_PIPE), false) else {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             };
@@ -833,7 +756,7 @@ pub fn run_secure_desktop_worker_win() -> Result<(), String> {
 
     loop {
         if rep_writer.is_none()
-            && let Some(f) = open_trusted_system_pipe(SECURE_REP_PIPE, true)
+            && let Some(f) = open_trusted_system_pipe(&pipe_path(SECURE_REP_PIPE), true)
         {
             rep_writer = Some(BufWriter::with_capacity(64 * 1024, f));
         }
@@ -924,7 +847,7 @@ pub(super) fn spawn_helper_with_handle(exe_path: &Path, updating: bool) -> Resul
         let mut cmdline = wide(&if updating {
             format!("\"{}\" ui --updating", exe_path.display())
         } else {
-            format!("\"{}\" ui", exe_path.display())
+            format!("\"{}\" ui{}", exe_path.display(), pipe_arg())
         });
         let mut desktop = wide(r"winsta0\default");
         let si = STARTUPINFOW {

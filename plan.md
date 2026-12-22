@@ -195,7 +195,7 @@ README.md              kurulum, kullanım, kurtarma prosedürü, KVKK notu
 | `fx_manifest` / `fx_data` / `fx_result` (4) | İ→S (`fx_data` iki yönlü) | toplanacak dosya listesi, 16 KB parçalar toplu veri kuyruğunda, dosya başına sonuç. İ→S veri **yalnız sunucunun açtığı `fx_get` iş kimliğine bağlıysa** kabul edilir, yoksa bağlantı düşer |
 | `fx_list` / `fx_listing` / `fx_op` (4) | S→İ / İ→S / S→İ | tek PC dosya penceresi: klasör içeriği, yeni klasör / yeniden adlandır / sil |
 
-Servis ↔ yardımcı: named pipe `\\.\pipe\elab-ui`; ACL SYSTEM + aktif oturum kullanıcısı SID'ine açık, servis bağlanan ucun PID'ini (`GetNamedPipeClientProcessId`) kendi başlattığı yardımcı PID'iyle eşleştirir (başka süreç bağlanamaz); aynı çerçeve biçimi.
+Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, `…-rep-<ek>`); `<ek>` her servis başlangıcında rastgele üretilir ve yardımcıya `--pipe` ile verilir, servis yaşadığı sürece ad boşa çıkmaz (öğrenci süreci adı kapamaz). Kilit ve mesaj, yardımcı komutu alınca başarılı sayılır; 5 sn içinde almazsa hata döner. ACL SYSTEM + aktif oturum kullanıcısı SID'ine açık, servis bağlanan ucun PID'ini (`GetNamedPipeClientProcessId`) kendi başlattığı yardımcı PID'iyle eşleştirir (başka süreç bağlanamaz); aynı çerçeve biçimi.
 
 ---
 

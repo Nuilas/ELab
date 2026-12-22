@@ -45,9 +45,15 @@ enum ClientCmd {
     Ui {
         #[arg(long)]
         updating: bool,
+        /// Servisin verdiği kanal adı eki
+        #[arg(long)]
+        pipe: Option<String>,
     },
     /// Yalnız aktif uzaktan oturumda UAC / Winlogon güvenli masaüstü yakalama ve giriş yardımcısı
-    SecureDesktop,
+    SecureDesktop {
+        #[arg(long)]
+        pipe: Option<String>,
+    },
     /// İmzalı güncelleme paketini uygula ve Winlogon\Shell'i geri yükle
     UpdateApply {
         #[arg(long)]
@@ -61,6 +67,13 @@ enum ClientCmd {
         #[arg(long)]
         best_effort: bool,
     },
+}
+
+fn use_pipe_suffix(suffix: Option<&str>) {
+    if let Some(Err(e)) = suffix.map(elab_client::win::set_pipe_suffix) {
+        eprintln!("Yardımcı başlatılamadı: {e}");
+        std::process::exit(2);
+    }
 }
 
 fn main() {
@@ -138,13 +151,15 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        ClientCmd::Ui { updating } => {
+        ClientCmd::Ui { updating, pipe } => {
+            use_pipe_suffix(pipe.as_deref());
             if let Err(e) = run_ui_helper(updating) {
                 eprintln!("Yardımcı UI hatası: {e}");
                 std::process::exit(1);
             }
         }
-        ClientCmd::SecureDesktop => {
+        ClientCmd::SecureDesktop { pipe } => {
+            use_pipe_suffix(pipe.as_deref());
             if let Err(e) = run_secure_desktop_worker() {
                 eprintln!("Güvenli masaüstü yardımcısı hatası: {e}");
                 std::process::exit(1);

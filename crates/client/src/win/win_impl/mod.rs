@@ -144,7 +144,7 @@ use crate::remote::{
 use crate::state::{PipeCommand, PipeReply};
 use crate::win::{
     ELAB_INPUT_TAG, RemoteTilesReply, SECURE_CMD_PIPE, SECURE_REP_PIPE, ShowFrameBuffer,
-    UI_CMD_PIPE, UI_REP_PIPE, UiPipeHandle, injected_key_allowed, letterbox_rect,
+    UI_CMD_PIPE, UI_REP_PIPE, UiPipeHandle, injected_key_allowed, letterbox_rect, pipe_arg, pipe_path,
     parse_ipv4_cidr, verify_pipe_client_pid,
 };
 

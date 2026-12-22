@@ -398,8 +398,8 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         // Unidirectional reply writer thread (Helper -> Service)
         std::thread::spawn(|| {
             loop {
-                let Some(raw_write_f) = open_service_ui_pipe(UI_REP_PIPE, true) else {
-                    std::thread::sleep(Duration::from_secs(1));
+                let Some(raw_write_f) = open_service_ui_pipe(&pipe_path(UI_REP_PIPE), true) else {
+                    std::thread::sleep(Duration::from_millis(200));
                     continue;
                 };
                 let mut write_f = BufWriter::with_capacity(64 * 1024, raw_write_f);
@@ -447,8 +447,8 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         // Unidirectional command reader thread (Service -> Helper)
         std::thread::spawn(|| {
             loop {
-                let Some(pipe_f) = open_service_ui_pipe(UI_CMD_PIPE, false) else {
-                    std::thread::sleep(Duration::from_secs(1));
+                let Some(pipe_f) = open_service_ui_pipe(&pipe_path(UI_CMD_PIPE), false) else {
+                    std::thread::sleep(Duration::from_millis(200));
                     continue;
                 };
 

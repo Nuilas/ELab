@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc};
+
+use crate::win::ScreenDelivery;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
@@ -373,6 +375,9 @@ fn restriction_diff(old: RestrictionState, new: RestrictionState) -> Vec<Restric
     changed
 }
 
+/// Longest a lock or message waits for the screen helper (it is restarted every 2 s).
+const SCREEN_CONFIRM_WAIT: Duration = Duration::from_secs(5);
+
 /// Dispatches an incoming `CommandMsg` from the teacher server to local OS/UI executors.
 pub fn execute_command(
     store: &ClientStore,
@@ -383,7 +388,13 @@ pub fn execute_command(
     let outcome: Result<String, String> = match cmd.action {
         ClientAction::Lock { text } => {
             ui_pipe.send(&PipeCommand::Lock { text });
-            Ok("kilitlendi".into())
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                ScreenDelivery::Delivered => Ok("kilitlendi".into()),
+                ScreenDelivery::NoUser => Ok("oturum açık değil; kullanıcı oturum açınca kilitlenecek".into()),
+                ScreenDelivery::NoHelper => {
+                    Err("kilit ekrana ulaşmadı: ekran yardımcısı bağlı değil (bağlanınca kilitlenecek)".into())
+                }
+            }
         }
         ClientAction::Unlock => {
             ui_pipe.send(&PipeCommand::Unlock);
@@ -391,7 +402,11 @@ pub fn execute_command(
         }
         ClientAction::Message { text, timeout_s } => {
             ui_pipe.send(&PipeCommand::ShowMessage { text, timeout_s });
-            Ok("mesaj gösterildi".into())
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                ScreenDelivery::Delivered => Ok("mesaj gösterildi".into()),
+                ScreenDelivery::NoUser => Ok("oturum açık değil; mesaj oturum açılınca gösterilecek".into()),
+                ScreenDelivery::NoHelper => Err("mesaj ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
+            }
         }
         ClientAction::Screenshot => {
             ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 1920 });

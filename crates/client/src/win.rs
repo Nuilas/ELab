@@ -53,6 +53,40 @@ pub const UI_REP_PIPE: &str = r"\\.\pipe\elab-ui-rep";
 pub const SECURE_CMD_PIPE: &str = r"\\.\pipe\elab-secure-cmd";
 pub const SECURE_REP_PIPE: &str = r"\\.\pipe\elab-secure-rep";
 
+/// Random part of the pipe names, new at every service start and handed to the helper and the
+/// secure-desktop worker as `--pipe`. With fixed names a student process could take them during a
+/// service restart and keep the lock screen from ever connecting (OWASP A01).
+static PIPE_SUFFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Accepts only the form the service generates (32 hex digits).
+pub fn set_pipe_suffix(suffix: &str) -> Result<(), String> {
+    if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("geçersiz kanal adı".into());
+    }
+    PIPE_SUFFIX.set(suffix.to_owned()).map_err(|_| "kanal adı zaten belirlendi".to_owned())
+}
+
+#[cfg(windows)]
+fn pipe_path(base: &str) -> String {
+    PIPE_SUFFIX.get().map_or_else(|| base.to_owned(), |s| format!("{base}-{s}"))
+}
+
+/// ` --pipe <suffix>` for the command line of a child process.
+#[cfg(windows)]
+fn pipe_arg() -> String {
+    PIPE_SUFFIX.get().map(|s| format!(" --pipe {s}")).unwrap_or_default()
+}
+
+/// How far a command for the student's screen got (see [`UiPipeHandle::confirm_shown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenDelivery {
+    Delivered,
+    /// Nobody is logged on: it is applied at the next logon.
+    NoUser,
+    /// A user is logged on but the screen helper does not take commands.
+    NoHelper,
+}
+
 /// Returns `true` if a Windows reparse tag represents a directory junction or symlink.
 pub fn is_forbidden_reparse_tag(tag: u32) -> bool {
     tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT
@@ -218,6 +252,8 @@ pub struct UiPipeHandle {
     /// True once the Session 0 service supervisor is running (allows remote sessions on the
     /// Windows Login / Lock screen even when no interactive user helper is logged in).
     service_mode: StdAtomicBool,
+    /// The verified helper is connected to the command pipe.
+    helper_connected: StdAtomicBool,
 }
 
 /// Bound for queued helper commands while no helper is connected (prevents unbounded growth
@@ -335,6 +371,31 @@ impl UiPipeHandle {
             }
             q.push(cmd.clone());
             self.pending_cv.notify_one();
+        }
+    }
+
+    pub fn set_helper_connected(&self, connected: bool) {
+        self.helper_connected.store(connected, StdOrdering::Release);
+    }
+
+    /// Waits until the helper has taken every queued lock and message, so the teacher is not told
+    /// "locked" while nothing reaches the screen (AGENTS.md §4.6).
+    pub fn confirm_shown(&self, timeout: Duration, user_logged_on: impl Fn() -> bool) -> ScreenDelivery {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let waiting = self.pending.lock().is_ok_and(|q| {
+                q.iter().any(|c| matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. }))
+            });
+            if self.helper_connected.load(StdOrdering::Acquire) && !waiting {
+                return ScreenDelivery::Delivered;
+            }
+            if !user_logged_on() {
+                return ScreenDelivery::NoUser;
+            }
+            if std::time::Instant::now() >= deadline {
+                return ScreenDelivery::NoHelper;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -589,12 +650,25 @@ pub fn start_pipe_server_and_supervisor(
 ) -> Option<std::thread::JoinHandle<()>> {
     #[cfg(windows)]
     {
+        let _ = set_pipe_suffix(&uuid::Uuid::new_v4().simple().to_string());
         Some(win_impl::start_pipe_and_supervisor_win(exe_path, pipe))
     }
     #[cfg(not(windows))]
     {
         let _ = (exe_path, pipe);
         None
+    }
+}
+
+/// `true` while a user is logged on at the console.
+pub fn has_logged_on_user() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::has_logged_on_user()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -836,6 +910,27 @@ mod tests {
         assert!(p.is_locked());
         p.send(&PipeCommand::Unlock);
         assert!(!p.is_locked());
+    }
+
+    #[test]
+    fn lock_counts_as_shown_only_once_the_helper_took_it() {
+        let p = UiPipeHandle::new();
+        p.send(&PipeCommand::Lock { text: None });
+        assert_eq!(p.confirm_shown(Duration::ZERO, || true), ScreenDelivery::NoHelper);
+        assert_eq!(p.confirm_shown(Duration::ZERO, || false), ScreenDelivery::NoUser);
+        p.set_helper_connected(true);
+        assert_eq!(p.confirm_shown(Duration::ZERO, || true), ScreenDelivery::NoHelper, "still queued");
+        let _ = p.drain_queued();
+        assert_eq!(p.confirm_shown(Duration::ZERO, || true), ScreenDelivery::Delivered);
+        p.set_helper_connected(false);
+        assert_eq!(p.confirm_shown(Duration::ZERO, || true), ScreenDelivery::NoHelper);
+    }
+
+    #[test]
+    fn pipe_suffix_accepts_only_generated_values() {
+        for bad in ["", "abc", r"..\elab-ui-cmd", "g0000000000000000000000000000000"] {
+            assert!(set_pipe_suffix(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
