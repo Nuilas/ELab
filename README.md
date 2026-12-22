@@ -4,7 +4,7 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 
 ## Mimari ve Aşamalar
 - **Dil:** Rust (MSVC `x86_64-pc-windows-msvc`).
-- **Sunucu Arayüzü:** [anomalyco/rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit-core` + `procwatch`, sabitlenmiş `dev` commit `rev` ve kök `[patch.crates-io]`).
+- **Sunucu Arayüzü:** [anomalyco/rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit-core`, sabitlenmiş `dev` commit `rev` ve kök `[patch.crates-io]`).
 - **Desteklenen OS:** Windows 11 (24H2, 25H2, 26H2+) ve Windows 10 (22H2), x64.
 - **Kapsam ve kararlar:** [plan.md](plan.md) (özellikle §13 kararlar) ve [roadmap.md](roadmap.md).
 
@@ -31,6 +31,23 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 
 İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
 
+## Ana Ekran
+Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Kime gideceği sol üstte yazar.
+
+| İş | Nasıl |
+|---|---|
+| Seçme | Karta tıkla; köşedeki kutu, `Ctrl` ya da `Shift` ile çoğalt; `Esc` kaldırır. Seçilenler **Gruplar**'dan kaydedilir |
+| Kilitleme | **Kilitle**; yanındaki okla kilit ekranına özel yazı |
+| Sayfa ya da program açma | **Aç**; sık kullanılanlar listeye kaydedilir. Aynı menüden açık programlar kapatılır |
+| Süre | **Süre**; öğrenci ekranında geri sayım |
+| İnternet, USB, siteler, ses | Üstteki düğmeler; o anki durumu kendileri yazar |
+| Oda düzeni | Oda görünümü → **Yerleşimi düzenle** → kartları sürükle |
+| Tek bilgisayar | Kartı seç: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme sağ panelde |
+| Ders sonu | **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkar |
+| Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
+
+Süren işler (yayın, süre, kilit, internet engeli) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma, ses ve süre öğrenci programının da güncel olmasını ister.
+
 ## Ekran Yayını
 Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.
 
@@ -40,7 +57,7 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken d
 | **Uygulamayı göster** | Açık pencereleri önizlemeleriyle listeler, yalnız seçilen pencereyi paylaşır (Windows 10 1903+) |
 | **Ekranı göster** | Tek ekran varsa hemen başlar; birden fazlaysa ekranların o anki görüntüsüyle seçim penceresi açılır |
 
-- **Hedef:** seçili PC'ler; çevrimiçi PC'lerin hepsi seçiliyse veya seçim yoksa tüm sınıf. Bir öğrencinin ekranını sınıfa göstermek için kartına sağ tıklayıp "Bu öğrenciyi yayınla" seçilir.
+- **Hedef:** seçili PC'ler; seçim yoksa tüm sınıf. Bir öğrencinin ekranını sınıfa göstermek için bilgisayarı seçip sağ paneldeki **Sınıfa göster** düğmesine basılır.
 - **Pencere küçültülürse** öğrencide son görüntü kalır; **kapatılırsa** (veya seçilen ekran çıkarılırsa) yayın yaklaşık 2 sn içinde durur.
 - **Gizlilik:** paylaşılan pencerenin üstüne gelen başka pencereler öğrenciye gitmez; ELab'ın kendi pencereleri listede çıkmaz. "Yayınla" ve "Ekranı göster" ise o ekrandaki her şeyi, bildirimler dahil gösterir.
 - **Sınır:** uygulamanın ayrı pencerede açtığı menü ve iletişim kutuları öğrencide görünmeyebilir; gerekiyorsa "Ekranı göster" kullanın.
@@ -61,9 +78,9 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken d
 ## Güncelleme (otomatik, GitHub'dan)
 - Öğretmen PC'deki **ELabGuncelleyici** servisi GitHub Releases'ı açılıştan 30 dk sonra ve günde bir yoklar; yeni sürümü indirir, Ed25519 imzasını doğrular ve hazır bekletir.
 - En üst barda **"↻ ELab X hazır — Yeniden başlat"** düğmesi çıkar. Tıklayınca kurulum UAC sormadan yapılır ve ELab yeni sürümle açılır (10–20 sn; bilgisayar yeniden başlamaz).
-- Güncellemeden sonraki ilk açılışta **"ELab güncellendi"** penceresi yeni sürümde eklenenleri, düzeltilenleri ve çıkarılanları bir kez gösterir. Sonradan: **Ayarlar → Bakım → Sürüm notları**.
+- Güncellemeden sonraki ilk açılışta **"ELab güncellendi"** penceresi yeni sürümde eklenenleri, düzeltilenleri ve çıkarılanları bir kez gösterir. Sonradan: **Ayarlar → Güncelleme ve yedek → Sürüm notları**.
 - Öğretmen ELab'ı güncellenince öğrenci PC'leri **kendiliğinden ve yeniden başlatmadan** güncellenir: yeni `elab-client.exe` yerine konur, dondurma açıksa `uwfmgr file commit` ile kalıcı yapılır; 2 dk içinde bağlanmazsa eski sürüme dönülür. Öğrencinin açık çalışması etkilenmez.
-- **Ayarlar → Bakım → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**).
+- **Ayarlar → Güncelleme ve yedek → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**).
 - GitHub'a yalnız sürüm sorgusu gider; okul, PC veya öğrenci bilgisi gönderilmez. Öğrenci PC'leri internete çıkmaz, paketi öğretmen PC'sinden alır.
 
 **Güvenlik (fail-closed):** paketler (`.epkg`) yalnız GitHub Actions'ta Ed25519 ile imzalanır; açık anahtar derleme anında exe'lere gömülür. Gömülü anahtar olmayan (yerel) derleme hiçbir güncellemeyi kabul etmez. Sürüm geri düşürme, bileşen takası (istemci↔sunucu) ve bozuk paket reddedilir.
@@ -170,8 +187,15 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB, toplam 4 GB; aynı anda 4 PC).
 20. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır.
 
-**F. Kaldırma**
-21. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
+**F. Ders araçları** (öğrenci programı da yeni sürüm olmalı)
+21. **Aç**: web sayfası, `Excel` gibi bir program adı ve kayıtlı bir öğe; olmayan program adı kartta hata göstermeli. **Programları kapat**: kaydedilmemiş belge varken program öğrenciye sormalı.
+22. **Süre**: 1 dakikalık sayaç; bir PC sayaç sürerken yeniden başlatılır, kalan süreyi göstermeli. Uzatma ve erken bitirme.
+23. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
+24. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
+25. **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
+
+**G. Kaldırma**
+26. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
 
 ## Güvenlik ve KVKK Notları
 - Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.

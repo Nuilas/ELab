@@ -144,8 +144,9 @@ Aşama 0'da isteğe bağlı olarak 1–2 PC'de Veyon denenir; RAM ve kullanım k
 crates/proto/          çerçeve, mesajlar (messages), doğrulama (validate), uzaktan izleme protokolü (remote)  #![forbid(unsafe_code)]
 crates/pki/            CA, CSR imzalama, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları (tls)    #![forbid(unsafe_code)]
 crates/server-core/    hub, transport (TLS/kayıt/oturum), rest (127.0.0.1:7080), store, approval (MCP onayı), audit,
-                       files (toplama/dağıtma), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
-crates/server-ui/      ELab.exe: Rune arayüzü — main, views, model, bridge (server-core köprüsü), theme, icons,
+                       files (toplama/dağıtma), lesson (geri sayım, öğretmen tercihleri), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
+crates/server-ui/      ELab.exe: Rune arayüzü — main, model (durum), bridge (server-core köprüsü), class (hedef ve ders komutları), shell (komut çubuğu, menüler),
+                       monitor (kart/oda/liste), details (sağ panel), tools (küçük pencereler), palette (Ctrl+K), views (Ayarlar), file_manager, release_notes, theme, icons,
                        capture (ana ekran: DXGI, yedek GDI), source_capture (seçilen ekran/pencere: Windows.Graphics.Capture), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
 crates/client/         elab-client.exe (install | uninstall | service | ui | update-apply): net (oturum), os_exec (OS işlemleri),
                        win (tüm unsafe Win32: servis, pipe, yardımcı, oturum jetonu), freeze (UWF), restrict (USB/WFP/hosts),
@@ -342,37 +343,51 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 
 ---
 
-## 8. Sunucu (öğretmen uygulaması — Rune Pro Arayüz ve UX Mimarisi)
+## 8. Sunucu (öğretmen uygulaması — arayüz ve kullanım)
 
-Arayüz modern masaüstü tasarım kalıplarıyla `rune` + `rune-kit` (`rune_kit::shell`) üzerinde **temiz, yüksek yoğunluklu ve profesyonel** bir sınıf kontrol konsolu olarak tasarlanır. 15–40 düğmeyi tek düz araç çubuğuna yığmak yerine **görünüm/bölüm gezintisi** ile **bağlamsal eylem grupları** kesin biçimde ayrılır:
+**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar, komutun kime gideceğini her an görür ve ders sırasında ana ekrandan çıkmaz.
 
-- **Uygulama kabuğu (`rune_kit::shell`: `SplitView` + `Sidebar` + `Toolbar` + `Page`):**
-  - **Sol Gezinti Çubuğu (`Sidebar`, daraltılabilir):** ana çalışma alanlarını gruplar:
-    1. *Sınıf:* **İzleme** (ana ekran), **Oda Düzeni**
-    2. *Koruma & Sistem:* **Dondurma & O:** (Aşama 2 — Deep Freeze benzeri durum KPI'ları, birim/kanarya/overlay tablosu), **Kısıtlamalar** (Aşama 3 — USB, WAN, `hosts` site listesi)
-    3. *Ders İşlemleri:* **Dosyalar** (Aşama 4 — tek pencere: solda öğretmen diski, sağda tüm sınıf ya da tek PC)
-    4. *Yönetim:* **Kayıt Modu**, **Ayarlar** (Acil panel, Güncelleme, Yedek `.lkb`, API/MCP, Denetim kaydı)
-  - **Üst Kalıcı Şeritler (`Callout`):** kapanmayan kırmızı dondurma alarmı, canlı yayın kontrol şeridi (1b, ayrıca yayın sırasında `WS_EX_NOACTIVATE` yüzen şerit — `rune::overlay`), güncelleme şeridi, bekleyen MCP onay sayacı.
-  - **Bağlamsal Üst Komut Çubuğu (`Toolbar`):** seçili hedef kapsamını açık gösterir (`Seçili: 3 PC` / `Tüm sınıf`) ve eylemleri **4 mantıksal grupta** sunar (ikincil işlemler alt menülerde `Menu` / `Popover` içinde toplanır):
-    - *Dikkat & İletişim:* Kilitle · Kilidi aç · Mesaj (süreli/bağlantılı)
-    - *Yayın & Kontrol (1b):* Yayın ▾ (Yayınla / Uygulamayı göster / Ekranı göster; yayın sürerken düğme "Durdur") · İzle / Kontrol et
-    - *Kısıtla & Dosya (3–4):* Kısıtla ▾ (USB / İnternet / Siteler durum anahtarları) · Dosyalar (tek pencere)
-    - *Güç:* Güç ▾ (Aç WoL · Yeniden başlat · Kapat · Oturumu kapat)
-  - **Ana Çalışma Alanı (3 görünüm modu + filtre çubuğu):**
-    - Durum filtre çipleri (`Tümü`, `Çevrimiçi`, `Kilitli`, `Kapalı`, `Alarm`) + anlık arama kutusu (`TextInput` / `Keybind` `Ctrl+K` hızlı komut paleti).
-    - **Otomatik Izgara:** `rune-image` dokulu canlı küçük resim kartları; çoklu seçim (`Ctrl`/`Shift` + köşe kutusu); her kartta makine adı/takma ad, ortak hesap adı (farklı hesapta sarı uyarı), durum, **ön plandaki programın simgesi ve adı** (pencere başlığı/URL/geçmiş yok), dondurma/kısıtlama rozetleri.
-    - **Oda Düzeni:** `rune-kit` sürükle-bırak (`sortable` / `zoom-pan`) ile sınıftaki gerçek masa yerleşimi (`%ProgramData%\ELab\layout.json`); "Düzeni düzenle / Izgaraya hizala / Kaydet".
-    - **Liste / Teknik Görünüm (`Table` + `TableState`):** sanal kaydırmalı, sıralanabilir sütunlu yoğun tablo (OS, Dondurma/Kanarya, Overlay, `O:`, Kısıtlama, RAM/CPU).
-  - **Katlanabilir Sağ Ayrıntı Paneli:** tek PC seçiliyse telemetri (Overlay ve `O:` ilerleme çubukları, RAM/CPU, USB geçici izin, hızlı işlemler); çoklu seçimde toplu işlem özeti.
-  - **Sağ Tık Bağlam Menüsü (`context_menu`) & Çift Tık:** kart üzerinde sağ tıkla tek PC eylemleri; çift tıkla tam boyut anlık görüntü / 1b canlı izleme-kontrol (`media-viewer` / `zoom-pan`).
-  - **Alt Durum Çubuğu:** Lab adı, mTLS bağlantı özeti, sunucu RAM (`procwatch`), görünüm seçici (`SegmentedControl`: Izgara/Oda/Liste) ve **küçük resim boyutu kaydırıcısı (`Slider`)** (15–40 PC ölçeği).
-- **Ders başı / ders sonu kısayolları:** "Tümünü aç" (WoL), "Tümünü kapat" (onaydan sonra anında).
-- **Sistem tepsisi ve bildirimler:** Rune'un dahili `tray/` modülü ve `rune-notify` (Windows toast) kullanılır; pencere kapanınca tepside çalışmaya devam eder, çıkışta onay ister (çıkınca "bağlantı kopunca kilidi aç" açıksa 60 sn sonra kilit açılır).
-- **Kurulum sihirbazı:** ilk açılışta firewall kuralı, ağ arayüzü seçimi, laboratuvar adı, acil durum parolası, yedek ve **kayıt kodu** gösterimi (§10). Kayıt modu açıkken üst şeritte büyük puntoyla kod + "Kapat" düğmesi durur.
-- **Küçük resim akışı:** küçük resim yalnız pencere görünürken istenir; simge durumuna küçültülünce durur. ("Yayın" kelimesi planda yalnız 1b'deki ekran yayını için kullanılır.)
-- **MCP onayları:** MCP'den gelen yüksek etkili istekler `Dialog` onay kutusu açar; 60 sn içinde onaylanmazsa reddedilir.
-- **Tasarım sistemi ve test:** OKLab semantik renk paleti (`Kit::from_palette`, sistem Açık/Koyu temasına otomatik uyum, `ScrollBarStyle::windows`, `rune-motion` yay animasyonları — Reduce Motion uyumlu). Geliştirmede `rune dev` (`rune-cli`), doğrulamada `rune-headless` (PNG + WAI-ARIA öğe ağacı).
-- **Ayarlar → Acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7; tuşa basılarak kaydedilir), "bağlantı kopunca kilidi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider; kartta "ayar güncel / bekliyor" görünür.
+**Dört ilke:**
+1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
+2. **Önce hedef.** Sol üstteki kutu komutun kime gideceğini yazar. Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
+3. **Durum görünür kalır.** Süren her şey (yayın, süre, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
+4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, UWF gibi terimler yer almaz.
+
+**Ana ekran:**
+- **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Süre · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
+- **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
+- **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
+- **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
+- **Liste:** çok PC'li odalar ve teknik bakış için.
+- **Sağ panel:** seçim yokken sınıf (kayıtlı sayfa ve programlar, rastgele seçme, normale dönme, son işlemler); tek PC'de ekranı, işlemleri ve bilgileri; çoklu seçimde ortak işlemler ve grup olarak kaydetme.
+- **Klavye:** `Ctrl+K` komut, PC ve kayıtlı öğe arar; `F1` bütün kısayolları gösterir; `Esc` önce açık pencereyi kapatır, sonra seçimi kaldırır.
+
+**Ders araçları** (öğrenci programı `Hello`'da `lesson_tools` bildirmeyen eski sürümse komut gönderilmez, öğretmene kaç PC'nin almadığı yazılır):
+
+| Araç | Davranış |
+|---|---|
+| Sayfa ya da program açma | Yalnız `http(s)` adresi; program için yalnız ad ya da yerel `.exe` yolu, argümansız. Öğrencinin kendi oturumunda ve yetkisiyle çalışır. Sık kullanılanlar kaydedilir |
+| Programları kapatma | Pencerelere kapanması söylenir; kaydedilmemiş iş varsa program öğrenciye sorar. Zorla kapatma yok |
+| Ses | Varsayılan çıkış aygıtı sessize alınır ya da açılır |
+| Süre | Öğrencide üstte geri sayım; sonradan bağlanan PC kalan süreyi alır. Uzatılabilir, erken bitirilebilir |
+| Kilit yazısı | Kilit ekranına o derse özel yazı; sık kullanılanlar kaydedilir |
+| Rastgele öğrenci | Açık PC'lerden birini seçer; istenirse ekranı sınıfa gösterilir |
+| Ekranı kaydet | O anki ekran `Belgeler\ELab Ekran Görüntüleri` klasörüne yazılır; yalnız öğretmen basınca, otomatik kayıt yok |
+| Normale dön | Yayın, süre, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
+
+Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalışır. Tercihler (kayıtlı öğeler, gruplar, tema, görünüm) öğretmen PC'sinde tutulur.
+
+**Neden böyle (2026-12-23 araştırması):** NetSupport School yorumlarında PC'lerin rastgele sırada görünmesi ve ilk ekranın bunaltması, Veyon isteklerinde özel kilit yazısı, kayıtlı program ve site listesi, kapalı PC'leri gizleme öne çıkıyor ([NetSupport yorumları](https://www.capterra.com/p/18847/NetSupport-School/reviews/), [Veyon istekleri](https://github.com/veyon/veyon/issues)). Karşılaştırılan beş ürünün hepsinde kart ızgarası, kilit, uzaktan kontrol, güç, yayın, sayfa ya da program açma, mesaj ve oda düzeni var.
+
+**Diğer kurallar:**
+- **Sistem tepsisi:** pencere kapanınca tepside çalışmaya devam eder; menüde ELab'ı Göster, Çıkış ve yayın sürerken dondurma seçenekleri bulunur.
+- **İlk kullanım:** kayıtlı PC yokken ana ekran yapılacak ilk adımları gösterir. Kayıt açıkken kod büyük puntoyla görünür (§10).
+- **Küçük resim akışı:** pencere görünürken 3 saniyede bir, simge durumunda ya da tepsideyken 15 saniyede bir. ("Yayın" kelimesi planda yalnız 1b'deki ekran yayını için kullanılır.)
+- **MCP onayları:** MCP'den gelen yüksek etkili istekler ana ekranda Onayla / Reddet ile bekler; 60 sn içinde onaylanmazsa reddedilir.
+- **Onay isteyen işlemler:** kapatma, yeniden başlatma, oturum kapatma, programları kapatma ve kayıt silme; pencere kaç PC'nin etkileneceğini adlarıyla yazar.
+- **Görünüm:** açık ve koyu tema (varsayılan: Windows'un seçimi). En küçük pencere 1080×600.
+- **Deneme kipi (yalnız geliştirme derlemesi):** `ELAB_DEMO=1` örnek bir sınıf açar; ağ, kayıt ve ayar dosyası kullanmaz.
+- **Ayarlar → Güvenlik, acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7), "bağlantı kopunca kilidi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider.
 
 ### 8.1 Güncelleme (otomatik, GitHub'dan; 2026-12-20 kararı)
 
@@ -383,17 +398,17 @@ Güncelleme **yalnız GitHub Releases'tan** gelir; "Dosyadan güncelle" yoktur (
 | Parça | Nerede | Görevi |
 |---|---|---|
 | `elab-updater.exe` servisi `ELabGuncelleyici` (SYSTEM) | Öğretmen PC (kurulumun Öğretmen bileşeni) | GitHub'ı yoklar, paketleri indirir, imzayı doğrular, kuruluma hazır bekletir; "Yeniden başlat" gelince kurulumu **UAC'siz** sessiz çalıştırır |
-| `ELab.exe` | Öğretmen PC (oturum kullanıcısı) | Üst barda "Yeniden başlat" düğmesi, Ayarlar → Bakım → Sürüm kartı, öğrenci PC'lerine otomatik dağıtım |
+| `ELab.exe` | Öğretmen PC (oturum kullanıcısı) | Üst barda "Yeniden başlat" düğmesi, Ayarlar → Güncelleme ve yedek → Sürüm kartı, öğrenci PC'lerine otomatik dağıtım |
 | `elab-client.exe` servisi | Öğrenci PC | Paketi sunucudan alır, imzayı **kendisi de** doğrular, yeniden başlatmadan kurar |
 
 **Öğretmen PC akışı:**
 1. **Yoklama:** servis açılıştan 30 dk sonra, sonra 24 saatte bir `api.github.com/repos/<repo>/releases` sorgular; Sürüm ekranındaki "Şimdi kontrol et" anında sorar. WinHTTP kullanılır (Windows proxy ayarı ve sertifika deposu kendiliğinden; ek HTTP kütüphanesi yok). GitHub'a yalnız sürüm sorgusu gider; User-Agent `ELab/<sürüm>`, okul/PC/öğrenci bilgisi yok.
-2. **Kanal:** *Kararlı* (varsayılan) yalnız normal Release'leri, *Test* ön sürümleri (`vX.Y.Z-beta.N`) de görür. Kanal Ayarlar → Bakım'dan seçilir. SemVer sırası: `0.2.0-beta.1 < 0.2.0-beta.2 < 0.2.0`.
+2. **Kanal:** *Kararlı* (varsayılan) yalnız normal Release'leri, *Test* ön sürümleri (`vX.Y.Z-beta.N`) de görür. Kanal Ayarlar → Güncelleme ve yedek'ten seçilir. SemVer sırası: `0.2.0-beta.1 < 0.2.0-beta.2 < 0.2.0`.
 3. **Hazırlık (sorulmadan):** daha yeni sürüm varsa yalnız `ELab-<sürüm>.epkg` (içinde `ELab-Setup.exe`) indirilir, Ed25519 imzası gömülü anahtarla doğrulanır ve `C:\Program Files\ELab\guncelleme\` içinde bekletilir. Bu klasör bilerek Program Files altındadır: standart kullanıcı yazamaz (`%ProgramData%` alt klasörü `Users: dosya oluştur` iznini devralırdı ve doğrulanmış kurulum dosyası SYSTEM çalıştırmadan önce değiştirilebilirdi). İstemci paketi ayrıca indirilmez: Release iş akışı `elab-client-<sürüm>.epkg`'yi kurulumun içine `{app}\elab-client.epkg` olarak gömer. Servis yeniden başlarsa önceden indirilmiş ve hâlâ doğrulanan paket ağsız "hazır" olur.
 4. **Bildirim:** ELab.exe en üst barda yeşil düğme gösterir: `↻ ELab <sürüm> hazır — Yeniden başlat`.
 5. **Yeniden başlat:** ELab.exe `elab-updater.exe`'nin `%TEMP%\elab-relaunch-<pid>.exe` kopyasını kullanıcı haklarıyla `relaunch` kipinde başlatır, servise parametresiz `install` gönderir (named pipe) ve kapanır. Servis paketi **kurmadan hemen önce yeniden** doğrular, `ELab-Setup-<sürüm>.exe`'yi çıkarır ve kendi kopyası `guncelleme\elab-updater-run.exe` ile `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` çalıştırır (kopya, Setup'ın `elab-updater.exe`'yi değiştirebilmesi için). Kurulum servisi durdurur, dosyaları yazar, `elab-updater.exe install` ile servisi yeniden kaydedip başlatır; sonuç `guncelleme\son-kurulum.json`'a yazılır. Yardımcı servis yeni sürümü bildirince (ya da kurulum hatasını görünce, en çok 15 dk) ELab.exe'yi açar. Kesinti 10–20 sn; bilgisayar yeniden başlamaz, öğrenci PC'leri kendiliğinden yeniden bağlanır. `CreateProcessAsUser` gerekmez: oturumda çalışan yardımcıyı ELab kendisi başlatır.
 6. **Sürüm notları (2026-12-23, öğretmen isteği; okulda denenmedi):** ELab yeni sürümle ilk açıldığında "ELab güncellendi" penceresi Eklendi / Düzeltildi / Çıkarıldı bölümlerini gösterir; atlanan sürümler varsa hepsi listelenir. Pencere kapatılınca sürüm `config.json`'a (`notes_seen_version`) yazılır ve bir daha açılmaz; kapatılmadan elektrik giderse yeniden açılır. Yeni kurulumda açılmaz. Metin `CHANGELOG.md`'den derlemeye gömülür (internet gerekmez); GitHub Release metni de aynı dosyadan üretilir. Yazım kuralı: `docs/GELISTIRME.md` §13.
-7. **Sürüm kartı (Ayarlar → Bakım):** kurulu sürüm, protokol sürümü, kanal, GitHub'daki son sürüm ve notları, son kontrol zamanı, güncelleme durumu (yok / indiriliyor / hazır / hata: …), öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et".
+7. **Sürüm kartı (Ayarlar → Güncelleme ve yedek):** kurulu sürüm, protokol sürümü, kanal, GitHub'daki son sürüm ve notları, son kontrol zamanı, güncelleme durumu (yok / indiriliyor / hazır / hata: …), öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et".
 
 **Öğrenci PC akışı (yeniden başlatmasız, 2026-12-20):**
 1. ELab.exe yeni sürümle açılınca kurulumla gelen `elab-client.epkg`'yi doğrular (imza + sürüm ELab'ın kendi sürümüne eşit olmalı), bellekte tutar ve **eski sürümdeki her çevrimiçi PC'ye kendiliğinden** gönderir (mevcut mTLS oturumu, 16 KB parçalar, toplu veri kuyruğu). Sonradan bağlanan eski sürümlü PC bağlanınca güncellenir. Öğrenci PC'si internete çıkmaz. Öğrenci PC'leri kanal seçmez: bağlı oldukları ELab'ın sürümünü alırlar.
@@ -1238,8 +1253,8 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | **Ön plandaki uygulama simgesi** | Her kartta öğrencinin o an açık olan programının/sitenin simgesi ve adı (yalnız anlık, geçmiş tutulmaz) | **1a** |
 | **Kilit işareti** | Kilit ekranının ortasında büyük kilit simgesi + "Bilgisayar öğretmen tarafından kilitlendi"; ayrı karartma modu yok | **1a** (kilit penceresinin görünümü) |
 | **Süreli / bağlantılı mesaj** | Mesaj X sn sonra kendiliğinden kapanır; içindeki web bağlantısı tıklanabilir | **1a** |
-| **Hızlı başlat** | Seçili PC'lerde bir programı veya web sayfasını tek tıkla aç / kapat | 1b |
-| **Ses kapat** | Öğrenci PC'lerinin sesini kapat/aç | 1b |
+| **Hızlı başlat** | Seçili PC'lerde bir programı veya web sayfasını tek tıkla aç / kapat *(kodda, 2026-12-23, §8)* | 1b |
+| **Ses kapat** | Öğrenci PC'lerinin sesini kapat/aç *(kodda, 2026-12-23, §8)* | 1b |
 | **Çift monitör** | Küçük resim ve anlık görüntüde tüm monitörler | 1b |
 | **Öğrenci ekranını sınıfa göster** | Bir öğrencinin ekranı tüm sınıfa yayınlanır | 1b |
 | **Ekran üzerine çizim** | Öğretmen yayını sırasında ok, kalem, vurgulayıcı | 1b |
@@ -1247,11 +1262,11 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | **USB depolama engelleme** | USB bellek/disk/telefon (MTP) Gezgin'de görünmez; klavye/fare etkilenmez; takılınca öğretmene bildirim | 3 |
 | **Yasaklı site listesi** | Öğretmenin listesindeki sitelere girilemez (hosts dosyası); liste Ayarlar → "Engelli siteler"de | 3 |
 | **Web kamerası kapatma** | Sınıf PC'lerinde kamera devre dışı | 3 |
-| **Öğrenci araç çubuğu** | Ders başlığı, hedefler, kalan süre (izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
+| **Öğrenci araç çubuğu** | Ders başlığı, hedefler, kalan süre *(yalnız kalan süre kodda, 2026-12-23, §8)* (izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
 | **Dosya dağıtımı** | Seçili PC'lere istenen klasöre dosya/klasör gönder; büyük dosya çok noktaya yayınla tek seferde | 4 |
 | **Dosya toplama** | Seçilen klasörü topla; PC adına veya öğrencinin ad klasörüne göre, önce kaydet uyarısı (kayıtlı ödev işlemi yok) (§13 "Aşama 4 — Dosya gönderme ve toplama") | 4 |
 | **Dosya aktarımı (tek PC)** | Öğretmen ↔ bir öğrenci PC'si arasında iki bölmeli dosya penceresi, bütün disk | 4 |
-| **Grup çalışması** | PC'leri gruplara ayır, işlemleri yalnız bir gruba uygula | 5 |
+| **Grup çalışması** | PC'leri gruplara ayır, işlemleri yalnız bir gruba uygula *(kodda, 2026-12-23, §8)* | 5 |
 | **Teknik görünüm** | Süreçler/servisler, Defender ve güvenlik duvarı durumu, USB bellek takılı mı | 5 |
 | **Uzaktan komut** | Seçili PC'lerde PowerShell komutu (yalnız öğretmen arayüzü/CLI; MCP'ye kapalı, audit'li) | 5 |
 

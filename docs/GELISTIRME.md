@@ -38,7 +38,7 @@ hatalı kod, birkaç gün içinde tüm okullardaki öğretmen ve öğrenci PC'le
 | **Kararlı** (varsayılan) | Yalnız normal Release'ler (`vX.Y.Z`) | Tüm okullar |
 | **Test** | Ön sürümler (`vX.Y.Z-beta.N`) + normal Release'ler | Geliştiricinin pilot labı |
 
-- Kanal öğretmen PC'de **Ayarlar → Bakım** sekmesindeki Sürüm kartından seçilir. Öğrenci PC'leri kanal seçmez; bağlı oldukları ELab'ın sürümünü alır.
+- Kanal öğretmen PC'de **Ayarlar → Güncelleme ve yedek** sekmesindeki Sürüm kartından seçilir. Öğrenci PC'leri kanal seçmez; bağlı oldukları ELab'ın sürümünü alır.
 - Sıralama SemVer'dir: `0.3.0-beta.1 < 0.3.0-beta.2 < 0.3.0`. Test kanalındaki lab, beta'dan aynı numaralı kararlı sürüme kendiliğinden geçer.
 - Test kanalından Kararlı'ya dönülürse daha eski sürüme **inilmez** (geri düşürme reddedilir); bir sonraki kararlı sürüm beklenir.
 
@@ -80,7 +80,7 @@ gh run watch
    git push origin v0.3.0-beta.1
    ```
 4. `release.yml` **onay beklemeden** derler ve ön sürümü yayınlar (beta yalnız Test kanalındaki laba gider).
-5. Çıkan Release **ön sürüm** olarak işaretlenir. Pilot labdaki ELab (Test kanalı) 24 saat içinde ya da **Ayarlar → Bakım → Şimdi kontrol et** ile hemen indirir; üst barda "Yeniden başlat" çıkar.
+5. Çıkan Release **ön sürüm** olarak işaretlenir. Pilot labdaki ELab (Test kanalı) 24 saat içinde ya da **Ayarlar → Güncelleme ve yedek → Şimdi kontrol et** ile hemen indirir; üst barda "Yeniden başlat" çıkar.
 6. Okul saha testi kontrol listesi: `README.md` → "Okul Saha Testi". Sorun çıkarsa düzelt → `beta.2`.
 
 ## 7. Herkese dağıtmak: kararlı sürüm
@@ -185,7 +185,7 @@ Biçim: `<tür>(<kapsam>): <Başlık>`
 
 ELab güncellenip yeniden açıldığında öğretmene **"ELab güncellendi"** penceresi bir kez açılır ve yeni sürümde
 nelerin eklendiğini, düzeltildiğini ve çıkarıldığını gösterir. Metin `CHANGELOG.md`'den gelir; aynı metin GitHub
-Release açıklaması ve Ayarlar → Bakım'daki Sürüm kartı olur. Başka bir yere sürüm notu yazılmaz.
+Release açıklaması ve Ayarlar → Güncelleme ve yedek'teki Sürüm kartı olur. Başka bir yere sürüm notu yazılmaz.
 
 ```markdown
 ## [Yayınlanmadı]

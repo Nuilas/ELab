@@ -34,43 +34,9 @@ flowchart LR
 
 ---
 
-## 2. Rune Pro Arayüz ve Menü Gruplama Mimarisi (Referans Tasarım)
+## 2. Arayüz (Referans Tasarım)
 
-Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi (`rune_kit::shell` + OKLab `Kit::from_palette`, sistem Açık/Koyu temasına otomatik uyum, `ScrollBarStyle::windows`, `rune-motion` yay animasyonları — Reduce Motion uyumlu) üzerinde inşa edilir.
-
-### 2.1 Bilgi Mimarisi ve Menü Grupları
-
-- **Sol Gezinti Çubuğu (`Sidebar`, daraltılabilir — 4 mantıksal bölüm):**
-  1. **Sınıf**
-     - `İzleme` (ana küçük resim ızgarası + filtre çubuğu)
-     - `Oda Düzeni` (sürükle-bırak fiziksel masa yerleşimi)
-  2. **Koruma & Sistem**
-     - `Dondurma & O:` *(Aşama 2)* — Deep Freeze Enterprise benzeri KPI filtre kartları (`Donuk`, `İzinsiz kapatıldı`, `Çözük (öğretmen)`, `Pro / Yok`), birim/kanarya/overlay/`O:` tablosu
-     - `Kısıtlamalar` *(Aşama 3)* — USB depolama, yalnız WAN internet, `hosts` engelli site listesi ve PC başına uygulanan sürüm
-  3. **Ders İşlemleri**
-     - `Dosyalar` *(Aşama 4)* — Tek pencereli dosya yöneticisi (tüm sınıf / tek PC)
-  4. **Yönetim**
-     - `Kayıt Modu` — SPAKE2 6 haneli kod, 2 saat sayaç, yeni kaydolanlar, 5 yanlış deneme uyarısı
-     - `Ayarlar` — Genel & Ağ · Acil Durum Paneli · Güncelleme · Şifreli Yedek (`.lkb`) · Yönetim API / MCP · Denetim Kaydı (`audit.log`)
-
-- **Üst Kalıcı Uyarı Şeritleri (`Callout`):**
-  - Kapanmayan kırmızı **Dondurma İzinsiz Kapatıldı** şeridi (`Hepsini yeniden dondur`)
-  - Aktif **Ekran Yayını** şeridi *(1b — yayın sürerken öğretmen masaüstünde ayrıca `rune::overlay` ile `WS_EX_NOACTIVATE` yüzen mini kontrol çubuğu)*
-  - **Güncelleme hazır** şeridi (`Sürüm notları` · `Dosyadan güncelle` · `Tek tıkla güncelle`)
-  - **MCP Onay Bekliyor** göstergesi (60 sn geri sayımlı `Dialog`)
-
-- **Bağlamsal Üst Komut Çubuğu (`Toolbar` — hedef kapsamı + 4 kompakt grup):**
-  - **Kapsam etiketi:** `Seçili: N PC` veya `Tüm sınıf (15 PC)` + tek tık `Tümünü seç / Temizle`
-  - **Grup 1 — Dikkat & İletişim:** `Kilitle` · `Kilidi aç` · `Mesaj…`
-  - **Grup 2 — Yayın & İzleme (1b):** `Ekranımı göster ▾` *(Tüm ekran / Monitör / Tek pencere / Düşük bant)* · `İzle / Kontrol et`
-  - **Grup 3 — Kısıtla & Dosya (3–4):** `Kısıtla ▾` *(USB / İnternet WAN / Site engeli)* · `Dosya ▾` *(Gönder / Topla)*
-  - **Grup 4 — Güç:** `Güç ▾` *(Aç WoL / Yeniden başlat / Kapat / Oturumu kapat)*
-
-- **Merkez Alan & Yardımcı Paneller:**
-  - **Filtre & Arama Satırı:** Durum çipleri (`Tümü`, `Çevrimiçi`, `Kilitli`, `Kapalı`, `Alarm`) + anlık arama (`TextInput`) + hızlı komut paleti (`Ctrl+K`, `Combobox`/`PopupList`).
-  - **Sağ Ayrıntı Çekmecesi (katlanabilir):** Tek PC seçiliyken telemetri (`Overlay`, `O:`, RAM/CPU, Win10 güvenlik desteği uyarısı, USB 30 dk geçici izin, tek PC eylemleri); çoklu seçimde toplu işlem özeti.
-  - **Sağ Tık Bağlam Menüsü (`context_menu`) & Çift Tık:** Kart üzerinde anlık tek PC komutları; çift tıkta tam ekran anlık görüntü (1b'de canlı izleme/kontrol `media-viewer` / `zoom-pan`).
-  - **Alt Durum Çubuğu:** Lab adı · mTLS durumu · `procwatch` sunucu RAM · Görünüm seçici (`SegmentedControl`: `Izgara` / `Oda` / `Liste`) · Küçük resim boyutu `Slider` (15–40 PC uyumu).
+Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran; üstte hedef ve komutlar, altında süzgeç ve süren işler, ortada kart / oda / liste görünümü, sağda ayrıntı paneli. Aşağıdaki maddelerde geçen sol gezinti, dört gruplu araç çubuğu, alt durum çubuğu ve `Dondurma & O:` görünümü o tasarımdan öncesini anlatır; karşılıkları ana ekran ile **Ayarlar → Dondurma**'dır.
 
 ---
 
@@ -291,7 +257,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 ---
 
 ### Aşama 5 — İleri Yönetim (Opsiyonel)
-- [ ] **Grup çalışması:** PC'leri gruplara ayırma, toplu komut/kısıtlamayı tek gruba uygulama.
+- [x] **Grup çalışması:** PC'leri gruplara ayırma, toplu komut/kısıtlamayı tek gruba uygulama (kodda, 2026-12-23; okulda denenmedi).
 - [ ] **Donanım/yazılım envanteri & teknik görünüm:** Süreçler/servisler, Defender/güvenlik duvarı durumu, kurulu yazılımlar (`Table` görünümü).
 - [ ] **Uzaktan komut:** Seçili PC'lerde PowerShell çalıştırma (yalnız öğretmen arayüzü/CLI, onaylı, audit'li; MCP'ye kapalı).
 
