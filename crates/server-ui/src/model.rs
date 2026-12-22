@@ -178,7 +178,7 @@ fn undecided_volumes(message: &str) -> Vec<String> {
         return Vec::new();
     };
     let found: BTreeSet<String> = list
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':'))
+        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '"' | ','))
         .filter(|t| matches!(t.as_bytes(), [l, b':'] if l.is_ascii_alphabetic()))
         .map(str::to_ascii_uppercase)
         .filter(|v| v != "C:")
