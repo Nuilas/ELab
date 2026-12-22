@@ -37,7 +37,7 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
@@ -424,21 +424,22 @@ pub fn execute_command(
         }
         ClientAction::FreezeExclude { add, path } => os_exec::apply_uwf_exclusion(add, &path),
         ClientAction::FreezeTeardown => {
-            let msg = os_exec::execute_freeze_teardown(store);
-            if let Ok(ref ok_msg) = msg {
+            let mut done = os_exec::execute_freeze_teardown(store);
+            // Only what was really undone is recorded as off (AGENTS.md §4.6).
+            if done.filter_off {
                 cfg.freeze_intent_next = Some(false);
-                cfg.usb_blocked = false;
-                cfg.internet_blocked = false;
-                cfg.sites_enabled = false;
-                if let Err(e) = store.save_config(cfg) {
-                    return CommandResultMsg {
-                        request_id: cmd.request_id,
-                        ok: false,
-                        message: format!("{ok_msg} fakat yapılandırma kaydedilemedi: {e}"),
-                    };
-                }
             }
-            msg
+            cfg.usb_blocked &= !done.usb_open;
+            cfg.internet_blocked &= !done.internet_open;
+            cfg.sites_enabled &= !done.sites_open;
+            if let Err(e) = store.save_config(cfg) {
+                done.errors.push(format!("yapılandırma kaydedilemedi: {e}"));
+            }
+            if done.errors.is_empty() {
+                Ok("dondurma ve kısıtlamalar devre dışı bırakıldı (tam temizlik için yeniden başlatın)".into())
+            } else {
+                Err(format!("geri alma eksik kaldı, yeniden deneyin: {}", done.errors.join("; ")))
+            }
         }
         ClientAction::FolderClear => os_exec::clear_student_folder().map(|()| "O: temizlendi".into()),
         ClientAction::UsbSet { blocked } => {
@@ -703,19 +704,57 @@ fn frame_of<T: Serialize>(kind: FrameKind, msg: &T) -> Frame {
     Frame { kind, header_json: serde_json::to_string(msg).unwrap_or_default(), payload: Vec::new() }
 }
 
-/// One telemetry round (all blocking OS queries): Ping, FgApp, Thumb, FreezeState and the
-/// tamper watchdogs. Runs on a blocking thread so it can never stall command handling.
+/// Commands and the emergency panel hold this for reading while they change the OS state and the
+/// shared config; the tamper watchdog needs it exclusively. Otherwise the watchdog could judge by
+/// a config that a running command is just changing, and put a lifted block back.
+/// The watchdog only ever uses `try_write`, so a long command never blocks telemetry.
+static ENFORCE_GATE: std::sync::LazyLock<Arc<RwLock<()>>> = std::sync::LazyLock::new(Arc::default);
+
+/// Moves what a command changed (`base` -> `new`) into the shared config and leaves everything
+/// else as it is now: the emergency panel or a newer session may have changed it meanwhile.
+/// Returns `true` when `new`, which the command may have written to disk, is outdated.
+fn merge_command_config(
+    current: &mut ClientConfig,
+    base: &ClientConfig,
+    new: ClientConfig,
+    emergency_unblocked: bool,
+) -> bool {
+    let mut outdated = current.server_hint != base.server_hint
+        || current.emergency_lockout.consecutive_failures != base.emergency_lockout.consecutive_failures
+        || current.emergency_lockout.locked_until_unix != base.emergency_lockout.locked_until_unix;
+    macro_rules! merge {
+        ($($field:ident),+) => {$(
+            if new.$field != base.$field {
+                current.$field = new.$field;
+            } else if current.$field != base.$field {
+                outdated = true;
+            }
+        )+};
+    }
+    merge!(
+        emergency_hotkey, emergency_hash, unlock_on_disconnect, teacher_ip, proxy_addr, sites_version,
+        blocked_sites, freeze_intent_next
+    );
+    if emergency_unblocked {
+        outdated = true;
+    } else {
+        merge!(usb_blocked, internet_blocked, sites_enabled);
+    }
+    outdated
+}
+
+/// One telemetry round (all blocking OS queries): Ping, FgApp, Thumb, and separately FreezeState.
+/// Runs on a blocking thread so it can never stall command handling.
 /// Deduplicates consecutive identical thumbnails within a session to avoid idle LAN traffic.
 fn collect_telemetry(
-    store: &ClientStore,
-    cfg: &ClientConfig,
+    freeze_intent_next: Option<bool>,
     ui_pipe: &crate::win::UiPipeHandle,
     last_thumb_hash: &mut Option<[u8; 32]>,
-) -> Vec<Frame> {
+) -> (Vec<Frame>, Frame) {
     let mut out = Vec::new();
     let (service_ram_mb, helper_ram_mb, cpu_percent) =
         crate::win::sample_process_metrics(ui_pipe.expected_helper_pid());
-    let cur = os_exec::query_freeze_summary(cfg.freeze_intent_next);
+    let cur = os_exec::query_freeze_summary(freeze_intent_next);
     out.push(frame_of(
         FrameKind::Ping,
         &PingMsg {
@@ -739,7 +778,7 @@ fn collect_telemetry(
         }
     }
 
-    out.push(frame_of(
+    let freeze_state = frame_of(
         FrameKind::FreezeState,
         &FreezeStateEvent {
             supported: Some(cur.supported),
@@ -751,8 +790,13 @@ fn collect_telemetry(
             persistent_overlay: false,
             canary: cur.canary,
         },
-    ));
+    );
+    (out, freeze_state)
+}
 
+/// Tamper watchdogs. The caller holds [`ENFORCE_GATE`] exclusively and read `cfg` under it.
+fn restore_tampered_restrictions(store: &ClientStore, cfg: &ClientConfig) -> Vec<Frame> {
+    let mut out = Vec::new();
     let _ = os_exec::verify_and_restore_hosts_if_tampered(store, cfg);
     if !os_exec::verify_and_restore_usb_if_tampered(cfg) {
         out.push(frame_of(FrameKind::RestrictEvent, &RestrictEventMsg::UsbTamperRestored));
@@ -815,10 +859,18 @@ pub fn handle_emergency_request(
             cfg.usb_blocked = false;
             cfg.internet_blocked = false;
             cfg.sites_enabled = false;
-            let _ = store.save_config(cfg);
-            let _ = os_exec::set_usb_storage_blocked(false);
-            let _ = os_exec::remove_wan_block_rules();
-            let _ = os_exec::restore_original_hosts(store);
+            let steps = [
+                ("ayar kaydı", store.save_config(cfg).map_err(|e| e.to_string())),
+                ("USB", os_exec::set_usb_storage_blocked(false)),
+                ("internet", os_exec::remove_wan_block_rules()),
+                ("site engeli", os_exec::restore_original_hosts(store)),
+            ];
+            let failed: Vec<&str> = steps.iter().filter(|(_, r)| r.is_err()).map(|(name, _)| *name).collect();
+            if !failed.is_empty() {
+                let msg = format!("Kilit açıldı, ancak şunlar kaldırılamadı: {}. Yeniden deneyin.", failed.join(", "));
+                ui_pipe.send(&PipeCommand::EmergencyResult { ok: false, message: msg.clone() });
+                return (false, msg);
+            }
             "Kilit, USB, internet ve site kısıtlamaları kaldırıldı.".to_owned()
         }
         _ => {
@@ -872,17 +924,14 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
                 tick.tick().await;
                 let reqs = emg_pipe.drain_emergency_requests();
                 for (password, action) in reqs {
-                    let snapshot = emg_cfg.lock().await.clone();
-                    let (st, ui) = (emg_store.clone(), emg_pipe.clone());
-                    let joined = tokio::task::spawn_blocking(move || {
-                        let mut c = snapshot;
+                    let gate = ENFORCE_GATE.clone().read_owned().await;
+                    let (st, ui, shared) = (emg_store.clone(), emg_pipe.clone(), emg_cfg.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _gate = gate;
+                        let mut updated = shared.blocking_lock().clone();
                         let now = chrono::Utc::now().timestamp();
-                        let _ = handle_emergency_request(&st, &mut c, &ui, password, &action, now);
-                        c
-                    })
-                    .await;
-                    if let Ok(updated) = joined {
-                        let mut g = emg_cfg.lock().await;
+                        let _ = handle_emergency_request(&st, &mut updated, &ui, password, &action, now);
+                        let mut g = shared.blocking_lock();
                         g.emergency_lockout = updated.emergency_lockout;
                         if g.usb_blocked != updated.usb_blocked
                             || g.internet_blocked != updated.internet_blocked
@@ -893,7 +942,9 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
                         g.usb_blocked = updated.usb_blocked;
                         g.internet_blocked = updated.internet_blocked;
                         g.sites_enabled = updated.sites_enabled;
-                    }
+                        let _ = st.save_config(&g);
+                    })
+                    .await;
                 }
             }
         });
@@ -1059,27 +1110,27 @@ async fn run_session<IO>(
         let (store, cfg, ui_pipe, out_tx) = (store.clone(), cfg.clone(), ui_pipe.clone(), out_tx.clone());
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                let epoch_before = EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-                let snapshot = cfg.lock().await.clone();
-                let (st, ui) = (store.clone(), ui_pipe.clone());
+                let gate = ENFORCE_GATE.clone().read_owned().await;
+                let (st, ui, shared) = (store.clone(), ui_pipe.clone(), cfg.clone());
+                // The shared config is updated on the blocking thread: it finishes even when the
+                // connection drops and this task is aborted.
                 let joined = tokio::task::spawn_blocking(move || {
-                    let mut c = snapshot;
-                    let res = execute_command(&st, &mut c, cmd, &ui);
-                    (c, res)
+                    use std::sync::atomic::Ordering;
+                    let _gate = gate;
+                    let epoch_before = EMERGENCY_UNBLOCK_EPOCH.load(Ordering::Acquire);
+                    let uninstalling = matches!(cmd.action, ClientAction::Uninstall { .. });
+                    let base = shared.blocking_lock().clone();
+                    let mut new_cfg = base.clone();
+                    let res = execute_command(&st, &mut new_cfg, cmd, &ui);
+                    let mut g = shared.blocking_lock();
+                    let unblocked = EMERGENCY_UNBLOCK_EPOCH.load(Ordering::Acquire) != epoch_before;
+                    if merge_command_config(&mut g, &base, new_cfg, unblocked) && !uninstalling {
+                        let _ = st.save_config(&g);
+                    }
+                    res
                 })
                 .await;
-                let Ok((mut new_cfg, res)) = joined else { continue };
-                {
-                    // Preserve concurrent emergency-panel lockout and unblock updates (prevents race wipe).
-                    let mut g = cfg.lock().await;
-                    new_cfg.emergency_lockout = g.emergency_lockout.clone();
-                    if EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch_before {
-                        new_cfg.usb_blocked = g.usb_blocked;
-                        new_cfg.internet_blocked = g.internet_blocked;
-                        new_cfg.sites_enabled = g.sites_enabled;
-                    }
-                    *g = new_cfg;
-                }
+                let Ok(res) = joined else { continue };
                 if out_tx.send(frame_of(FrameKind::Result, &res)).await.is_err() {
                     break;
                 }
@@ -1095,19 +1146,36 @@ async fn run_session<IO>(
             let mut last_thumb_hash: Option<[u8; 32]> = None;
             loop {
                 tick.tick().await;
-                let snapshot = cfg.lock().await.clone();
-                let (st, ui) = (store.clone(), ui_pipe.clone());
+                let intent = cfg.lock().await.freeze_intent_next;
+                let ui = ui_pipe.clone();
                 let prev_hash = last_thumb_hash;
-                let Ok((frames, next_hash)) = tokio::task::spawn_blocking(move || {
+                let Ok(((mut frames, freeze_state), next_hash)) = tokio::task::spawn_blocking(move || {
                     let mut h = prev_hash;
-                    let frames = collect_telemetry(&st, &snapshot, &ui, &mut h);
-                    (frames, h)
+                    (collect_telemetry(intent, &ui, &mut h), h)
                 })
                 .await
                 else {
                     continue;
                 };
                 last_thumb_hash = next_hash;
+                // While a command runs, the freeze state and the restrictions are in flux: judge
+                // them in the next round.
+                if let Ok(gate) = ENFORCE_GATE.clone().try_write_owned() {
+                    let (st, shared) = (store.clone(), cfg.clone());
+                    let checked = tokio::task::spawn_blocking(move || {
+                        let _gate = gate;
+                        let now = shared.blocking_lock().clone();
+                        (now.freeze_intent_next, restore_tampered_restrictions(&st, &now))
+                    })
+                    .await;
+                    if let Ok((intent_now, alerts)) = checked {
+                        // Otherwise the state was read before a freeze command and looks tampered.
+                        if intent_now == intent {
+                            frames.push(freeze_state);
+                        }
+                        frames.extend(alerts);
+                    }
+                }
                 for f in frames {
                     if out_tx.send(f).await.is_err() {
                         return;
@@ -1769,6 +1837,31 @@ mod collect_pattern_tests {
             ),
             vec![RestrictionFlag::Internet, RestrictionFlag::Sites]
         );
+    }
+
+    #[test]
+    fn command_merge_keeps_concurrent_changes() {
+        let base = ClientConfig { usb_blocked: true, ..ClientConfig::default() };
+
+        // A command that lifts the USB block, with nothing else going on.
+        let mut current = base.clone();
+        let new = ClientConfig { usb_blocked: false, ..base.clone() };
+        assert!(!merge_command_config(&mut current, &base, new, false));
+        assert!(!current.usb_blocked);
+
+        // A long command must not bring back what a newer session changed meanwhile.
+        let mut current = ClientConfig { usb_blocked: false, server_hint: Some("srv".into()), ..base.clone() };
+        let new = ClientConfig { freeze_intent_next: Some(true), ..base.clone() };
+        assert!(merge_command_config(&mut current, &base, new, false));
+        assert!(!current.usb_blocked);
+        assert_eq!(current.server_hint.as_deref(), Some("srv"));
+        assert_eq!(current.freeze_intent_next, Some(true));
+
+        // The emergency panel lifted everything while the command was blocking the internet.
+        let mut current = ClientConfig { usb_blocked: false, ..base.clone() };
+        let new = ClientConfig { internet_blocked: true, ..base.clone() };
+        assert!(merge_command_config(&mut current, &base, new, true));
+        assert!(!current.usb_blocked && !current.internet_blocked);
     }
 
     #[test]

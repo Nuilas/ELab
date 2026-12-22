@@ -901,6 +901,8 @@ Okulda (bu PC'de değil): 15 PC'ye 1080p yayında bant, öğretmen/öğrenci CPU
 - UWF bakım modu güncellemeleri kendi oturumuyla kurar (Microsoft belgesine göre ayrı bir bakım hesabıyla otomatik oturum açar). Öğrenci hesabının otomatik oturumuyla çakışıp çakışmadığı pilotta denenir; çakışıyorsa servis bakım süresince öğrenci otomatik oturumunu askıya alır ve sonunda geri koyar. Bakım sırasında ekranda "Güncelleniyor" kilidi durur.
 - Zaman aşımında (ör. 90 dk) sunucu alarm verir (siyah ekranda kalma riski, aşağıdaki risk tablosu).
 
+**Teardown sonucu (kodda, 2026-12-22):** bir adım başarısız olursa diğerleri yine çalışır, sonuç hata döner ve başarısız adımlar yazılır; yalnız gerçekten geri alınanlar kapalı sayılır. Başarılı olunca sunucu da o PC'nin USB, internet ve site engeli kayıtlarını kapatır.
+
 **Dondurmayı tamamen geri alma (`freeze teardown`):** okul ELab'ü bırakırsa, PC başka işe verilirse veya UWF sorun çıkarırsa. Sırayla:
 1. Dondurma açıksa önce kapatır ve yeniden başlatır (kalıcı değişiklik yapılabilmesi için).
 2. `O:` içeriğini raporlar; öğretmen onay vermeden devam etmez (dosyalar önce alınabilsin).
@@ -1005,7 +1007,7 @@ UWF'yi her yönetici kapatabilir (parola koruması yok) ve öğrenci hesabı yö
 
 **Bildirim:** öğrenci engelli PC'ye USB takınca istemci `restrict_event` gönderir; kartta 10 dk görünen sarı "USB takıldı (engellendi) 10:42" etiketi çıkar. Aygıtın yalnız türü ve markası/modeli gönderilir (seri numarası gönderilmez); geçmiş tutulmaz, audit'te yalnız sayı.
 
-**Kurcalama:** ilke değeri, `USBSTOR`/`UASPStor` başlangıç türü 15 sn'de bir okunur; değişmişse geri yazılır ve kartta turuncu "USB engeli kurcalandı" uyarısı çıkar (`usb_tamper`, okundu sayılana kadar kalır; dondurmadaki kırmızı uyarıdan hafif, çünkü servis kendiliğinden düzeltir).
+**Kurcalama:** ilke değeri, `USBSTOR`/`UASPStor` başlangıç türü 15 sn'de bir okunur; değişmişse geri yazılır ve kartta turuncu "USB engeli kurcalandı" uyarısı çıkar (`usb_tamper`, okundu sayılana kadar kalır; dondurmadaki kırmızı uyarıdan hafif, çünkü servis kendiliğinden düzeltir). Bir komut veya acil panel işlemi sürerken USB, internet, site ve dondurma denetimi o turda atlanır; yoksa denetçi yeni kaldırılan engeli geri koyabilirdi.
 
 **Engelleyemedikleri (README'de yazılır):** BIOS'tan USB ile önyükleme; telefonla internet paylaşımı (USB ağ kartı, depolama değil; "İnterneti kapat" açıkken o da kapanır); Bluetooth ile dosya gönderme; e-posta/bulut ile dosya taşıma.
 

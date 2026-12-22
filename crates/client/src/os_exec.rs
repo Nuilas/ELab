@@ -664,7 +664,7 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
         // Ensure C: and the client data exclusion exist before turning the filter on, otherwise
         // UWF boots with "Filter state: ON" and zero protected volumes (silent no-op freeze).
         if let Err(e) = run_uwf_idempotent(&["volume", "protect", "C:"]) {
-            if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
+            if is_uwf_missing(&e) {
                 return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
             }
             return Err(e);
@@ -673,7 +673,7 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     }
     let verb = if enabled { "enable" } else { "disable" };
     if let Err(e) = run_bin("uwfmgr.exe", &["filter", verb]) {
-        if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
+        if is_uwf_missing(&e) {
             return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
         }
         return Err(e);
@@ -822,15 +822,41 @@ pub fn apply_uwf_exclusion(add: bool, raw_path: &str) -> Result<String, String> 
     })
 }
 
+fn is_uwf_missing(e: &str) -> bool {
+    e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor")
+}
+
+/// What [`execute_freeze_teardown`] really undid, and every step that failed.
+pub struct TeardownOutcome {
+    pub internet_open: bool,
+    pub sites_open: bool,
+    pub usb_open: bool,
+    pub filter_off: bool,
+    pub errors: Vec<String>,
+}
+
 /// Full Phase 2 + Phase 3 teardown: clears WFP rules, restores original `hosts`, unblocks USB,
-/// restores `Winlogon\Shell`, and disables the UWF filter (plan.md §13).
-pub fn execute_freeze_teardown(store: &ClientStore) -> Result<String, String> {
-    let _ = remove_wan_block_rules();
-    let _ = restore_original_hosts(store);
-    let _ = set_usb_storage_blocked(false);
-    let _ = restore_winlogon_shell();
-    run_bin("uwfmgr.exe", &["filter", "disable"])?;
-    Ok("dondurma ve kısıtlamalar devre dışı bırakıldı (tam temizlik için yeniden başlatın)".into())
+/// restores `Winlogon\Shell`, and disables the UWF filter (plan.md §13). One failing step does
+/// not keep the others from running.
+pub fn execute_freeze_teardown(store: &ClientStore) -> TeardownOutcome {
+    let mut errors = Vec::new();
+    let mut step = |name: &str, res: Result<(), String>| {
+        if let Err(e) = &res {
+            errors.push(format!("{name}: {e}"));
+        }
+        res.is_ok()
+    };
+    let internet_open = step("internet", remove_wan_block_rules());
+    let sites_open = step("hosts", restore_original_hosts(store));
+    let usb_open = step("USB", set_usb_storage_blocked(false));
+    step("kabuk", restore_winlogon_shell());
+    let filter = match run_bin("uwfmgr.exe", &["filter", "disable"]) {
+        // No UWF on this PC: there is no filter to switch off.
+        Err(e) if !is_uwf_missing(&e) => Err(e),
+        _ => Ok(()),
+    };
+    let filter_off = step("UWF", filter);
+    TeardownOutcome { internet_open, sites_open, usb_open, filter_off, errors }
 }
 
 /// Re-enforces persisted Phase 3 restrictions (USB, WAN WFP, hosts) immediately at service start

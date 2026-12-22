@@ -87,9 +87,9 @@ pub const MAX_IN_MEMORY_COLLECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COLLECT_SAVED_RECORDS: usize = 10_000;
 /// Bounded per-PC `request_id -> action` history kept on an active mTLS session (OWASP A04).
 pub const MAX_PENDING_ACTIONS_PER_HOST: usize = 32;
-/// Client-triggered USB events written to `audit.log` per session and minute. The rest stay in
-/// memory only, so one PC cannot rotate real history out of the bounded log (OWASP A04/A09).
-const MAX_USB_AUDITS_PER_MIN: u32 = 20;
+/// Client-triggered USB and tamper events written to `audit.log` per session and minute. The rest
+/// stay in memory only, so one PC cannot rotate real history out of the bounded log (OWASP A04/A09).
+const MAX_RESTRICT_AUDITS_PER_MIN: u32 = 20;
 
 /// Metadata record for a file received during an active Phase 4 `files collect` job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1512,7 +1512,7 @@ where
 
     // Reader loop with 60s idle timeout + immediate termination on revoke/writer error (plan.md §3)
     let mut fx_partial: HashMap<(String, String), Vec<u8>> = HashMap::new();
-    let mut usb_audit_window = (tokio::time::Instant::now(), 0u32);
+    let mut restrict_audit_window = (tokio::time::Instant::now(), 0u32);
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -1656,12 +1656,23 @@ where
                             job.finish_pc(&host_id);
                         }
                         h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &clean_msg, now);
+                        // The client lifted its restrictions: otherwise the next `Hello` would answer
+                        // with the old flags and block everything again.
+                        let torn_down = action_label == "freeze_teardown" && r.ok;
+                        if torn_down
+                            && let Some(host) = h.hosts.get_mut(&host_id)
+                        {
+                            host.usb_blocked = false;
+                            host.internet_blocked = false;
+                            host.sites_enabled = false;
+                        }
                         // Persist to disk only on failure so normal ok traffic cannot hammer disk I/O (A04).
-                        if !r.ok
+                        if (!r.ok || torn_down)
                             && let Some(st) = &store
                         {
                             let _ = st.save_state(&h);
-                            if let Some(last) = h.audit.recent(1).last() {
+                            if !r.ok
+                                && let Some(last) = h.audit.recent(1).last() {
                                 let _ = st.append_audit(last);
                             }
                         }
@@ -1704,6 +1715,12 @@ where
             FrameKind::RestrictEvent => {
                 if let Ok(ev) = serde_json::from_str::<RestrictEventMsg>(&frame.header_json) {
                     let mut h = hub.lock().await;
+                    if restrict_audit_window.0.elapsed() >= Duration::from_secs(60) {
+                        restrict_audit_window = (tokio::time::Instant::now(), 0);
+                    }
+                    restrict_audit_window.1 = restrict_audit_window.1.saturating_add(1);
+                    let audit_store =
+                        store.as_deref().filter(|_| restrict_audit_window.1 <= MAX_RESTRICT_AUDITS_PER_MIN);
                     match ev {
                         RestrictEventMsg::UsbTamperRestored => {
                             h.push_alert(AlertRecord {
@@ -1714,6 +1731,7 @@ where
                                 detail: "USB engeli kurcalandı ve geri uygulandı".into(),
                                 sticky: false,
                             });
+                            audit_and_persist(&mut h, audit_store, &host_id, "restrict.usb_tamper", &host_id, "geri uygulandı");
                         }
                         RestrictEventMsg::InternetTamperRestored => {
                             h.push_alert(AlertRecord {
@@ -1724,13 +1742,9 @@ where
                                 detail: "İnternet engeli kurcalandı ve geri uygulandı".into(),
                                 sticky: false,
                             });
+                            audit_and_persist(&mut h, audit_store, &host_id, "restrict.internet_tamper", &host_id, "geri uygulandı");
                         }
                         RestrictEventMsg::UsbBlockedAttach { device_kind, vendor_model } => {
-                            if usb_audit_window.0.elapsed() >= Duration::from_secs(60) {
-                                usb_audit_window = (tokio::time::Instant::now(), 0);
-                            }
-                            usb_audit_window.1 = usb_audit_window.1.saturating_add(1);
-                            let to_disk = usb_audit_window.1 <= MAX_USB_AUDITS_PER_MIN;
                             let detail = format!(
                                 "{}: {}",
                                 sanitize_display_text(&device_kind, 32),
@@ -1738,7 +1752,7 @@ where
                             );
                             audit_and_persist(
                                 &mut h,
-                                store.as_deref().filter(|_| to_disk),
+                                audit_store,
                                 &host_id,
                                 "restrict.usb_attach_blocked",
                                 &host_id,
