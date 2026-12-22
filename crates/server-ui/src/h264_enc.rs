@@ -6,47 +6,6 @@
 use elab_server_core::broadcast::{EncodedVideoFrame, VideoEncoderFactory};
 use elab_server_core::remote::RemoteH264DecoderFactory;
 
-/// Fast integer BT.601 BGRA -> NV12 converter (requires even `w` and `h`).
-/// Writes directly into `nv12` (resized to `w * h * 3 / 2`) with zero per-frame allocation.
-pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut Vec<u8>) {
-    let y_len = w * h;
-    let total = y_len + y_len / 2;
-    if nv12.len() != total {
-        nv12.resize(total, 0);
-    }
-    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
-    let stride = w * 4;
-
-    for row in 0..h {
-        let src_row = &bgra[row * stride..(row + 1) * stride];
-        let y_row = &mut y_plane[row * w..(row + 1) * w];
-        for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
-            let b = i32::from(px[0]);
-            let g = i32::from(px[1]);
-            let r = i32::from(px[2]);
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            *y_out = y.clamp(16, 235) as u8;
-        }
-    }
-
-    for row in (0..h).step_by(2) {
-        let r0 = &bgra[row * stride..(row + 1) * stride];
-        let r1 = &bgra[(row + 1) * stride..(row + 2) * stride];
-        let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
-        for col in (0..w).step_by(2) {
-            let p0 = col * 4;
-            let p1 = p0 + 4;
-            let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]) + 2) >> 2;
-            let g = (i32::from(r0[p0 + 1]) + i32::from(r0[p1 + 1]) + i32::from(r1[p0 + 1]) + i32::from(r1[p1 + 1]) + 2) >> 2;
-            let r = (i32::from(r0[p0 + 2]) + i32::from(r0[p1 + 2]) + i32::from(r1[p0 + 2]) + i32::from(r1[p1 + 2]) + 2) >> 2;
-            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            uv_row[col] = u.clamp(16, 240) as u8;
-            uv_row[col + 1] = v.clamp(16, 240) as u8;
-        }
-    }
-}
-
 /// Creates a `VideoEncoderFactory` backed by Windows Media Foundation `CLSID_CMSH264EncoderMFT`.
 #[cfg(windows)]
 pub fn make_h264_encoder_factory() -> VideoEncoderFactory {
@@ -118,8 +77,6 @@ mod win_impl {
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::Interface;
-
-    use super::bgra_to_nv12;
 
     static MF_INIT: Once = Once::new();
 
@@ -210,7 +167,6 @@ mod win_impl {
         frame_idx: u64,
         /// Output older than this belongs to an earlier broadcast and is never sent.
         min_sample_time: i64,
-        nv12_buf: Vec<u8>,
         mft_provides_samples: bool,
         out_buf_size: u32,
     }
@@ -414,7 +370,6 @@ mod win_impl {
                     fps: fps.max(15),
                     frame_idx: 0,
                     min_sample_time: 0,
-                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
                 });
@@ -445,7 +400,6 @@ mod win_impl {
                     fps: fps.max(15),
                     frame_idx: 0,
                     min_sample_time: 0,
-                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
                 })
@@ -570,7 +524,6 @@ mod win_impl {
             if bgra.len() != expected {
                 return false;
             }
-            bgra_to_nv12(bgra, self.width, self.height, &mut self.nv12_buf);
 
             unsafe {
                 if force_keyframe
@@ -628,16 +581,22 @@ mod win_impl {
                     }
                 }
 
-                let Ok(buf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(self.nv12_buf.len() as u32) else {
+                // Converted only now that the encoder takes a frame, straight into its buffer.
+                let nv12_len = self.width * self.height * 3 / 2;
+                let Ok(buf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(nv12_len as u32) else {
                     return false;
                 };
                 let mut dst_ptr: *mut u8 = std::ptr::null_mut();
                 if buf.Lock(&mut dst_ptr, None, None).is_err() || dst_ptr.is_null() {
                     return false;
                 }
-                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                // SAFETY: the locked buffer holds the `nv12_len` bytes it was created with and
+                // nothing else refers to it before `Unlock`.
+                let nv12 = std::slice::from_raw_parts_mut(dst_ptr, nv12_len);
+                let converted =
+                    elab_stream::pixels::bgra_to_nv12(bgra, self.width * 4, self.width, self.height, nv12);
                 let _ = buf.Unlock();
-                if buf.SetCurrentLength(self.nv12_buf.len() as u32).is_err() {
+                if !converted || buf.SetCurrentLength(nv12_len as u32).is_err() {
                     return false;
                 }
 

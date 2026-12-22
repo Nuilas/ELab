@@ -850,8 +850,9 @@ mod win_impl {
     }
 
     /// DXGI Desktop Duplication capturer for Phase 1b remote control/view on student PCs.
-    /// Returns tear-free VSync-coherent frames with zero CPU cost on idle frames (`WAIT_TIMEOUT`);
-    /// callers automatically fall back to GDI if DXGI loses access (e.g. UAC secure desktop).
+    /// Returns tear-free VSync-coherent frames and copies nothing while the screen stands still or
+    /// only the mouse moves; callers automatically fall back to GDI if DXGI loses access (e.g. UAC
+    /// secure desktop).
     pub struct DxgiRemoteCapturer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -860,13 +861,15 @@ mod win_impl {
         last_w: u16,
         last_h: u16,
         last_bgra: Vec<u8>,
+        last_stamp: u64,
     }
 
     // SAFETY: Exclusively owned by the single remote capture thread in `win.rs`.
     unsafe impl Send for DxgiRemoteCapturer {}
 
     pub enum DxgiCaptureOutcome<'a> {
-        Frame(u16, u16, &'a [u8]),
+        /// Width, height, BGRA and the picture's stamp (`crate::remote::PreviousPicture`).
+        Frame(u16, u16, &'a [u8], u64),
         Pending,
         Lost,
     }
@@ -903,8 +906,13 @@ mod win_impl {
                     last_w: 0,
                     last_h: 0,
                     last_bgra: Vec::new(),
+                    last_stamp: 0,
                 })
             }
+        }
+
+        fn last_frame(&self) -> DxgiCaptureOutcome<'_> {
+            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, &self.last_bgra, self.last_stamp)
         }
 
         /// Captures the primary desktop as top-down BGRA (capped to `max_w x max_h`).
@@ -915,6 +923,11 @@ mod win_impl {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
                 match self.dupl.AcquireNextFrame(0, &mut info, &mut resource) {
+                    // Only the mouse pointer moved: the picture is still the last one.
+                    Ok(()) if info.LastPresentTime == 0 && !self.last_bgra.is_empty() => {
+                        let _ = self.dupl.ReleaseFrame();
+                        self.last_frame()
+                    }
                     Ok(()) => {
                         let ok = (|| -> Option<()> {
                             let tex: ID3D11Texture2D = resource?.cast().ok()?;
@@ -982,20 +995,21 @@ mod win_impl {
                                 }
                                 self.last_w = dst_w as u16;
                                 self.last_h = dst_h as u16;
+                                self.last_stamp = crate::remote::next_picture_stamp();
                             }
                             self.context.Unmap(s_tex, 0);
                             Some(())
                         })();
                         let _ = self.dupl.ReleaseFrame();
                         if ok.is_some() && !self.last_bgra.is_empty() {
-                            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, self.last_bgra.as_slice())
+                            self.last_frame()
                         } else {
                             DxgiCaptureOutcome::Lost
                         }
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         if !self.last_bgra.is_empty() {
-                            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, self.last_bgra.as_slice())
+                            self.last_frame()
                         } else {
                             DxgiCaptureOutcome::Pending
                         }
@@ -1003,43 +1017,6 @@ mod win_impl {
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => DxgiCaptureOutcome::Lost,
                     Err(_) => DxgiCaptureOutcome::Lost,
                 }
-            }
-        }
-    }
-
-    fn bgra_to_nv12(bgra: &[u8], src_stride_px: usize, w: usize, h: usize, nv12: &mut Vec<u8>) {
-        let y_len = w * h;
-        let total = y_len + y_len / 2;
-        if nv12.len() != total {
-            nv12.resize(total, 0);
-        }
-        let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
-        let stride = src_stride_px * 4;
-        for row in 0..h {
-            let src_row = &bgra[row * stride..row * stride + w * 4];
-            let y_row = &mut y_plane[row * w..(row + 1) * w];
-            for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
-                let b = i32::from(px[0]);
-                let g = i32::from(px[1]);
-                let r = i32::from(px[2]);
-                let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                *y_out = y.clamp(16, 235) as u8;
-            }
-        }
-        for row in (0..h).step_by(2) {
-            let r0 = &bgra[row * stride..row * stride + w * 4];
-            let r1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
-            let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
-            for col in (0..w).step_by(2) {
-                let p0 = col * 4;
-                let p1 = p0 + 4;
-                let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]) + 2) >> 2;
-                let g = (i32::from(r0[p0 + 1]) + i32::from(r0[p1 + 1]) + i32::from(r1[p0 + 1]) + i32::from(r1[p1 + 1]) + 2) >> 2;
-                let r = (i32::from(r0[p0 + 2]) + i32::from(r0[p1 + 2]) + i32::from(r1[p0 + 2]) + i32::from(r1[p1 + 2]) + 2) >> 2;
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_row[col] = u.clamp(16, 240) as u8;
-                uv_row[col + 1] = v.clamp(16, 240) as u8;
             }
         }
     }
@@ -1058,7 +1035,6 @@ mod win_impl {
         height: usize,
         fps: u32,
         frame_idx: u64,
-        nv12_buf: Vec<u8>,
         mft_provides_samples: bool,
         out_buf_size: u32,
     }
@@ -1147,7 +1123,6 @@ mod win_impl {
                     height: h_even as usize,
                     fps: fps.max(15),
                     frame_idx: 0,
-                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
                 })
@@ -1165,20 +1140,27 @@ mod win_impl {
             if src_w < self.width || bgra.len() < src_w * self.height * 4 {
                 return None;
             }
-            bgra_to_nv12(bgra, src_w, self.width, self.height, &mut self.nv12_buf);
+            let nv12_len = self.width * self.height * 3 / 2;
             unsafe {
                 if force_keyframe && let Some(api) = &self.codec_api {
                     let v_one = VARIANT::from(1u32);
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
                 }
-                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(self.nv12_buf.len() as u32).ok()?;
+                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(nv12_len as u32).ok()?;
                 let mut dst_ptr: *mut u8 = std::ptr::null_mut();
                 if buf.Lock(&mut dst_ptr, None, None).is_err() || dst_ptr.is_null() {
                     return None;
                 }
-                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                // SAFETY: the locked buffer holds the `nv12_len` bytes it was created with and
+                // nothing else refers to it before `Unlock`.
+                let nv12 = std::slice::from_raw_parts_mut(dst_ptr, nv12_len);
+                let converted =
+                    elab_stream::pixels::bgra_to_nv12(bgra, src_w * 4, self.width, self.height, nv12);
                 let _ = buf.Unlock();
-                buf.SetCurrentLength(self.nv12_buf.len() as u32).ok()?;
+                if !converted {
+                    return None;
+                }
+                buf.SetCurrentLength(nv12_len as u32).ok()?;
 
                 let sample: IMFSample = MFCreateSample().ok()?;
                 sample.AddBuffer(&buf).ok()?;

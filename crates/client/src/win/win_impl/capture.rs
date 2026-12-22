@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Small text must stay readable on the teacher's cards; at 55 it blurred into blocks.
+const PICTURE_QUALITY: u8 = 80;
+
 pub fn capture_screen_jpeg_win(max_width: u16) -> Result<Vec<u8>, String> {
     unsafe {
         let src_w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
@@ -51,31 +54,23 @@ pub fn capture_screen_jpeg_win(max_width: u16) -> Result<Vec<u8>, String> {
         )
         .as_bool();
 
-        let mut rgb = Vec::with_capacity((dst_w * dst_h * 3) as usize);
-        if ok && !bits.is_null() {
+        let jpeg = if ok && !bits.is_null() {
+            // SAFETY: the DIB section holds `dst_w * dst_h` 32-bit pixels until `DeleteObject`.
             let bgra = std::slice::from_raw_parts(bits as *const u8, (dst_w * dst_h * 4) as usize);
-            for px in bgra.as_chunks::<4>().0 {
-                rgb.push(px[2]);
-                rgb.push(px[1]);
-                rgb.push(px[0]);
-            }
-        }
+            let mut out = Vec::new();
+            jpeg_encoder::Encoder::new(&mut out, PICTURE_QUALITY)
+                .encode(bgra, dst_w as u16, dst_h as u16, jpeg_encoder::ColorType::Bgra)
+                .map(|()| out)
+                .map_err(|e| format!("JPEG kodlama hatası: {e}"))
+        } else {
+            Err("StretchBlt başarısız".into())
+        };
 
         let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
-
-        if !ok || rgb.is_empty() {
-            return Err("StretchBlt başarısız".into());
-        }
-
-        let mut out = Vec::new();
-        let encoder = jpeg_encoder::Encoder::new(&mut out, 55);
-        encoder
-            .encode(&rgb, dst_w as u16, dst_h as u16, jpeg_encoder::ColorType::Rgb)
-            .map_err(|e| format!("JPEG kodlama hatası: {e}"))?;
-        Ok(out)
+        jpeg
     }
 }
 
@@ -364,15 +359,19 @@ fn queue_tile_chunks(chunks: Vec<EncodedRemoteChunk>) {
     }
 }
 
+/// Call after setting `REMOTE_ACTIVE`: starts the capture thread or wakes the waiting one.
 pub(super) fn ensure_remote_capture_thread() {
     if REMOTE_THREAD_STARTED.swap(true, Ordering::SeqCst) {
+        // Taking the lock once rules out a wake-up between the thread's check and its wait.
+        drop(REMOTE_WAKE_LOCK.lock());
+        REMOTE_WAKE.notify_all();
         return;
     }
     std::thread::spawn(|| {
         let mut encoder = RemoteTileEncoder::new();
         let mut h264_enc: Option<(u16, u16, MfH264Encoder)> = None;
         let mut h264_disabled = false;
-        let mut h264_prev_bgra: Vec<u8> = Vec::new();
+        let mut h264_prev = PreviousPicture::default();
         let mut still = StillTracker::default();
         let mut h264_ticks_since_kf: u32 = 30;
         let mut h264_seq: u64 = 0;
@@ -385,12 +384,13 @@ pub(super) fn ensure_remote_capture_thread() {
         let emit_frame = |w: u16,
                               h: u16,
                               bgra: &[u8],
+                              stamp: u64,
                               cursor: Option<RemoteCursor>,
                               force_kf: bool,
                               encoder: &mut RemoteTileEncoder,
                               h264_enc: &mut Option<(u16, u16, MfH264Encoder)>,
                               h264_disabled: &mut bool,
-                              h264_prev_bgra: &mut Vec<u8>,
+                              h264_prev: &mut PreviousPicture,
                               still: &mut StillTracker,
                               h264_ticks_since_kf: &mut u32,
                               h264_seq: &mut u64,
@@ -403,7 +403,7 @@ pub(super) fn ensure_remote_capture_thread() {
                     match MfH264Encoder::new(ew, eh, enc_fps) {
                         Some(enc) => {
                             *h264_enc = Some((ew, eh, enc));
-                            h264_prev_bgra.clear();
+                            h264_prev.clear();
                             *h264_ticks_since_kf = 150;
                         }
                         None => {
@@ -419,17 +419,17 @@ pub(super) fn ensure_remote_capture_thread() {
                     let changed = if force_kf {
                         usize::MAX
                     } else {
-                        count_changed_tiles(h264_prev_bgra, bgra, w, h, REMOTE_CALM_TILES + 1)
+                        h264_prev.changed_tiles(bgra, stamp, w, h, REMOTE_CALM_TILES + 1)
                     };
                     match still.next(changed, w == ew && h == eh) {
                         RemoteStep::Tiles { full } => {
                             if changed > 0 {
-                                h264_prev_bgra.copy_from_slice(bgra);
+                                h264_prev.remember(bgra, stamp);
                             }
                             if full {
                                 encoder.force_keyframe();
                             }
-                            let Ok(chunks) = encoder.encode_frame(w, h, bgra, cursor) else {
+                            let Ok(chunks) = encoder.encode_frame(w, h, bgra, stamp, cursor) else {
                                 still.reset();
                                 return;
                             };
@@ -456,7 +456,7 @@ pub(super) fn ensure_remote_capture_thread() {
                         RemoteStep::Idle | RemoteStep::Video => {}
                     }
                     let need_kf = force_kf
-                        || h264_prev_bgra.len() != bgra.len()
+                        || !h264_prev.same_size(bgra)
                         || *h264_ticks_since_kf >= 150;
                     if let Some(is_kf) = enc.encode(bgra, usize::from(w), need_kf, h264_out)
                         && h264_out.len() <= elab_proto::remote::REMOTE_H264_MAX_BYTES
@@ -473,35 +473,40 @@ pub(super) fn ensure_remote_capture_thread() {
                             h264: true,
                             keyframe: is_kf,
                         });
-                        if h264_prev_bgra.len() != bgra.len() {
-                            h264_prev_bgra.clear();
-                            h264_prev_bgra.extend_from_slice(bgra);
-                        } else {
-                            h264_prev_bgra.copy_from_slice(bgra);
-                        }
+                        h264_prev.remember(bgra, stamp);
                         *h264_ticks_since_kf = if is_kf { 0 } else { h264_ticks_since_kf.saturating_add(1) };
                         return;
                     }
                     // Fall back to tile encoder if H.264 encode failed or exceeded frame limit.
                 }
             }
-            if let Ok(chunks) = encoder.encode_frame(w, h, bgra, cursor) {
+            if let Ok(chunks) = encoder.encode_frame(w, h, bgra, stamp, cursor) {
                 queue_tile_chunks(chunks);
             }
         };
 
         loop {
             if !REMOTE_ACTIVE.load(Ordering::Relaxed) {
-                encoder.reset();
+                // New values, not `clear()`: the picture buffers hold 16 MB at 1080p and the idle
+                // helper must stay small (plan.md §7).
+                encoder = RemoteTileEncoder::new();
                 h264_enc = None;
                 h264_disabled = false;
-                h264_prev_bgra.clear();
+                h264_prev = PreviousPicture::default();
+                h264_out = Vec::new();
                 still.reset();
                 h264_ticks_since_kf = 150;
                 surface = None;
                 dxgi = None;
                 dxgi_retry_at = None;
-                std::thread::sleep(Duration::from_millis(50));
+                match REMOTE_WAKE_LOCK.lock() {
+                    Ok(guard) => {
+                        let _ = REMOTE_WAKE.wait_timeout_while(guard, Duration::from_secs(1), |()| {
+                            !REMOTE_ACTIVE.load(Ordering::SeqCst)
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
                 continue;
             }
             let mut force_kf = false;
@@ -510,7 +515,7 @@ pub(super) fn ensure_remote_capture_thread() {
                 seen_gen = g;
                 REMOTE_FORCE_KEYFRAME.store(false, Ordering::SeqCst);
                 encoder.reset();
-                h264_prev_bgra.clear();
+                h264_prev.clear();
                 h264_ticks_since_kf = 150;
                 force_kf = true;
             } else if REMOTE_FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
@@ -528,7 +533,7 @@ pub(super) fn ensure_remote_capture_thread() {
                 surface = None;
                 dxgi = None;
                 dxgi_retry_at = None;
-                h264_prev_bgra.clear();
+                h264_prev.clear();
                 h264_ticks_since_kf = 30;
                 encoder.reset();
                 std::thread::sleep(Duration::from_millis(60));
@@ -553,7 +558,7 @@ pub(super) fn ensure_remote_capture_thread() {
             }
             if let Some(cap) = dxgi.as_mut() {
                 match cap.capture(1920, 1080) {
-                    DxgiCaptureOutcome::Frame(w, h, bgra) => {
+                    DxgiCaptureOutcome::Frame(w, h, bgra, stamp) => {
                         captured_via_dxgi = true;
                         let cursor = unsafe {
                             let mut pt = POINT::default();
@@ -571,12 +576,13 @@ pub(super) fn ensure_remote_capture_thread() {
                             w,
                             h,
                             bgra,
+                            stamp,
                             cursor,
                             force_kf,
                             &mut encoder,
                             &mut h264_enc,
                             &mut h264_disabled,
-                            &mut h264_prev_bgra,
+                            &mut h264_prev,
                             &mut still,
                             &mut h264_ticks_since_kf,
                             &mut h264_seq,
@@ -600,12 +606,13 @@ pub(super) fn ensure_remote_capture_thread() {
                             frame.width,
                             frame.height,
                             frame.bgra,
+                            0,
                             frame.cursor,
                             force_kf,
                             &mut encoder,
                             &mut h264_enc,
                             &mut h264_disabled,
-                            &mut h264_prev_bgra,
+                            &mut h264_prev,
                             &mut still,
                             &mut h264_ticks_since_kf,
                             &mut h264_seq,
@@ -617,7 +624,7 @@ pub(super) fn ensure_remote_capture_thread() {
                         // silently while the LocalSystem `--secure-desktop` worker takes over,
                         // and resume automatically once the user returns to the default desktop.
                         surface = None;
-                        h264_prev_bgra.clear();
+                        h264_prev.clear();
                         h264_ticks_since_kf = 30;
                         std::thread::sleep(Duration::from_millis(60));
                     }

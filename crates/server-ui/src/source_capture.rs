@@ -66,7 +66,7 @@ mod win {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use elab_server_core::broadcast::{CaptureHold, CapturedFrame, FrameCapturer};
+    use elab_server_core::broadcast::{CaptureHold, CapturedFrame, FrameCapturer, next_frame_stamp};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
         GraphicsCaptureSession,
@@ -524,6 +524,8 @@ mod win {
         session: GraphicsCaptureSession,
         pool_size: SizeInt32,
         staging: Option<(u32, u32, ID3D11Texture2D)>,
+        /// Size of the picture in `staging` until it is drawn.
+        unread: Option<(usize, usize)>,
     }
 
     impl Drop for Wgc {
@@ -572,7 +574,7 @@ mod win {
             )?;
             let session = pool.CreateCaptureSession(&item)?;
             session.StartCapture()?;
-            Ok(Self { winrt_device, device, context, pool, session, pool_size, staging: None })
+            Ok(Self { winrt_device, device, context, pool, session, pool_size, staging: None, unread: None })
         }
 
         /// Newest pending frame; older queued ones are returned to the pool.
@@ -586,13 +588,13 @@ mod win {
             newest
         }
 
-        /// Draws the newest frame into `canvas`. `Ok(false)`: nothing changed since last time.
-        fn draw(&mut self, canvas: &mut Canvas) -> windows::core::Result<bool> {
+        /// Takes the newest frame, if any, out of the queue. The copy stays on the GPU.
+        fn pull(&mut self) -> windows::core::Result<()> {
             let Some(frame) = self.newest_frame() else {
-                return Ok(false);
+                return Ok(());
             };
             let content = frame.ContentSize()?;
-            let res = self.copy_frame(&frame, content, canvas);
+            let res = self.copy_frame(&frame, content);
             let _ = frame.Close();
             if content != self.pool_size && content.Width > 0 && content.Height > 0 {
                 self.pool.Recreate(
@@ -610,11 +612,9 @@ mod win {
             &mut self,
             frame: &Direct3D11CaptureFrame,
             content: SizeInt32,
-            canvas: &mut Canvas,
-        ) -> windows::core::Result<bool> {
+        ) -> windows::core::Result<()> {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            // SAFETY: the texture belongs to `self.device`; the mapped slice covers
-            // `RowPitch * Height` bytes and is not used after `Unmap`.
+            // SAFETY: the texture belongs to `self.device`; out-pointers are valid locals.
             unsafe {
                 let tex: ID3D11Texture2D = access.GetInterface()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -638,26 +638,39 @@ mod win {
                     self.staging = st.map(|t| (desc.Width, desc.Height, t));
                 }
                 let Some((_, _, staging)) = &self.staging else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 self.context.CopyResource(staging, &tex);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-                let pitch = mapped.RowPitch as usize;
                 // While a window is being resized the texture may be larger than its content.
                 let w = content.Width.clamp(0, desc.Width as i32) as usize;
                 let h = content.Height.clamp(0, desc.Height as i32) as usize;
-                let drawn = w > 0 && h > 0 && !mapped.pData.is_null() && pitch >= w * 4;
-                if drawn {
-                    let src = std::slice::from_raw_parts(
-                        mapped.pData.cast::<u8>(),
-                        pitch * desc.Height as usize,
-                    );
+                if w > 0 && h > 0 {
+                    self.unread = Some((w, h));
+                }
+                Ok(())
+            }
+        }
+
+        /// Draws the last pulled frame into `canvas`, unless it is there already.
+        fn draw(&mut self, canvas: &mut Canvas) -> windows::core::Result<()> {
+            let (Some((w, h)), Some((_, tex_h, staging))) = (self.unread, &self.staging) else {
+                return Ok(());
+            };
+            // SAFETY: the mapped slice covers `RowPitch * Height` bytes of our own texture and is
+            // not used after `Unmap`.
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let pitch = mapped.RowPitch as usize;
+                if !mapped.pData.is_null() && pitch >= w * 4 {
+                    let src =
+                        std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * *tex_h as usize);
                     canvas.draw(src, pitch, w, h);
                 }
                 self.context.Unmap(staging, 0);
-                Ok(drawn)
             }
+            self.unread = None;
+            Ok(())
         }
     }
 
@@ -668,17 +681,18 @@ mod win {
         h: u16,
         bgra: Vec<u8>,
         scaled: Vec<u8>,
-        filled: bool,
+        /// [`CapturedFrame::stamp`] of `bgra`; 0 until something was drawn.
+        stamp: u64,
     }
 
     impl Canvas {
         fn new(w: u16, h: u16) -> Self {
-            Self { w, h, bgra: Vec::new(), scaled: Vec::new(), filled: false }
+            Self { w, h, bgra: Vec::new(), scaled: Vec::new(), stamp: 0 }
         }
 
         fn draw(&mut self, src: &[u8], pitch: usize, sw: usize, sh: usize) {
             let (cw, ch) = (usize::from(self.w), usize::from(self.h));
-            self.filled = true;
+            self.stamp = next_frame_stamp();
             // `fit_inside` can miss the canvas by a pixel for a whole monitor (even rounding).
             let (dw, dh) = fit_inside(sw as i32, sh as i32, cw as i32, ch as i32);
             let (mut dw, mut dh) = (dw as usize, dh as usize);
@@ -700,13 +714,10 @@ mod win {
         }
 
         fn copy_to(&self, out: &mut CapturedFrame) -> bool {
-            if !self.filled {
+            if self.stamp == 0 {
                 return false;
             }
-            out.width = self.w;
-            out.height = self.h;
-            out.bgra.clear();
-            out.bgra.extend_from_slice(&self.bgra);
+            out.set(self.w, self.h, self.stamp, &self.bgra);
             true
         }
     }
@@ -753,7 +764,7 @@ mod win {
             Ok(Self { target: target.clone(), monitor, wgc, canvas: Canvas::new(w, h) })
         }
 
-        fn capture(&mut self, out: &mut CapturedFrame) -> bool {
+        fn capture(&mut self, out: Option<&mut CapturedFrame>) -> bool {
             match &self.target {
                 CaptureTarget::Window { hwnd, pid } => {
                     if !same_window(*hwnd, *pid) {
@@ -762,7 +773,7 @@ mod win {
                     // SAFETY: plain query.
                     if unsafe { IsIconic(hwnd_of(*hwnd)).as_bool() } {
                         // Minimized: students keep seeing the last picture.
-                        return self.canvas.copy_to(out);
+                        return self.deliver(out);
                     }
                 }
                 CaptureTarget::Monitor { .. } => {
@@ -773,17 +784,29 @@ mod win {
                             std::mem::swap(&mut fresh.canvas, &mut self.canvas);
                             *self = fresh;
                         }
-                        return self.canvas.copy_to(out);
+                        return self.deliver(out);
                     };
                     if self.wgc.is_none() {
                         let (w, h) = rect_size(&m.rect);
-                        if let Some(mem) = grab_desktop(&m.rect, w, h) {
+                        if out.is_some()
+                            && let Some(mem) = grab_desktop(&m.rect, w, h)
+                        {
                             self.canvas.draw(mem.pixels(), w as usize * 4, w as usize, h as usize);
                         }
-                        return self.canvas.copy_to(out);
+                        return self.deliver(out);
                     }
                 }
             }
+            if let Some(wgc) = &mut self.wgc {
+                let _ = wgc.pull();
+            }
+            self.deliver(out)
+        }
+
+        fn deliver(&mut self, out: Option<&mut CapturedFrame>) -> bool {
+            let Some(out) = out else {
+                return true;
+            };
             if let Some(wgc) = &mut self.wgc {
                 let _ = wgc.draw(&mut self.canvas);
             }
@@ -810,14 +833,14 @@ mod win {
         let mut source = Source::open(target)?;
         let mut first = CapturedFrame::default();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !source.capture(&mut first) {
+        while !source.capture(Some(&mut first)) {
             if Instant::now() >= deadline {
                 return Err("kaynaktan görüntü alınamadı".into());
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let shared = Mutex::new(source);
-        Ok(Arc::new(move |out: &mut CapturedFrame| {
+        Ok(Arc::new(move |out: Option<&mut CapturedFrame>| {
             shared.lock().is_ok_and(|mut s| s.capture(out))
         }))
     }

@@ -8,13 +8,13 @@ use elab_server_core::broadcast::CapturedFrame;
 /// directly into `out` so steady-state frames allocate zero heap memory.
 /// Uses **DXGI Desktop Duplication** (`IDXGIOutputDuplication`, GPU VSync-coherent, zero tearing)
 /// first, falling back seamlessly to cached Win32 GDI `BitBlt` if DXGI is unavailable or temporarily
-/// loses access (e.g. UAC / lock screen / RDP).
+/// loses access (e.g. UAC / lock screen / RDP). `None` only keeps DXGI's picture up to date.
 #[cfg(windows)]
-pub fn capture_primary_screen_bgra(out: &mut CapturedFrame) -> bool {
-    if dxgi_capture_primary(out) {
-        return true;
+pub fn capture_primary_screen_bgra(out: Option<&mut CapturedFrame>) -> bool {
+    match out {
+        Some(out) => dxgi_capture_primary(Some(&mut *out)) || gdi_capture_primary_screen_bgra(out),
+        None => dxgi_capture_primary(None),
     }
-    gdi_capture_primary_screen_bgra(out)
 }
 
 #[cfg(windows)]
@@ -39,6 +39,9 @@ pub(crate) fn compute_capped_even_dims(raw_w: i32, raw_h: i32) -> Option<(u16, u
 }
 
 /// Fast bilinear downscale from top-down BGRA `(src_w x src_h, src_pitch)` into `(dst_w x dst_h)` BGRA.
+///
+/// Blends two source rows first and then two columns, both with vector instructions. Blending all
+/// four neighbours per pixel and channel took over four times as many instructions.
 #[cfg(windows)]
 pub(crate) fn downscale_bgra_bilinear(
     src: &[u8],
@@ -50,56 +53,69 @@ pub(crate) fn downscale_bgra_bilinear(
     dst: &mut Vec<u8>,
 ) {
     dst.resize(dst_w * dst_h * 4, 0);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let row = |y: usize| &src[y * src_pitch..][..src_w * 4];
     if src_w == dst_w && src_h == dst_h {
-        let row_bytes = dst_w * 4;
-        for y in 0..dst_h {
-            let s_off = y * src_pitch;
-            let d_off = y * row_bytes;
-            dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        for (y, out) in dst.chunks_exact_mut(dst_w * 4).enumerate() {
+            out.copy_from_slice(row(y));
         }
         return;
     }
-    let scale_x = ((src_w as u64) << 16) / (dst_w as u64);
-    let scale_y = ((src_h as u64) << 16) / (dst_h as u64);
-    let max_x = src_w - 1;
-    let max_y = src_h - 1;
-    for dy in 0..dst_h {
-        let sy_fp = (dy as u64) * scale_y;
-        let y0 = (sy_fp >> 16) as usize;
-        let y1 = (y0 + 1).min(max_y);
-        let fy = (sy_fp & 0xFFFF) as u32;
-        let iy = 65536 - fy;
-        let row0 = &src[y0 * src_pitch..];
-        let row1 = &src[y1 * src_pitch..];
-        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-        for dx in 0..dst_w {
-            let sx_fp = (dx as u64) * scale_x;
-            let x0 = (sx_fp >> 16) as usize;
-            let x1 = (x0 + 1).min(max_x);
-            let fx = (sx_fp & 0xFFFF) as u32;
-            let ix = 65536 - fx;
-            let p00 = x0 * 4;
-            let p10 = x1 * 4;
-            let dp = dx * 4;
-            let w00 = (ix as u64 * iy as u64) >> 16;
-            let w10 = (fx as u64 * iy as u64) >> 16;
-            let w01 = (ix as u64 * fy as u64) >> 16;
-            let w11 = (fx as u64 * fy as u64) >> 16;
-            for c in 0..4 {
-                let v = u64::from(row0[p00 + c]) * w00
-                    + u64::from(row0[p10 + c]) * w10
-                    + u64::from(row1[p00 + c]) * w01
-                    + u64::from(row1[p10 + c]) * w11;
-                dst_row[dp + c] = ((v + 32768) >> 16).min(255) as u8;
-            }
+    // Source position of a destination pixel: index and weight (0..=256) of the next one.
+    let place = |at: usize, from: usize, to: usize| {
+        let fixed = at as u64 * (((from as u64) << 16) / to as u64);
+        ((fixed >> 16) as usize, (((fixed & 0xFFFF) + 128) >> 8) as u16)
+    };
+    let columns: Vec<(usize, u16)> = (0..dst_w)
+        .map(|x| {
+            let (i, weight) = place(x, src_w, dst_w);
+            (i * 4, weight)
+        })
+        .collect();
+    // The last pixel is doubled so that every column has a right neighbour.
+    let mut line = vec![0u8; (src_w + 1) * 4];
+    for (y, out) in dst.chunks_exact_mut(dst_w * 4).enumerate() {
+        let (y0, below) = place(y, src_h, dst_h);
+        blend_rows(row(y0), row((y0 + 1).min(src_h - 1)), below, &mut line);
+        line.copy_within((src_w - 1) * 4..src_w * 4, src_w * 4);
+        blend_columns(&line, &columns, out.as_chunks_mut::<4>().0);
+    }
+}
+
+// Not inlined: inside the caller the compiler runs out of registers and gives up vectorizing.
+#[cfg(windows)]
+#[inline(never)]
+fn blend_rows(top: &[u8], bottom: &[u8], below: u16, line: &mut [u8]) {
+    let above = 256 - below;
+    for (l, (&a, &b)) in line.iter_mut().zip(top.iter().zip(bottom)) {
+        *l = ((u16::from(a) * above + u16::from(b) * below + 128) >> 8) as u8;
+    }
+}
+
+/// `columns`: byte offset of the left pixel and weight of the right one.
+#[cfg(windows)]
+#[inline(never)]
+fn blend_columns(line: &[u8], columns: &[(usize, u16)], out: &mut [[u8; 4]]) {
+    for (px, &(at, right)) in out.iter_mut().zip(columns) {
+        let Some(pair) = line.get(at..).and_then(|l| l.first_chunk::<8>()) else {
+            return;
+        };
+        let left = 256 - right;
+        for c in 0..4 {
+            px[c] = ((u16::from(pair[c]) * left + u16::from(pair[c + 4]) * right + 128) >> 8) as u8;
         }
     }
 }
 
+/// `None` only fetches the newest picture into GPU memory, for when nobody looks at it.
 #[cfg(windows)]
-fn dxgi_capture_primary(out: &mut CapturedFrame) -> bool {
-    use std::sync::{Mutex, OnceLock};
+fn dxgi_capture_primary(out: Option<&mut CapturedFrame>) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
+    use elab_server_core::broadcast::next_frame_stamp;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -108,19 +124,22 @@ fn dxgi_capture_primary(out: &mut CapturedFrame) -> bool {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
-        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-        IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
+        IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::core::Interface;
+
+    /// Creating the device takes tens of milliseconds: not on every frame where it is impossible.
+    const RETRY_AFTER: Duration = Duration::from_secs(1);
 
     struct DxgiState {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         dupl: IDXGIOutputDuplication,
         staging: Option<(u32, u32, ID3D11Texture2D)>,
-        last_w: u16,
-        last_h: u16,
-        last_bgra: Vec<u8>,
+        /// `staging` holds a newer picture than `last`.
+        unread: bool,
+        last: CapturedFrame,
     }
 
     // SAFETY: Serialized by the static `Mutex`; D3D11/DXGI interfaces are thread-safe when externally synchronized.
@@ -128,6 +147,7 @@ fn dxgi_capture_primary(out: &mut CapturedFrame) -> bool {
 
     impl DxgiState {
         fn init() -> Option<Self> {
+            // SAFETY: out-pointers are valid locals; results are checked before use.
             unsafe {
                 let mut device: Option<ID3D11Device> = None;
                 let mut context: Option<ID3D11DeviceContext> = None;
@@ -155,119 +175,140 @@ fn dxgi_capture_primary(out: &mut CapturedFrame) -> bool {
                     context,
                     dupl,
                     staging: None,
-                    last_w: 0,
-                    last_h: 0,
-                    last_bgra: Vec::new(),
+                    unread: false,
+                    last: CapturedFrame::default(),
                 })
             }
         }
-    }
 
-    static DXGI_CACHE: OnceLock<Mutex<Option<DxgiState>>> = OnceLock::new();
-    let Ok(mut guard) = DXGI_CACHE.get_or_init(|| Mutex::new(None)).lock() else {
-        return false;
-    };
-    if guard.is_none() {
-        *guard = DxgiState::init();
-    }
-    let Some(st) = guard.as_mut() else {
-        return false;
-    };
+        fn has_picture(&self) -> bool {
+            self.unread || !self.last.bgra.is_empty()
+        }
 
-    unsafe {
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource: Option<IDXGIResource> = None;
-        match st.dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) {
-            Ok(()) => {
-                let res = (|| -> Option<()> {
-                    let tex: ID3D11Texture2D = resource?.cast().ok()?;
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    tex.GetDesc(&mut desc);
-                    // On HDR / 10-bit desktops (`R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM`),
-                    // `CopyResource` into a BGRA8 staging texture is a silent no-op (all black).
-                    // Reject non-BGRA8 frames so the caller cleanly falls back to GDI capture.
-                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                        return None;
-                    }
-                    let (dst_w, dst_h) = compute_capped_even_dims(desc.Width as i32, desc.Height as i32)?;
-
-                    let need_staging = st
-                        .staging
-                        .as_ref()
-                        .is_none_or(|(sw, sh, _)| *sw != desc.Width || *sh != desc.Height);
-                    if need_staging {
-                        let sdesc = D3D11_TEXTURE2D_DESC {
-                            Width: desc.Width,
-                            Height: desc.Height,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        };
-                        let mut s_tex: Option<ID3D11Texture2D> = None;
-                        st.device.CreateTexture2D(&sdesc, None, Some(&mut s_tex)).ok()?;
-                        st.staging = Some((desc.Width, desc.Height, s_tex?));
-                    }
-                    let (_, _, s_tex) = st.staging.as_ref()?;
-                    st.context.CopyResource(s_tex, &tex);
-
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    st.context.Map(s_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
-                    if !mapped.pData.is_null() && mapped.RowPitch as usize >= (desc.Width as usize) * 4 {
-                        let pitch = mapped.RowPitch as usize;
-                        let total_src = pitch * (desc.Height as usize);
-                        let src_slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src);
-                        downscale_bgra_bilinear(
-                            src_slice,
-                            pitch,
-                            desc.Width as usize,
-                            desc.Height as usize,
-                            usize::from(dst_w),
-                            usize::from(dst_h),
-                            &mut st.last_bgra,
-                        );
-                        st.last_w = dst_w;
-                        st.last_h = dst_h;
-                    }
-                    st.context.Unmap(s_tex, 0);
-                    Some(())
-                })();
-                let _ = st.dupl.ReleaseFrame();
-                if res.is_some() && !st.last_bgra.is_empty() {
-                    out.width = st.last_w;
-                    out.height = st.last_h;
-                    out.bgra.clear();
-                    out.bgra.extend_from_slice(&st.last_bgra);
-                    return true;
+        /// Copies the acquired desktop picture on the GPU.
+        fn copy_to_staging(&mut self, resource: Option<IDXGIResource>) -> Option<()> {
+            let tex: ID3D11Texture2D = resource?.cast().ok()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: both textures belong to `self.device`; out-pointers are valid locals.
+            unsafe {
+                tex.GetDesc(&mut desc);
+                // On HDR / 10-bit desktops (`R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM`),
+                // `CopyResource` into a BGRA8 staging texture is a silent no-op (all black).
+                // Reject non-BGRA8 frames so the caller cleanly falls back to GDI capture.
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                    return None;
                 }
-                false
-            }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Desktop has not changed since the last VSync-coherent frame: reuse cached frame.
-                if !st.last_bgra.is_empty() {
-                    out.width = st.last_w;
-                    out.height = st.last_h;
-                    out.bgra.clear();
-                    out.bgra.extend_from_slice(&st.last_bgra);
-                    true
-                } else {
-                    false
+                let need_staging = self
+                    .staging
+                    .as_ref()
+                    .is_none_or(|(sw, sh, _)| *sw != desc.Width || *sh != desc.Height);
+                if need_staging {
+                    let sdesc = D3D11_TEXTURE2D_DESC {
+                        Width: desc.Width,
+                        Height: desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut s_tex: Option<ID3D11Texture2D> = None;
+                    self.device.CreateTexture2D(&sdesc, None, Some(&mut s_tex)).ok()?;
+                    self.staging = Some((desc.Width, desc.Height, s_tex?));
                 }
+                let (_, _, s_tex) = self.staging.as_ref()?;
+                self.context.CopyResource(s_tex, &tex);
             }
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                *guard = None;
-                false
+            self.unread = true;
+            Some(())
+        }
+
+        /// Brings `staging` into `last`, scaled to the broadcast size.
+        fn read_staging(&mut self) -> Option<()> {
+            let (w, h, tex) = self.staging.as_ref()?;
+            let (dst_w, dst_h) = compute_capped_even_dims(*w as i32, *h as i32)?;
+            let (w, h) = (*w as usize, *h as usize);
+            // SAFETY: the mapped slice covers `RowPitch * Height` bytes of our own texture and is
+            // not used after `Unmap`.
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+                let pitch = mapped.RowPitch as usize;
+                let readable = !mapped.pData.is_null() && pitch >= w * 4;
+                if readable {
+                    let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * h);
+                    let (dw, dh) = (usize::from(dst_w), usize::from(dst_h));
+                    downscale_bgra_bilinear(src, pitch, w, h, dw, dh, &mut self.last.bgra);
+                }
+                self.context.Unmap(tex, 0);
+                readable.then_some(())?;
             }
-            Err(_) => {
-                *guard = None;
-                false
-            }
+            (self.last.width, self.last.height, self.last.stamp) = (dst_w, dst_h, next_frame_stamp());
+            self.unread = false;
+            Some(())
         }
     }
+
+    struct Cache {
+        state: Option<DxgiState>,
+        retry_at: Option<Instant>,
+    }
+
+    static CACHE: Mutex<Cache> = Mutex::new(Cache { state: None, retry_at: None });
+    let Ok(mut guard) = CACHE.lock() else {
+        return false;
+    };
+    let cache = &mut *guard;
+    if cache.state.is_none() {
+        if cache.retry_at.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
+        cache.state = DxgiState::init();
+        cache.retry_at = cache.state.is_none().then(|| Instant::now() + RETRY_AFTER);
+    }
+    let Some(st) = cache.state.as_mut() else {
+        return false;
+    };
+
+    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut resource: Option<IDXGIResource> = None;
+    // SAFETY: out-pointers are valid locals; every acquired frame is released before the next one.
+    let current = match unsafe { st.dupl.AcquireNextFrame(0, &mut frame_info, &mut resource) } {
+        Ok(()) => {
+            // No present time: only the mouse pointer moved, the picture is the one we have.
+            let pointer_only = frame_info.LastPresentTime == 0 && st.has_picture();
+            let copied = pointer_only || st.copy_to_staging(resource).is_some();
+            // SAFETY: see above.
+            let _ = unsafe { st.dupl.ReleaseFrame() };
+            copied
+        }
+        // Desktop has not changed since the last VSync-coherent frame: that one is current.
+        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => true,
+        Err(_) => {
+            cache.state = None;
+            return false;
+        }
+    };
+    if !current {
+        // What we have is outdated from now on.
+        st.unread = false;
+        st.last = CapturedFrame::default();
+        return false;
+    }
+    let Some(out) = out else {
+        return true;
+    };
+    if st.unread && st.read_staging().is_none() {
+        return false;
+    }
+    if st.last.bgra.is_empty() {
+        return false;
+    }
+    out.set(st.last.width, st.last.height, st.last.stamp, &st.last.bgra);
+    true
 }
 
 #[cfg(windows)]
@@ -409,16 +450,14 @@ fn gdi_capture_primary_screen_bgra(out: &mut CapturedFrame) -> bool {
             return false;
         }
         let _ = GdiFlush();
-        out.width = w as u16;
-        out.height = h as u16;
-        out.bgra.clear();
-        out.bgra.extend_from_slice(std::slice::from_raw_parts(surface.bits, surface.byte_len));
+        // GDI does not tell whether anything changed: no stamp.
+        out.set(w_u16, h_u16, 0, std::slice::from_raw_parts(surface.bits, surface.byte_len));
         true
     }
 }
 
 #[cfg(not(windows))]
-pub fn capture_primary_screen_bgra(_out: &mut CapturedFrame) -> bool {
+pub fn capture_primary_screen_bgra(_out: Option<&mut CapturedFrame>) -> bool {
     false
 }
 
@@ -448,4 +487,60 @@ pub fn known_folder(kind: elab_proto::validate::ProfileShortcut) -> Option<Strin
 #[cfg(not(windows))]
 pub fn known_folder(_kind: elab_proto::validate::ProfileShortcut) -> Option<String> {
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// All four neighbours with 16-bit weights, one channel at a time.
+    fn reference(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize)) -> Vec<u8> {
+        let (step_x, step_y) = (((sw as u64) << 16) / dw as u64, ((sh as u64) << 16) / dh as u64);
+        let mut out = Vec::new();
+        for y in 0..dh as u64 {
+            for x in 0..dw as u64 {
+                let (fx, fy) = ((x * step_x) & 0xFFFF, (y * step_y) & 0xFFFF);
+                let (x0, y0) = (((x * step_x) >> 16) as usize, ((y * step_y) >> 16) as usize);
+                let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+                for c in 0..4 {
+                    let px = |x: usize, y: usize| u64::from(src[(y * sw + x) * 4 + c]);
+                    let top = px(x0, y0) * (65_536 - fx) + px(x1, y0) * fx;
+                    let bottom = px(x0, y1) * (65_536 - fx) + px(x1, y1) * fx;
+                    out.push(((top * (65_536 - fy) + bottom * fy + (1 << 31)) >> 32) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn downscale_looks_like_exact_bilinear_filtering() {
+        let (from, to) = ((256, 144), (192, 108));
+        let mut state = 3u32;
+        // Hard black/white edges, like text, are the worst case for coarse weights.
+        let src: Vec<u8> = (0..from.0 * from.1)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                [if state >> 31 == 0 { 0 } else { 255 }; 4]
+            })
+            .collect();
+        let mut out = Vec::new();
+        downscale_bgra_bilinear(&src, from.0 * 4, from.0, from.1, to.0, to.1, &mut out);
+        let exact = reference(&src, from, to);
+        assert_eq!(out.len(), exact.len());
+        assert!(out.iter().zip(&exact).all(|(a, b)| a.abs_diff(*b) <= 2));
+    }
+
+    #[test]
+    fn downscale_keeps_flat_colours_and_handles_tiny_sources() {
+        for (from, to) in [((1, 1), (3, 2)), ((5, 3), (4, 3)), ((2560, 2), (1920, 1)), ((3, 3), (3, 3))] {
+            let pitch = from.0 * 4 + 8;
+            let mut out = Vec::new();
+            downscale_bgra_bilinear(&vec![201; pitch * from.1], pitch, from.0, from.1, to.0, to.1, &mut out);
+            assert_eq!(out, vec![201; to.0 * to.1 * 4]);
+        }
+        let mut out = Vec::new();
+        downscale_bgra_bilinear(&[], 0, 0, 0, 2, 2, &mut out);
+        assert_eq!(out, [0; 16]);
+    }
 }

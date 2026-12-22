@@ -135,6 +135,8 @@ impl ViewerShared {
         }
     }
 
+    /// Redraws only for something visible: while controlling, the teacher's own mouse pointer is on
+    /// screen and the student's is not drawn.
     pub fn apply_view(&mut self, view: RemoteView) {
         if let Some(bgra) = view.bgra {
             self.bgra = bgra;
@@ -142,16 +144,16 @@ impl ViewerShared {
             self.height = view.height;
         }
         if self.frame_gen != view.frame_gen
-            || self.cursor != view.cursor
+            || (self.cursor != view.cursor && !view.control)
             || self.control != view.control
             || self.stalled != view.stalled
         {
-            self.frame_gen = view.frame_gen;
-            self.cursor = view.cursor;
-            self.control = view.control;
-            self.stalled = view.stalled;
             self.dirty = true;
         }
+        self.frame_gen = view.frame_gen;
+        self.cursor = view.cursor;
+        self.control = view.control;
+        self.stalled = view.stalled;
     }
 }
 
@@ -1730,6 +1732,18 @@ mod win_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn student_pointer_redraws_only_a_view_without_control() {
+        for (control, redraws) in [(false, true), (true, false)] {
+            let mut v = ViewerShared::new(control);
+            v.dirty = false;
+            let cursor = Some(RemoteCursor { x: 3, y: 4 });
+            v.apply_view(RemoteView { frame_gen: 0, width: 0, height: 0, bgra: None, cursor, control, stalled: false });
+            assert_eq!(v.dirty, redraws);
+            assert_eq!(v.cursor, cursor);
+        }
+    }
 
     #[test]
     fn viewer_opens_pixel_for_pixel_when_it_fits() {
