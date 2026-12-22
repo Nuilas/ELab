@@ -586,6 +586,7 @@ New-ItemProperty -Path $k -Name NoDrives -PropertyType DWord -Value ($cur -bor $
             }
             FreezePlanStep::EnableUwfFeature => {
                 UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+                UWF_FAILED_ROUNDS.store(0, std::sync::atomic::Ordering::Relaxed);
                 if !inv.uwf_enabled {
                     run_bin_codes(
                         "dism.exe",
@@ -659,6 +660,7 @@ fn run_uwf_idempotent(args: &[&str]) -> Result<(), String> {
 /// caller (`ClientConfig::freeze_intent_next`) so the UI can flag unauthorized changes.
 pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    UWF_FAILED_ROUNDS.store(0, std::sync::atomic::Ordering::Relaxed);
     UWF_CAPABILITY_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
     if enabled {
         // Ensure C: and the client data exclusion exist before turning the filter on, otherwise
@@ -975,6 +977,16 @@ fn parse_wmi_uwf_state(out: &str) -> Option<(bool, bool, Option<u32>, Option<u32
 /// `FreezeSetup` / `FreezeSet`.
 static UWF_ABSENT_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Telemetry rounds in a row in which the UWF state could not be read.
+static UWF_FAILED_ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Windows editions without UWF can still ship `uwfmgr.exe` (it prints nothing), and every failed
+/// read costs a PowerShell start. After five minutes (a slow boot is over by then) ask only every
+/// five minutes instead of every 15 s.
+fn uwf_read_due(failed_rounds: u32) -> bool {
+    failed_rounds < 20 || failed_rounds.is_multiple_of(20)
+}
+
 /// 0 = unknown, 1 = unsupported (Pro/Home), 2 = supported but feature disabled (Education), 3 = enabled.
 static UWF_CAPABILITY_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1156,7 +1168,10 @@ pub fn canary_boot_check() {
 /// Queries live UWF status. `intent_next` is the teacher-requested next-boot state; a
 /// mismatch is reported as `authorized = false` (someone changed UWF outside ELab).
 pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
-    let live = live_uwf_state();
+    let failed = UWF_FAILED_ROUNDS.load(std::sync::atomic::Ordering::Relaxed);
+    let live = if uwf_read_due(failed) { live_uwf_state() } else { None };
+    let failed = if live.is_some() { 0 } else { failed.saturating_add(1) };
+    UWF_FAILED_ROUNDS.store(failed, std::sync::atomic::Ordering::Relaxed);
     let (supported, uwf_enabled) = if live.is_some() {
         UWF_CAPABILITY_CACHE.store(3, std::sync::atomic::Ordering::Relaxed);
         (true, true)
@@ -1529,6 +1544,13 @@ pub fn write_received_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_uwf_state_is_asked_for_less_often_but_never_given_up() {
+        assert!((0..20).all(uwf_read_due), "a slow boot must not delay the state");
+        let later: Vec<u32> = (20..=80).filter(|&n| uwf_read_due(n)).collect();
+        assert_eq!(later, [20, 40, 60, 80]);
+    }
 
     #[test]
     fn commit_target_rejects_traversal_and_credential_hives() {

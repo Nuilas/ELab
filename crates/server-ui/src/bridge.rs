@@ -13,8 +13,8 @@ use elab_proto::{Frame, FrameKind};
 use elab_server_core::hub::{HostRecord, ServerHub, TargetSelector};
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
-    LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop,
-    send_wol_packet, start_live_server_tasks, stop_live_broadcast,
+    LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop, send_actions,
+    start_live_server_tasks, stop_live_broadcast, wake_all,
 };
 use elab_update::HostUpdateStatus;
 use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -40,11 +40,12 @@ pub enum FreezeAction {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
-    SetLock { host_id: String, locked: bool },
+    SetLock { host_ids: Vec<String>, locked: bool },
     RefreezeAllAlarms,
-    WakeHost { host_id: String },
-    PowerHost { host_id: String, kind: PowerKind },
-    SendMessage { target_host_id: Option<String>, text: String, timeout_s: Option<u32> },
+    WakeHosts { host_ids: Vec<String> },
+    PowerHosts { host_ids: Vec<String>, kind: PowerKind },
+    /// `host_ids: None`: every connected PC.
+    SendMessage { host_ids: Option<Vec<String>>, text: String, timeout_s: Option<u32> },
     /// `volumes`: `C:` and every extra internal volume (`true` = frozen).
     FreezeSetup { host_id: String, volumes: std::collections::BTreeMap<String, bool> },
     FreezeHost { host_id: String, enabled: bool, reboot: bool },
@@ -82,6 +83,7 @@ pub enum UiCommand {
     CheckUpdates,
     SetUpdateChannel { channel: elab_update::github::Channel },
     RestartForUpdate,
+    ReleaseNotesSeen,
     CancelUpdateJob,
     RemoteStart { host_id: String, control: bool, max_fps: u8 },
     RemoteStop { host_id: String },
@@ -96,7 +98,6 @@ pub enum UiCommand {
     OpenLocalFolder { path: String },
     CollectFiles {
         from: String,
-        pattern: String,
         out_dir: Option<String>,
         by_student_folder: bool,
         save_warning: bool,
@@ -422,7 +423,6 @@ fn host_to_pc_entry(
         id: h.id.clone(),
         account: h.account_name.clone(),
         fg_app: h.fg_app.clone(),
-        app_hue: 235.0,
         os_label: format!("{} {}", h.os_version, h.os_edition).trim().to_owned(),
         status,
         freeze,
@@ -436,7 +436,6 @@ fn host_to_pc_entry(
         usb_blocked: h.usb_blocked,
         wan_blocked: h.internet_blocked,
         sites_blocked: h.sites_enabled,
-        usb_event: None,
         ram_label: if h.online {
             format!("{:.0}+{:.0} MB", h.service_ram_mb, h.helper_ram_mb)
         } else {
@@ -458,12 +457,18 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async move {
             let store = Arc::new(ServerStore::new(default_data_dir()));
-            let initial_hub = store.load_or_init("BT Lab 1").unwrap_or_else(|_| {
+            let mut initial_hub = store.load_or_init("BT Lab 1").unwrap_or_else(|_| {
                 // Never fall back to predictable static tokens if disk init fails (OWASP A02).
                 let fallback_admin = elab_server_core::rest::new_show_session_key_b64();
                 let fallback_mcp = elab_server_core::rest::new_show_session_key_b64();
                 ServerHub::new("BT Lab 1", fallback_admin, fallback_mcp)
             });
+            let news = crate::release_notes::unseen(&initial_hub.notes_seen_version);
+            if news.is_empty() {
+                initial_hub.notes_seen_version = env!("CARGO_PKG_VERSION").into();
+            } else {
+                handle.update(move |ui, _| ui.show_release_notes_after_update(news));
+            }
             let hub = Arc::new(Mutex::new(initial_hub));
             let mut initial_sessions = LiveSessions::default();
             initial_sessions.frame_capturer =
@@ -505,12 +510,13 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                 }
             };
 
-            // Dedicated ~30 Hz poller for open remote viewer windows; sleeps 250 ms when idle.
+            // Dedicated ~60 Hz poller for open remote viewer windows (a picture is handed over, not
+            // copied); sleeps 250 ms when idle.
             let remote_sessions_arc = sessions.clone();
             tokio::spawn(async move {
                 let mut open_hosts: Vec<String> = Vec::new();
                 loop {
-                    let sleep_ms = if open_hosts.is_empty() { 250 } else { 33 };
+                    let sleep_ms = if open_hosts.is_empty() { 250 } else { 16 };
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     let now = chrono::Utc::now().timestamp();
                     let active_hosts: Vec<String> = {
@@ -542,8 +548,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             let mut last_digest: Option<u64> = None;
-            let mut thumb_cache: std::collections::HashMap<String, (u64, Image)> =
-                std::collections::HashMap::new();
+            let mut thumbs = ThumbPictures::default();
             let mut seen_real_hosts = false;
             let mut synced_initial_online = false;
             let mut rss_tick: u8 = 0;
@@ -578,7 +583,10 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         sync_tray(&sessions, &mut tray_mode).await;
                         continue;
                     }
-                    _ = tick.tick() => {}
+                    _ = tick.tick() => {
+                        let hidden = !handle.is_visible() || handle.is_minimized() == Some(true);
+                        sessions.lock().await.set_grid_hidden(hidden);
+                    }
                     _ = updater_progress.tick(), if updater_busy => {
                         updater_busy = poll_updater(&handle).await;
                         continue;
@@ -703,15 +711,10 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
 
-                fn hash_bytes(bytes: &[u8]) -> u64 {
-                    let mut h = DefaultHasher::new();
-                    bytes.len().hash(&mut h);
-                    bytes.hash(&mut h);
-                    h.finish()
-                }
-
                 let now_unix = chrono::Utc::now().timestamp();
                 let mut hasher = DefaultHasher::new();
+                let collect_bytes =
+                    hub.lock().await.active_collect.as_ref().map(|j| j.bytes_by_pc()).unwrap_or_default();
                 let (update_view, mut remote_summaries, transfers, broadcast_source_host, broadcast_source_label, broadcast_frozen) = {
                     let s = sessions.lock().await;
                     let bcast_src = s.broadcast.as_ref().and_then(|b| b.source_host_id.clone());
@@ -737,6 +740,15 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         sends: s.send_job.as_ref().map(|j| j.rows()).unwrap_or_default(),
                         collect_id: s.collect_job_id.clone().unwrap_or_default(),
                         collects: s.collect_progress.rows(),
+                        send_bytes: s.send_job.as_ref().map(|j| j.bytes_by_pc()).unwrap_or_default(),
+                        collect_bytes,
+                        collected: s.collect_progress.stored_total(),
+                        // Keeps the shown speed current even while nothing moves.
+                        tick: if s.collect_progress.is_active() || s.send_job.as_ref().is_some_and(|j| j.is_active()) {
+                            now_unix
+                        } else {
+                            0
+                        },
                         collect_dir: match (&s.collect_dir, &s.collect_folder_name) {
                             (Some(d), Some(f)) if !s.collect_direct => d.join(f).to_string_lossy().into_owned(),
                             (Some(d), _) => d.to_string_lossy().into_owned(),
@@ -744,17 +756,11 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         },
                     };
                     transfers.hash(&mut hasher);
-                    // Order-independent XOR/sum over per-host thumbnail hashes.
-                    let mut thumb_fold: u64 = s.thumbs.len() as u64;
-                    for (hid, bytes) in &s.thumbs {
-                        let mut th = DefaultHasher::new();
-                        hid.hash(&mut th);
-                        hash_bytes(bytes).hash(&mut th);
-                        thumb_fold ^= th.finish();
-                    }
-                    thumb_fold.hash(&mut hasher);
                     (view, remotes, transfers, bcast_src, bcast_label, bcast_frozen)
                 };
+                let received = sessions.lock().await.thumbs.clone();
+                thumbs.update(&received, |jpeg| image_cache.load(jpeg));
+                thumbs.changes.hash(&mut hasher);
                 remote_summaries.sort_by(|a, b| a.host_id.cmp(&b.host_id));
                 for r in &remote_summaries {
                     r.host_id.hash(&mut hasher);
@@ -827,22 +833,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
                 if last_digest != Some(quick_digest) {
                     last_digest = Some(quick_digest);
-                    {
-                        let s = sessions.lock().await;
-                        thumb_cache.retain(|k, _| s.thumbs.contains_key(k));
-                        for (hid, bytes) in &s.thumbs {
-                            if bytes.is_empty() {
-                                thumb_cache.remove(hid);
-                                continue;
-                            }
-                            let h = hash_bytes(bytes);
-                            if thumb_cache.get(hid).is_some_and(|(old_h, _)| *old_h == h) {
-                                continue;
-                            }
-                            let img = image_cache.load(bytes.as_slice());
-                            thumb_cache.insert(hid.clone(), (h, img));
-                        }
-                    }
                     let update_summary: Option<UpdateJobSummary> = update_view.as_ref().map(|v| UpdateJobSummary {
                         version: v.version.clone(),
                         package_kb: v.package_bytes / 1024,
@@ -879,7 +869,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             .hosts
                             .values()
                             .map(|host| {
-                                let img = thumb_cache.get(&host.id).map(|(_, img)| img.clone());
+                                let img = thumbs.shown.get(&host.id).cloned();
                                 let u_st = update_view
                                     .as_ref()
                                     .and_then(|v| v.hosts.get(&host.id))
@@ -902,7 +892,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             h.mcp_screenshot_enabled,
                             h.broadcast_fps,
                             h.broadcast_mode,
-                            h.audit.clone(),
+                            h.audit.tail(UI_AUDIT_ENTRIES),
                         )
                     };
                     let first_real_sync = !seen_real_hosts && !pcs.is_empty();
@@ -996,6 +986,85 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
     LiveBridge { tx }
 }
 
+/// The pictures on the PC cards. The toolkit draws nothing while a picture is being decoded, so
+/// the old one stays until the new one is ready: otherwise every card would flash every 3 s.
+#[derive(Default)]
+struct ThumbPictures {
+    shown: std::collections::HashMap<String, Image>,
+    decoding: std::collections::HashMap<String, Image>,
+    received: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    /// Goes up whenever `shown` changes.
+    changes: u64,
+}
+
+impl ThumbPictures {
+    fn update(
+        &mut self,
+        received: &std::collections::HashMap<String, Arc<Vec<u8>>>,
+        load: impl Fn(&[u8]) -> Image,
+    ) {
+        let before = self.shown.len();
+        self.shown.retain(|id, _| received.contains_key(id));
+        self.decoding.retain(|id, _| received.contains_key(id));
+        self.received.retain(|id, _| received.contains_key(id));
+        self.changes += (before - self.shown.len()) as u64;
+        for (id, jpeg) in received {
+            if self.received.get(id).is_none_or(|known| !Arc::ptr_eq(known, jpeg)) {
+                self.received.insert(id.clone(), jpeg.clone());
+                self.decoding.insert(id.clone(), load(jpeg));
+            }
+        }
+        for (id, img) in self.decoding.extract_if(|_, img| img.size().is_some()) {
+            self.shown.insert(id, img);
+            self.changes += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod thumb_picture_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn a_card_keeps_its_picture_until_the_next_one_is_decoded() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        // One byte = a finished picture of that shade, anything else = never decodes.
+        let load = |b: &[u8]| match b {
+            [shade] => {
+                let img = cache.rgba(4, 4, vec![*shade; 64]);
+                img.wait().unwrap();
+                img
+            }
+            _ => cache.load(b),
+        };
+        let mut t = ThumbPictures::default();
+        let mut got = HashMap::from([("PC-01".to_owned(), Arc::new(vec![1u8]))]);
+        t.update(&got, load);
+        let first = t.shown["PC-01"].id();
+        assert_eq!(t.changes, 1);
+        t.update(&got, load);
+        assert_eq!(t.changes, 1, "the same picture is not loaded twice");
+
+        got.insert("PC-01".into(), Arc::new(b"bozuk".to_vec()));
+        t.update(&got, load);
+        assert_eq!((t.shown["PC-01"].id(), t.changes), (first, 1));
+
+        got.insert("PC-01".into(), Arc::new(vec![2u8]));
+        t.update(&got, load);
+        assert_ne!(t.shown["PC-01"].id(), first);
+        assert_eq!(t.changes, 2);
+
+        t.update(&HashMap::new(), load);
+        assert!(t.shown.is_empty() && t.decoding.is_empty() && t.received.is_empty());
+        assert_eq!(t.changes, 3);
+    }
+}
+
+/// Audit entries handed to the window on every refresh (it shows the last 20).
+const UI_AUDIT_ENTRIES: usize = 50;
+
 fn persist_hub_and_audit(store: &ServerStore, hub: &ServerHub) {
     let _ = store.save_state(hub);
     if let Some(last) = hub.audit.recent(1).last() {
@@ -1013,6 +1082,27 @@ fn report_sites_push_failures(handle: &AppHandle<AppState>, failed: usize) {
     }
 }
 
+/// Records a command to some PCs (`None`: all) before it is sent, with those it cannot reach.
+async fn record_command(
+    store: &ServerStore,
+    hub: &mut ServerHub,
+    sessions: &Mutex<LiveSessions>,
+    action: &str,
+    host_ids: Option<&[String]>,
+    detail: &str,
+) {
+    let ids: Vec<String> = host_ids.map_or_else(|| hub.hosts.keys().cloned().collect(), <[String]>::to_vec);
+    let reach = sessions.lock().await.reach_note(&ids);
+    let result = match detail {
+        "" => reach,
+        d if reach == "ok" => d.to_owned(),
+        d => format!("{d}; {reach}"),
+    };
+    let targets = if host_ids.is_some() { ids } else { vec!["all".into()] };
+    hub.audit.record("app", action, targets, result);
+    persist_hub_and_audit(store, hub);
+}
+
 /// The PC's sender, without keeping the sessions lock: a `lock().await` inside an `if let` would
 /// hold it for the whole body, so one unresponsive PC would hold up all others.
 async fn sender_of(
@@ -1020,6 +1110,21 @@ async fn sender_of(
     host_id: &str,
 ) -> Option<elab_server_core::transport::ClientTx> {
     sessions.lock().await.senders.get(host_id).cloned()
+}
+
+/// Sends a command to these PCs (`None`: all connected ones); returns how many did not take it.
+async fn send_to_pcs(
+    sessions: &Mutex<LiveSessions>,
+    host_ids: Option<&[String]>,
+    action: impl Fn(&elab_server_core::transport::ClientTx) -> ClientAction,
+) -> usize {
+    let jobs: Vec<_> = {
+        let s = sessions.lock().await;
+        let wanted = s.senders.iter().filter(|(id, _)| host_ids.is_none_or(|ids| ids.contains(id)));
+        wanted.map(|(_, tx)| (tx.clone(), action(tx))).collect()
+    };
+    let connected = jobs.len();
+    connected - send_actions(jobs).await
 }
 
 async fn apply_ui_command(
@@ -1031,26 +1136,19 @@ async fn apply_ui_command(
     cmd: UiCommand,
 ) {
     match cmd {
-        UiCommand::SetLock { host_id, locked } => {
+        UiCommand::SetLock { host_ids, locked } => {
             {
                 let mut h = hub.lock().await;
-                let _ = h.set_lock(
-                    "app",
-                    &TargetSelector { ids: vec![host_id.clone()], ..Default::default() },
-                    locked,
-                    false,
-                );
-                persist_hub_and_audit(store, &h);
+                for id in &host_ids {
+                    if let Some(host) = h.hosts.get_mut(id).filter(|x| x.online) {
+                        host.locked = locked;
+                    }
+                }
+                let action = if locked { "lock" } else { "unlock" };
+                record_command(store, &mut h, sessions, action, Some(&host_ids), "").await;
             }
-            let tx = sender_of(sessions, &host_id).await;
-            if let Some(tx) = tx {
-                let act = if locked {
-                    ClientAction::Lock { text: None }
-                } else {
-                    ClientAction::Unlock
-                };
-                let _ = tx.send_action(act).await;
-            }
+            let act = if locked { ClientAction::Lock { text: None } } else { ClientAction::Unlock };
+            send_to_pcs(sessions, Some(&host_ids), |_| act.clone()).await;
         }
         UiCommand::RefreezeAllAlarms => {
             let alarm_ids: Vec<String> = {
@@ -1072,79 +1170,65 @@ async fn apply_ui_command(
                 ids.sort();
                 ids.dedup();
                 if !ids.is_empty() {
-                    h.audit.record("app", "freeze.refreeze", ids.clone(), "ok");
+                    let reach = sessions.lock().await.reach_note(&ids);
+                    h.audit.record("app", "freeze.refreeze", ids.clone(), reach);
                     persist_hub_and_audit(store, &h);
                 }
                 ids
             };
-            let senders: Vec<_> = {
-                let s = sessions.lock().await;
-                alarm_ids.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
-            };
-            for tx in senders {
-                let _ = tx.send_action(ClientAction::FreezeSet { enabled: true, reboot: true }).await;
-            }
+            let refreeze = ClientAction::FreezeSet { enabled: true, reboot: true };
+            send_to_pcs(sessions, Some(&alarm_ids), |_| refreeze.clone()).await;
         }
-        UiCommand::WakeHost { host_id } => {
-            let target = {
+        UiCommand::WakeHosts { host_ids } => {
+            let (mut targets, mut unknown) = (Vec::new(), Vec::new());
+            {
                 let mut h = hub.lock().await;
-                let target = h.hosts.get(&host_id).map(|x| {
-                    (x.mac.clone(), x.ip.parse::<std::net::Ipv4Addr>().ok())
-                });
-                h.audit.record("app", "wake", vec![host_id.clone()], "ok");
+                for id in &host_ids {
+                    match h.hosts.get(id).and_then(|x| x.wol_target()) {
+                        Some(target) => targets.push(target),
+                        None => unknown.push(id.clone()),
+                    }
+                }
+                let result = elab_server_core::wol::wake_note(unknown.len(), host_ids.len());
+                h.audit.record("app", "wake", host_ids, result);
                 persist_hub_and_audit(store, &h);
-                target
-            };
-            if let Some((mac, peer_ip)) = target.filter(|(m, _)| !m.is_empty()) {
-                let _ = send_wol_packet(&mac, peer_ip).await;
             }
+            let known = targets.len();
+            let unsent = known - wake_all(targets).await;
+            let problem = if !unknown.is_empty() {
+                let names = unknown.join(", ");
+                format!("Uyandırılamadı, MAC adresi bilinmiyor: {names} (bir kez açılıp bağlanınca öğrenilir).")
+            } else if unsent > 0 {
+                format!("{unsent} PC'ye uyandırma paketi gönderilemedi (ağ hatası).")
+            } else {
+                return;
+            };
+            handle.update(move |ui, _| ui.status_banner = Some(problem));
         }
-        UiCommand::PowerHost { host_id, kind } => {
+        UiCommand::PowerHosts { host_ids, kind } => {
             {
                 let mut h = hub.lock().await;
                 let act = match kind {
                     PowerKind::Reboot => "reboot",
                     PowerKind::Shutdown => "shutdown",
                 };
-                h.audit.record("app", act, vec![host_id.clone()], "ok");
-                persist_hub_and_audit(store, &h);
+                record_command(store, &mut h, sessions, act, Some(&host_ids), "").await;
             }
-            let tx = sender_of(sessions, &host_id).await;
-            if let Some(tx) = tx {
-                let _ = tx.send_action(ClientAction::Power { kind }).await;
-            }
+            send_to_pcs(sessions, Some(&host_ids), |_| ClientAction::Power { kind }).await;
         }
-        UiCommand::SendMessage { target_host_id, text, timeout_s } => {
+        UiCommand::SendMessage { host_ids, text, timeout_s } => {
             {
                 let mut h = hub.lock().await;
-                let targets = target_host_id
-                    .clone()
-                    .map(|id| vec![id])
-                    .unwrap_or_else(|| vec!["all".into()]);
-                h.audit.record("app", "message", targets, "ok");
-                persist_hub_and_audit(store, &h);
+                record_command(store, &mut h, sessions, "message", host_ids.as_deref(), "").await;
             }
-            let senders: Vec<_> = {
-                let s = sessions.lock().await;
-                match &target_host_id {
-                    Some(id) => s.senders.get(id).cloned().into_iter().collect(),
-                    None => s.senders.values().cloned().collect(),
-                }
-            };
-            for tx in senders {
-                let _ = tx
-                    .send_action(ClientAction::Message {
-                        text: text.clone(),
-                        timeout_s,
-                    })
-                    .await;
-            }
+            let message = ClientAction::Message { text, timeout_s };
+            send_to_pcs(sessions, host_ids.as_deref(), |_| message.clone()).await;
         }
         UiCommand::FreezeSetup { host_id, volumes } => {
             {
                 let mut h = hub.lock().await;
-                h.audit.record("app", "freeze_setup", vec![host_id.clone()], crate::model::describe_volumes(&volumes));
-                persist_hub_and_audit(store, &h);
+                let detail = crate::model::describe_volumes(&volumes);
+                record_command(store, &mut h, sessions, "freeze_setup", Some(std::slice::from_ref(&host_id)), &detail).await;
             }
             let tx = sender_of(sessions, &host_id).await;
             if let Some(tx) = tx {
@@ -1160,8 +1244,8 @@ async fn apply_ui_command(
             {
                 let mut h = hub.lock().await;
                 let act = if enabled { "freeze_on" } else { "freeze_off" };
-                h.audit.record("app", act, vec![host_id.clone()], if reboot { "reboot" } else { "next-boot" });
-                persist_hub_and_audit(store, &h);
+                let when = if reboot { "reboot" } else { "next-boot" };
+                record_command(store, &mut h, sessions, act, Some(std::slice::from_ref(&host_id)), when).await;
             }
             let tx = sender_of(sessions, &host_id).await;
             if let Some(tx) = tx {
@@ -1171,8 +1255,7 @@ async fn apply_ui_command(
         UiCommand::FolderClear { host_id } => {
             {
                 let mut h = hub.lock().await;
-                h.audit.record("app", "folder_clear", vec![host_id.clone()], "ok");
-                persist_hub_and_audit(store, &h);
+                record_command(store, &mut h, sessions, "folder_clear", Some(std::slice::from_ref(&host_id)), "").await;
             }
             let tx = sender_of(sessions, &host_id).await;
             if let Some(tx) = tx {
@@ -1233,13 +1316,10 @@ async fn apply_ui_command(
                 for host in h.hosts.values_mut() {
                     host.usb_blocked = blocked;
                 }
-                h.audit.record("app", if blocked { "usb_block" } else { "usb_unblock" }, vec!["all".into()], "ok");
-                persist_hub_and_audit(store, &h);
+                let action = if blocked { "usb_block" } else { "usb_unblock" };
+                record_command(store, &mut h, sessions, action, None, "").await;
             }
-            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
-            for tx in all_tx {
-                let _ = tx.send_action(ClientAction::UsbSet { blocked }).await;
-            }
+            send_to_pcs(sessions, None, |_| ClientAction::UsbSet { blocked }).await;
         }
         UiCommand::SetGlobalWan { blocked } => {
             {
@@ -1247,24 +1327,15 @@ async fn apply_ui_command(
                 for host in h.hosts.values_mut() {
                     host.internet_blocked = blocked;
                 }
-                h.audit.record("app", if blocked { "internet_off" } else { "internet_on" }, vec!["all".into()], "ok");
-                persist_hub_and_audit(store, &h);
+                let action = if blocked { "internet_off" } else { "internet_on" };
+                record_command(store, &mut h, sessions, action, None, "").await;
             }
-            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
-            for tx in all_tx {
-                let teacher_ip = if blocked && !tx.server_local_ip.is_empty() {
-                    tx.server_local_ip.clone()
-                } else {
-                    String::new()
-                };
-                let _ = tx
-                    .send_action(ClientAction::InternetSet {
-                        blocked,
-                        teacher_ip,
-                        proxy_addr: None,
-                    })
-                    .await;
-            }
+            send_to_pcs(sessions, None, |tx| ClientAction::InternetSet {
+                blocked,
+                teacher_ip: if blocked { tx.server_local_ip.clone() } else { String::new() },
+                proxy_addr: None,
+            })
+            .await;
         }
         UiCommand::SetGlobalSites { enabled } => {
             let (ver, domains) = {
@@ -1272,22 +1343,12 @@ async fn apply_ui_command(
                 for host in h.hosts.values_mut() {
                     host.sites_enabled = enabled;
                 }
-                h.audit.record("app", if enabled { "sites_on" } else { "sites_off" }, vec!["all".into()], "ok");
-                persist_hub_and_audit(store, &h);
+                let action = if enabled { "sites_on" } else { "sites_off" };
+                record_command(store, &mut h, sessions, action, None, "").await;
                 (h.sites_version, h.blocked_sites.clone())
             };
-            let all_tx: Vec<_> = sessions.lock().await.senders.values().cloned().collect();
-            let mut failed = 0usize;
-            for tx in all_tx {
-                let sent = tx
-                    .send_action(ClientAction::SitesSet {
-                        enabled,
-                        version: ver,
-                        domains: domains.clone(),
-                    })
-                    .await;
-                failed += usize::from(sent.is_err());
-            }
+            let set = ClientAction::SitesSet { enabled, version: ver, domains };
+            let failed = send_to_pcs(sessions, None, |_| set.clone()).await;
             report_sites_push_failures(handle, failed);
         }
         UiCommand::ReplaceSites { domains } => {
@@ -1370,7 +1431,8 @@ async fn apply_ui_command(
                         let sess_ref = sessions.clone();
                         let src_key = src_id.clone();
                         let cap: elab_server_core::broadcast::FrameCapturer =
-                            Arc::new(move |out: &mut elab_server_core::broadcast::CapturedFrame| {
+                            Arc::new(move |out: Option<&mut elab_server_core::broadcast::CapturedFrame>| {
+                                let Some(out) = out else { return true };
                                 let Ok(s) = sess_ref.try_lock() else {
                                     return false;
                                 };
@@ -1385,6 +1447,10 @@ async fn apply_ui_command(
                                 if ew < 64 || eh < 64 || fb.len() != sw * sh * 4 {
                                     return false;
                                 }
+                                if r.frame_gen != 0 && out.stamp == r.frame_gen {
+                                    return true;
+                                }
+                                out.stamp = r.frame_gen;
                                 let needed = ew * eh * 4;
                                 if out.bgra.len() != needed {
                                     out.bgra.resize(needed, 0);
@@ -1502,9 +1568,7 @@ async fn apply_ui_command(
                     ));
                 });
             }
-            for tx in target_tx {
-                let _ = tx.send_control(frame.clone()).await;
-            }
+            elab_server_core::transport::send_frame_to(target_tx, &frame).await;
             if let Some(old_src) = stopped_src {
                 remote_stop(hub, sessions, Some(store.as_ref()), &old_src, "app").await;
                 crate::remote_viewer::close_viewer(&old_src);
@@ -1657,6 +1721,11 @@ async fn apply_ui_command(
             }
             broadcast_client_config(hub, sessions).await;
         }
+        UiCommand::ReleaseNotesSeen => {
+            let mut h = hub.lock().await;
+            h.notes_seen_version = env!("CARGO_PKG_VERSION").into();
+            let _ = store.save_state(&h); // Not saved: the notes open once more.
+        }
         UiCommand::SetEmergencyPassword { password } => {
             let shared = elab_server_core::rest::SharedHub::live(
                 hub.clone(),
@@ -1769,14 +1838,7 @@ async fn apply_ui_command(
                 }
             };
             if let Some(senders) = stop_bcast_senders {
-                let stop_frame = Frame {
-                    kind: FrameKind::ShowStop,
-                    header_json: "{}".into(),
-                    payload: Vec::new(),
-                };
-                for tx in senders {
-                    let _ = tx.send_control(stop_frame.clone()).await;
-                }
+                elab_server_core::transport::send_show_stop(senders).await;
                 handle.update(|ui, _| {
                     ui.broadcast_active = false;
                     ui.broadcast_source_host = None;
@@ -1841,12 +1903,11 @@ async fn run_file_command(handle: AppHandle<AppState>, shared: elab_server_core:
             let result = rest::fetch_from_pc(&shared, host_id, source_dir, names, out_dir).await;
             handle.update(move |ui, _| ui.transfer_dispatched(result.map(|()| Vec::new())));
         }
-        UiCommand::CollectFiles { from, pattern, out_dir, by_student_folder, save_warning, lock_after, target_host_ids } => {
+        UiCommand::CollectFiles { from, out_dir, by_student_folder, save_warning, lock_after, target_host_ids } => {
             let selector = TargetSelector { ids: target_host_ids, ..Default::default() };
             let result = rest::collect_files_from_ui(
                 &shared,
                 from,
-                pattern,
                 out_dir,
                 by_student_folder,
                 save_warning,

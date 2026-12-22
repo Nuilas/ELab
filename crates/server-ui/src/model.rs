@@ -149,7 +149,6 @@ pub struct PcEntry {
     pub id: String,
     pub account: String,
     pub fg_app: String,
-    pub app_hue: f32,
     pub os_label: String,
     pub status: PcStatus,
     pub freeze: FreezeStatus,
@@ -159,7 +158,6 @@ pub struct PcEntry {
     pub usb_blocked: bool,
     pub wan_blocked: bool,
     pub sites_blocked: bool,
-    pub usb_event: Option<String>,
     pub ram_label: String,
     pub thumb: Option<rune::Image>,
     pub update_status: Option<HostUpdateStatus>,
@@ -263,6 +261,7 @@ pub struct AppState {
     /// Anchor of the three-option broadcast menu under the ribbon button.
     pub broadcast_menu: Option<[f32; 2]>,
     pub source_picker: Option<SourcePicker>,
+    pub release_notes: Option<crate::release_notes::ReleaseNotes>,
     pub monitor_layout: MonitorLayout,
     pub grid_cols: usize,
     pub filter: FilterKind,
@@ -328,6 +327,7 @@ impl AppState {
             context_menu: None,
             broadcast_menu: None,
             source_picker: None,
+            release_notes: None,
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
@@ -375,31 +375,30 @@ impl AppState {
     #[cfg(test)]
     pub fn sample_lab() -> Self {
         let apps = [
-            ("Microsoft Word", 250.0),
-            ("Microsoft Excel", 150.0),
-            ("Google Chrome", 65.0),
-            ("Microsoft Word", 250.0),
-            ("Scratch", 45.0),
-            ("Microsoft Excel", 150.0),
-            ("Microsoft Word", 250.0),
-            ("Paint", 300.0),
-            ("Masaüstü", 220.0),
-            ("Visual Studio Code", 235.0),
-            ("Microsoft Excel", 150.0),
-            ("Google Chrome", 65.0),
-            ("Microsoft Word", 250.0),
-            ("Microsoft Excel", 150.0),
-            ("Microsoft Word", 250.0),
+            "Microsoft Word",
+            "Microsoft Excel",
+            "Google Chrome",
+            "Microsoft Word",
+            "Scratch",
+            "Microsoft Excel",
+            "Microsoft Word",
+            "Paint",
+            "Masaüstü",
+            "Visual Studio Code",
+            "Microsoft Excel",
+            "Google Chrome",
+            "Microsoft Word",
+            "Microsoft Excel",
+            "Microsoft Word",
         ];
 
         let mut pcs = Vec::with_capacity(15);
-        for (i, (app_name, hue)) in apps.iter().enumerate() {
+        for (i, app_name) in apps.into_iter().enumerate() {
             let n = i + 1;
             pcs.push(PcEntry {
                 id: format!("PC-{n:02}"),
                 account: format!("LAB5-OGRENCI{n:02}"),
-                fg_app: (*app_name).into(),
-                app_hue: *hue,
+                fg_app: app_name.into(),
                 os_label: if n == 12 {
                     "Win 10 Education 22H2".into()
                 } else if n == 15 {
@@ -432,7 +431,6 @@ impl AppState {
                 usb_blocked: true,
                 wan_blocked: false,
                 sites_blocked: true,
-                usb_event: if n == 11 { Some("USB takıldı (engellendi) 10:42".into()) } else { None },
                 ram_label: if n == 9 { "—".into() } else { "6+12 MB".into() },
                 thumb: None,
                 update_status: None,
@@ -462,6 +460,7 @@ impl AppState {
             context_menu: None,
             broadcast_menu: None,
             source_picker: None,
+            release_notes: None,
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
@@ -669,9 +668,7 @@ impl AppState {
             return;
         }
         if let Some(b) = &self.bridge {
-            for id in &changed {
-                b.send(UiCommand::SetLock { host_id: id.clone(), locked: lock_action });
-            }
+            b.send(UiCommand::SetLock { host_ids: changed.clone(), locked: lock_action });
         }
         let act = if lock_action { "lock" } else { "unlock" };
         let msg = if changed.len() == 1 {
@@ -779,9 +776,7 @@ impl AppState {
             return;
         }
         if let Some(b) = &self.bridge {
-            for id in &woken {
-                b.send(UiCommand::WakeHost { host_id: id.clone() });
-            }
+            b.send(UiCommand::WakeHosts { host_ids: woken.clone() });
             self.status_banner = Some(if woken.len() == 1 {
                 format!("{} için Wake-on-LAN paketi gönderildi.", woken[0])
             } else {
@@ -889,7 +884,7 @@ impl AppState {
         if all {
             if let Some(b) = &self.bridge {
                 b.send(UiCommand::SendMessage {
-                    target_host_id: None,
+                    host_ids: None,
                     text: msg.clone(),
                     timeout_s: Some(30),
                 });
@@ -903,13 +898,11 @@ impl AppState {
                 return;
             }
             if let Some(b) = &self.bridge {
-                for id in &targets {
-                    b.send(UiCommand::SendMessage {
-                        target_host_id: Some(id.clone()),
-                        text: msg.clone(),
-                        timeout_s: Some(30),
-                    });
-                }
+                b.send(UiCommand::SendMessage {
+                    host_ids: Some(targets.clone()),
+                    text: msg.clone(),
+                    timeout_s: Some(30),
+                });
             }
             let label = if targets.len() == 1 {
                 targets[0].clone()
@@ -929,9 +922,7 @@ impl AppState {
             return;
         }
         if let Some(b) = &self.bridge {
-            for id in &targets {
-                b.send(UiCommand::PowerHost { host_id: id.clone(), kind });
-            }
+            b.send(UiCommand::PowerHosts { host_ids: targets.clone(), kind });
         }
         let (act, tr) = match kind {
             PowerKind::Reboot => ("reboot", "yeniden başlatılıyor"),

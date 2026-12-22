@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::files::{ZONE_IDENTIFIER_ADS_CONTENT, zone_identifier_ads_path};
 use crate::hub::{AlertKind, AlertRecord, HostRecord, ServerHub};
 use crate::store::ServerStore;
-use crate::wol::{build_magic_packet, parse_mac};
+use crate::wol::{WolTarget, build_magic_packet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnrollClientStep1 {
@@ -83,6 +83,9 @@ const ENROLL_FAIL_PENALTY: Duration = Duration::from_secs(1);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for simultaneous TCP connections (lab size is ~40 PCs).
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Upper bound per address: a session, its successor after a lost connection and an enrollment. A
+/// single PC could otherwise take every connection and lock the others out (OWASP A04).
+const MAX_CONNECTIONS_PER_PEER: usize = 16;
 /// Upper bound for in-memory collected file retention when no `collect_dir` is configured (OWASP A04).
 pub const MAX_IN_MEMORY_COLLECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COLLECT_SAVED_RECORDS: usize = 10_000;
@@ -124,7 +127,8 @@ pub struct ActiveBroadcast {
 #[derive(Default)]
 pub struct LiveSessions {
     pub senders: HashMap<String, ClientTx>,
-    pub thumbs: HashMap<String, Vec<u8>>,
+    /// Shared, so that looking for new ones costs a pointer comparison.
+    pub thumbs: HashMap<String, Arc<Vec<u8>>>,
     pub collected_files: HashMap<(String, String), Vec<u8>>,
     pub collect_total_bytes: usize,
     pub collect_dir: Option<std::path::PathBuf>,
@@ -140,8 +144,14 @@ pub struct LiveSessions {
     pub send_job: Option<crate::files::SendJob>,
     /// Open `FxList`/`FxOp` requests: `request_id -> (PC, waiter)`.
     pub fx_waiters: HashMap<String, (String, tokio::sync::oneshot::Sender<FxListingHeader>)>,
+    /// Commands timed by `elabctl bench`.
+    pub probes: crate::bench::Probes,
     /// When looking around on a PC was last audited.
     pub browse_audited: HashMap<String, std::time::Instant>,
+    /// The window with the PC cards is minimized or in the tray ([`Self::set_grid_hidden`]).
+    grid_hidden: bool,
+    /// Refused PCs and when that was last audited ([`Self::refusal_audit_due`]).
+    refusals_audited: HashMap<String, std::time::Instant>,
     /// Open client update job (runtime only; the package is not persisted).
     pub client_update: Option<crate::update_job::ClientUpdateJob>,
     /// Signed client package bundled with this ELab version; older PCs get it on connect.
@@ -162,15 +172,40 @@ pub struct LiveSessions {
 }
 
 impl LiveSessions {
-    /// Starts a new Phase 4 collect job, resetting previous in-memory buffers so memory never grows
-    /// unbounded across jobs (OWASP A04) and setting the verified destination directory.
-    pub fn begin_collect_job(&mut self, job_id: String, collect_dir: Option<std::path::PathBuf>) {
-        self.begin_collect_job_with_naming(job_id, collect_dir, CollectNaming::ByPc);
+    /// While nobody sees the PC cards, the PCs send their screen every 15 s instead of every 3 s.
+    pub fn set_grid_hidden(&mut self, hidden: bool) {
+        if self.grid_hidden != hidden {
+            self.grid_hidden = hidden;
+            for tx in self.senders.values() {
+                tx.offer_thumb_pace(!hidden);
+            }
+        }
     }
 
-    /// Starts a new Phase 4 collect job with an explicit naming policy (`ByPc` or `ByStudentFolder`)
-    /// and a human-readable timestamped run folder name (e.g. `2026-12-18_11-45-00`).
-    pub fn begin_collect_job_with_naming(
+    /// Audit text of a command that is about to be sent: it must not claim more than is known now.
+    pub fn reach_note(&self, targets: &[String]) -> String {
+        match targets.iter().filter(|id| !self.senders.contains_key(*id)).count() {
+            0 => "ok".to_owned(),
+            away => format!("{away}/{} bilgisayar çevrimdışı", targets.len()),
+        }
+    }
+
+    /// Whether this refusal goes to the audit log: once per PC and ten minutes. A refused PC tries
+    /// again every few seconds and would push the real history out of the bounded log (OWASP A09).
+    fn refusal_audit_due(&mut self, key: &str) -> bool {
+        const EVERY: Duration = Duration::from_secs(600);
+        self.refusals_audited.retain(|_, at| at.elapsed() < EVERY);
+        if self.refusals_audited.contains_key(key) {
+            return false;
+        }
+        self.refusals_audited.insert(key.to_owned(), std::time::Instant::now());
+        true
+    }
+
+    /// Starts a new Phase 4 collect job into the verified `collect_dir`, in a run folder named after
+    /// the time (e.g. `2026-12-18_11-45-00`). Previous in-memory buffers are dropped so memory never
+    /// grows unbounded across jobs (OWASP A04).
+    pub fn begin_collect_job(
         &mut self,
         job_id: String,
         collect_dir: Option<std::path::PathBuf>,
@@ -203,13 +238,14 @@ impl LiveSessions {
     }
 
     /// The connection of this PC is gone: nothing it was doing will be answered.
-    fn fail_file_work(&mut self, host_id: &str) {
+    pub(crate) fn fail_file_work(&mut self, host_id: &str) {
         const LOST: &str = "bağlantı koptu";
         if let Some(job) = &mut self.send_job {
             job.stop_pc(host_id, LOST);
         }
         self.collect_progress.stop_pc(host_id, LOST);
         self.fx_waiters.retain(|_, (pc, _)| pc != host_id);
+        self.probes.drop_pc(host_id);
     }
 
     /// Consumes the tracked short action name for `(host_id, request_id)` on the active session.
@@ -227,12 +263,10 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::Unlock => "unlock",
         ClientAction::Message { .. } => "message",
         ClientAction::Screenshot => "screenshot",
-        ClientAction::Stream { .. } => "stream",
         ClientAction::Power { kind } => match kind {
             PowerKind::Shutdown => "shutdown",
             PowerKind::Reboot => "reboot",
         },
-        ClientAction::WolRelay { .. } => "wol_relay",
         ClientAction::FreezeSetup { .. } => "freeze_setup",
         ClientAction::FreezeSet { enabled: true, .. } => "freeze_on",
         ClientAction::FreezeSet { enabled: false, .. } => "freeze_off",
@@ -354,7 +388,7 @@ pub fn start_live_broadcast_with_source(
         .as_ref()
         .and_then(|cap| {
             let mut probe = crate::broadcast::CapturedFrame::default();
-            cap(&mut probe).then_some((probe.width.clamp(320, 3840), probe.height.clamp(240, 2160)))
+            cap(Some(&mut probe)).then_some((probe.width.clamp(320, 3840), probe.height.clamp(240, 2160)))
         })
         .unwrap_or((1920, 1080));
 
@@ -439,12 +473,34 @@ pub fn show_dropouts(sessions: &LiveSessions, receiving: &[String]) -> Vec<Clien
     sessions.senders.iter().filter(|(id, _)| !receiving.contains(id)).map(|(_, tx)| tx.clone()).collect()
 }
 
+/// Runs all sends at the same time: a PC that does not take its frame in time
+/// ([`CONTROL_QUEUE_WAIT`]) must not hold up the others. Returns how many worked.
+async fn send_together<F>(sends: impl Iterator<Item = F>) -> usize
+where
+    F: Future<Output = bool> + Send + 'static,
+{
+    let running: tokio::task::JoinSet<bool> = sends.collect();
+    running.join_all().await.into_iter().filter(|ok| *ok).count()
+}
+
+/// Sends each PC its command; returns how many took it.
+pub async fn send_actions(jobs: Vec<(ClientTx, ClientAction)>) -> usize {
+    send_together(jobs.into_iter().map(|(tx, action)| async move { tx.send_action(action).await.is_ok() })).await
+}
+
+/// Sends the same frame to many PCs; returns how many took it.
+pub async fn send_frame_to(targets: Vec<ClientTx>, frame: &Frame) -> usize {
+    send_together(targets.into_iter().map(|tx| {
+        let frame = frame.clone();
+        async move { tx.send_control(frame).await.is_ok() }
+    }))
+    .await
+}
+
 /// Ends the broadcast window on the given PCs.
 pub async fn send_show_stop(targets: Vec<ClientTx>) {
     let frame = Frame { kind: FrameKind::ShowStop, header_json: "{}".into(), payload: Vec::new() };
-    for tx in targets {
-        let _ = tx.send_control(frame.clone()).await;
-    }
+    send_frame_to(targets, &frame).await;
 }
 
 /// How far a changed blocked-sites list got.
@@ -473,12 +529,9 @@ pub async fn push_blocked_sites(hub: &Arc<Mutex<ServerHub>>, sessions: &Arc<Mute
             })
             .collect()
     };
-    for (tx, action) in pairs {
-        match tx.send_action(action).await {
-            Ok(_) => push.dispatched += 1,
-            Err(_) => push.failed += 1,
-        }
-    }
+    let connected = pairs.len();
+    push.dispatched = send_actions(pairs).await;
+    push.failed = connected - push.dispatched;
     push
 }
 
@@ -623,6 +676,13 @@ impl ClientTx {
         }
     }
 
+    /// Never waits: a PC whose queue is full merely keeps its pace.
+    fn offer_thumb_pace(&self, watched: bool) {
+        if let Ok(header_json) = serde_json::to_string(&elab_proto::messages::ThumbPaceMsg { watched }) {
+            let _ = self.control.try_send(Frame { kind: FrameKind::Thumb, header_json, payload: Vec::new() });
+        }
+    }
+
     /// Queues a control frame. A PC that stopped reading fills its queue; waiting for it would hold
     /// up the commands for every other PC, so its connection is closed instead (it reconnects).
     pub async fn send_control(&self, frame: Frame) -> Result<(), String> {
@@ -670,7 +730,8 @@ impl ClientTx {
         Some(action)
     }
 
-    pub fn pending_action_count(&self) -> usize {
+    #[cfg(test)]
+    fn pending_action_count(&self) -> usize {
         self.pending_actions.lock().map_or(0, |q| q.len())
     }
 
@@ -769,9 +830,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// to bind directly to the lab NIC's local IPv4 and transmits to both the directed `/24` subnet
 /// broadcast and `255.255.255.255` in 2 bursts (prevents multi-NIC Windows from sending WoL out
 /// the wrong virtual/Wi-Fi adapter).
-pub async fn send_wol_packet(mac_str: &str, peer_ip: Option<Ipv4Addr>) -> std::io::Result<()> {
-    let mac = parse_mac(mac_str)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+pub async fn send_wol_packet((mac, peer_ip): WolTarget) -> std::io::Result<()> {
     let pkt = build_magic_packet(mac);
 
     let mut bind_ips: Vec<Ipv4Addr> = Vec::new();
@@ -831,6 +890,11 @@ pub async fn send_wol_packet(mac_str: &str, peer_ip: Option<Ipv4Addr>) -> std::i
     } else {
         Err(last_err.unwrap_or_else(|| std::io::Error::other("WoL paketi gönderilemedi")))
     }
+}
+
+/// Wakes many PCs at once (each packet is repeated after a pause); returns how many were sent.
+pub async fn wake_all(targets: Vec<WolTarget>) -> usize {
+    send_together(targets.into_iter().map(|t| async move { send_wol_packet(t).await.is_ok() })).await
 }
 
 /// On (re)connect of a PC targeted by the open update job: sends the package if it is still on
@@ -1205,8 +1269,9 @@ async fn upload_to_pc(tx: &ClientTx, put: &Frame, files: &[(String, Vec<u8>)], q
     true
 }
 
-/// Handles a single TLS 1.3 connection (works on both live `TcpStream` and in-memory `DuplexStream`).
-pub async fn handle_tls_connection<IO>(
+/// [`handle_tls_connection_with_addrs`] for an in-memory `DuplexStream` (no addresses).
+#[cfg(test)]
+async fn handle_tls_connection<IO>(
     stream: IO,
     acceptor: TlsAcceptor,
     server_cert_der: Arc<Vec<u8>>,
@@ -1232,6 +1297,7 @@ where
     .await
 }
 
+/// Handles a single TLS 1.3 connection: enrollment or a session, chosen by ALPN.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_tls_connection_with_addrs<IO>(
     stream: IO,
@@ -1439,11 +1505,16 @@ where
         match h.certs.lookup(&client_cert_sha256).map(str::to_owned) {
             Some(id) => id,
             None => {
-                h.audit.record("mtls", "mtls.rejected_unknown_or_revoked_cert", vec![], &client_cert_sha256[..16]);
-                if let Some(st) = &store
-                    && let Some(last) = h.audit.recent(1).last()
-                {
-                    let _ = st.append_audit(last);
+                if sessions.lock().await.refusal_audit_due(&client_cert_sha256) {
+                    let entry = h.audit.record(
+                        "mtls",
+                        "mtls.rejected_unknown_or_revoked_cert",
+                        vec![],
+                        &client_cert_sha256[..16],
+                    );
+                    if let Some(st) = &store {
+                        let _ = st.append_audit(&entry);
+                    }
                 }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -1466,16 +1537,9 @@ where
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if hello.protocol_version != elab_proto::PROTOCOL_VERSION {
         let mut h = hub.lock().await;
-        h.audit.record(
-            &host_id,
-            "mtls.protocol_mismatch",
-            vec![host_id.clone()],
-            format!("client={} server={}", hello.protocol_version, elab_proto::PROTOCOL_VERSION),
-        );
-        if let Some(st) = &store
-            && let Some(last) = h.audit.recent(1).last()
-        {
-            let _ = st.append_audit(last);
+        if sessions.lock().await.refusal_audit_due(&client_cert_sha256) {
+            let versions = format!("client={} server={}", hello.protocol_version, elab_proto::PROTOCOL_VERSION);
+            audit_and_persist(&mut h, store.as_deref(), &host_id, "mtls.protocol_mismatch", &host_id, &versions);
         }
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "protokol sürümü uyuşmuyor"));
     }
@@ -1546,6 +1610,9 @@ where
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
             let _ = prev.shutdown.send(true);
             s.fail_file_work(&host_id);
+        }
+        if s.grid_hidden {
+            tx.offer_thumb_pace(false);
         }
         // Keep active broadcast's unicast peer list in sync when students connect/reconnect.
         if let Some(active) = s.broadcast.as_ref()
@@ -1756,6 +1823,9 @@ where
                             .as_mut()
                             .is_some_and(|j| j.on_result(&host_id, &r.request_id, r.ok, &clean_msg, now));
                         let action = s.take_pending_action(&host_id, &r.request_id);
+                        if action.is_some() {
+                            s.probes.answer(&host_id, &r.request_id, r.ok, &clean_msg);
+                        }
                         match action {
                             Some("fx_put") => {
                                 if let Some(job) = s.send_job.as_mut().filter(|j| j.job_id == r.request_id) {
@@ -1790,6 +1860,12 @@ where
                             && let Some(job) = h.active_collect.as_mut().filter(|j| j.job_id == r.request_id)
                         {
                             job.finish_pc(&host_id);
+                            if job.lock_after
+                                && r.ok
+                                && let Some(host) = h.hosts.get_mut(&host_id)
+                            {
+                                host.locked = true;
+                            }
                         }
                         h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &clean_msg, now);
                         // The client lifted its restrictions: otherwise the next `Hello` would answer
@@ -1821,7 +1897,12 @@ where
                 const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
                 if frame.payload.len() <= MAX_THUMB_BYTES {
                     let mut s = sessions.lock().await;
-                    s.thumbs.insert(host_id.clone(), frame.payload);
+                    if frame.payload.is_empty() {
+                        s.thumbs.remove(&host_id); // Nobody is logged on any more.
+                    } else {
+                        s.probes.picture(&host_id);
+                        s.thumbs.insert(host_id.clone(), Arc::new(frame.payload));
+                    }
                 }
             }
             FrameKind::FreezeState => {
@@ -1879,21 +1960,6 @@ where
                                 sticky: false,
                             });
                             audit_and_persist(&mut h, audit_store, &host_id, "restrict.internet_tamper", &host_id, "geri uygulandı");
-                        }
-                        RestrictEventMsg::UsbBlockedAttach { device_kind, vendor_model } => {
-                            let detail = format!(
-                                "{}: {}",
-                                sanitize_display_text(&device_kind, 32),
-                                sanitize_display_text(&vendor_model, 48)
-                            );
-                            audit_and_persist(
-                                &mut h,
-                                audit_store,
-                                &host_id,
-                                "restrict.usb_attach_blocked",
-                                &host_id,
-                                &detail,
-                            );
                         }
                     }
                 }
@@ -2118,6 +2184,8 @@ where
         let still_current = s.senders.get(&host_id).is_some_and(|t| t.generation == generation);
         if still_current {
             s.senders.remove(&host_id);
+            // Otherwise the card would show the screen from before a restart until someone logs on.
+            s.thumbs.remove(&host_id);
             s.fail_file_work(&host_id);
             if let Some(active) = s.broadcast.as_ref()
                 && let Some(sender) = active.sender.as_ref()
@@ -2146,14 +2214,7 @@ where
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "broadcast.source_disconnected", &host_id, "stopped");
                 drop(s);
                 drop(h);
-                let stop_frame = Frame {
-                    kind: FrameKind::ShowStop,
-                    header_json: "{}".into(),
-                    payload: Vec::new(),
-                };
-                for tx in stop_broadcast_targets {
-                    let _ = tx.send_control(stop_frame.clone()).await;
-                }
+                send_show_stop(stop_broadcast_targets).await;
             }
         }
     }
@@ -2204,6 +2265,40 @@ pub async fn run_udp_discovery_responder(hub: Arc<Mutex<ServerHub>>, hostname: S
     }
 }
 
+/// Open connections per address.
+#[derive(Clone, Default)]
+struct PeerSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>);
+
+/// One open connection; dropping it frees its place.
+struct PeerSlot {
+    slots: PeerSlots,
+    ip: std::net::IpAddr,
+}
+
+impl PeerSlots {
+    fn take(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let mut open = self.0.lock().ok()?;
+        let count = open.entry(ip).or_default();
+        if *count >= MAX_CONNECTIONS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot { slots: self.clone(), ip })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let Ok(mut open) = self.slots.0.lock() else { return };
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// Runs the live TCP 7443 TLS 1.3 server listener (only called in real server runtime at school).
 pub async fn run_tls_server(
     ca: Arc<LabCa>,
@@ -2214,6 +2309,7 @@ pub async fn run_tls_server(
     store: Option<Arc<ServerStore>>,
 ) -> std::io::Result<()> {
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let peers = PeerSlots::default();
     let (tls_cfg, server_cert_der) = build_server_tls_config(&ca.cert_pem, server_cert_pem, server_key_pem)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let acceptor = TlsAcceptor::from(tls_cfg);
@@ -2225,10 +2321,9 @@ pub async fn run_tls_server(
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
-            drop(tcp); // over the connection cap: refuse immediately
-            continue;
-        };
+        // Over a cap: refuse immediately (dropping `tcp` closes it).
+        let Some(slot) = peers.take(peer.ip()) else { continue };
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else { continue };
         let _ = tcp.set_nodelay(true);
         let local_ip = tcp.local_addr().ok().map(|a| a.ip().to_string()).unwrap_or_default();
         let peer_v4 = match peer.ip() {
@@ -2243,7 +2338,7 @@ pub async fn run_tls_server(
         let s = sessions.clone();
         tokio::spawn(async move {
             let _ = handle_tls_connection_with_addrs(tcp, local_ip, peer_v4, acc, cd, ca_c, h, s, st).await;
-            drop(permit);
+            drop((permit, slot));
         });
     }
 }
@@ -2302,6 +2397,27 @@ mod tests {
     use rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
+    #[test]
+    fn one_pc_cannot_take_every_connection() {
+        let peers = PeerSlots::default();
+        let (greedy, other) = (Ipv4Addr::new(10, 0, 0, 5).into(), Ipv4Addr::new(10, 0, 0, 6).into());
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER).map(|_| peers.take(greedy).unwrap()).collect();
+        assert!(peers.take(greedy).is_none());
+        assert!(peers.take(other).is_some());
+        held.pop();
+        assert!(peers.take(greedy).is_some());
+        held.clear();
+        assert!(peers.0.lock().unwrap().is_empty(), "closed connections leave nothing behind");
+    }
+
+    #[test]
+    fn a_refused_pc_is_audited_once_not_on_every_retry() {
+        let mut s = LiveSessions::default();
+        assert!(s.refusal_audit_due("aa"));
+        assert!((0..100).all(|_| !s.refusal_audit_due("aa")));
+        assert!(s.refusal_audit_due("bb"));
+    }
+
     /// Pure in-memory `tokio::io::duplex` end-to-end test (ZERO OS sockets opened on dev PC):
     /// 1) ALPN `elab-enroll` channel-bound SPAKE2 -> CSR -> CA signs client cert
     /// 2) ALPN `elab-v1` mTLS handshake -> Hello -> Server dispatches Lock command
@@ -2317,7 +2433,7 @@ mod tests {
         let enroll_code = hub_inner.enroll.open();
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         // --- Phase 1: Enrollment over ALPN `elab-enroll` ---
@@ -2458,7 +2574,7 @@ mod tests {
         hub_inner.active_collect = Some(crate::files::ActiveCollectJob::new("job-99", 1024 * 1024));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
@@ -2570,7 +2686,7 @@ mod tests {
         hub_inner.active_collect = Some(crate::files::ActiveCollectJob::new("job-disk", 1024 * 1024));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-disk".into(), Some(tmp_dir.clone()));
+        live.begin_collect_job("job-disk".into(), Some(tmp_dir.clone()), CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
@@ -2722,7 +2838,7 @@ mod tests {
         hub_inner.upsert_host(HostRecord::enrolled("PC-04", "PC-04", &signed.serial_hex, &signed.sha256_hex));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);

@@ -191,7 +191,10 @@ impl ClientUpdateJob {
             return HelloDecision::NotTargeted;
         };
         if !self.needs_update(installed_version) {
-            let shutdown = entry.woken_by_wol && entry.status != HostUpdateStatus::Guncel;
+            if entry.status == HostUpdateStatus::Guncel {
+                return HelloDecision::Wait; // Known already, this is only a reconnect.
+            }
+            let shutdown = entry.woken_by_wol;
             self.set(host_id, HostUpdateStatus::Guncel, "", now_unix);
             return if shutdown { HelloDecision::DoneShutdown } else { HelloDecision::Done };
         }
@@ -376,7 +379,10 @@ mod tests {
         assert_eq!(j.hosts["PC-01"].status, HostUpdateStatus::GeriAlindi);
         // WoL-woken PC is shut down once, after it reports the new version.
         assert_eq!(j.on_hello("PC-02", "0.2.0", 1200), HelloDecision::DoneShutdown);
-        assert_eq!(j.on_hello("PC-02", "0.2.0", 1300), HelloDecision::Done);
+        assert_eq!(j.on_hello("PC-02", "0.2.0", 1300), HelloDecision::Wait);
+        // Success is told (and audited) once, not on every later reconnect.
+        assert_eq!(j.on_hello("PC-01", "0.2.0", 5000), HelloDecision::Done);
+        assert_eq!(j.on_hello("PC-01", "0.2.0", 5100), HelloDecision::Wait);
     }
 
     #[test]

@@ -91,6 +91,13 @@ pub struct PingMsg {
     pub overlay_used_mb: u32,
 }
 
+/// Header of a `Thumb` frame sent *by the teacher PC*: whether anyone sees the screen pictures.
+/// Clients up to 0.1.1-beta.7 ignore it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThumbPaceMsg {
+    pub watched: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FgAppMsg {
     pub display_name: String,
@@ -114,7 +121,6 @@ pub struct FreezeStateEvent {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RestrictEventMsg {
-    UsbBlockedAttach { device_kind: String, vendor_model: String },
     UsbTamperRestored,
     InternetTamperRestored,
 }
@@ -161,9 +167,7 @@ pub enum ClientAction {
     Unlock,
     Message { text: String, timeout_s: Option<u32> },
     Screenshot,
-    Stream { enabled: bool, fps: u8 },
     Power { kind: PowerKind },
-    WolRelay { mac: String, broadcast_ip: String },
     FreezeSetup { volumes: BTreeMap<String, bool>, folder_size_mb: u32 },
     FreezeSet { enabled: bool, reboot: bool },
     FreezeVolumes { volumes: BTreeMap<String, bool> },
@@ -270,6 +274,8 @@ pub struct FxGetHeader {
     pub names: Vec<String>,
 }
 
+/// Start of the `Result` text of a lock or message that waits until somebody logs on.
+pub const NO_USER_ON_SCREEN: &str = "oturum açık değil";
 /// End of the `Result` text of a file that was left alone because its name was taken.
 pub const FX_PUT_SKIPPED: &str = ": atlandı, aynı adlı dosya var";
 /// Most entries of one folder sent in a single `FxListing`.

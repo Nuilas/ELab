@@ -173,6 +173,7 @@ struct PersistedConfig {
     broadcast_mode: crate::broadcast::BroadcastMode,
     sites_version: u64,
     blocked_sites: Vec<String>,
+    notes_seen_version: String,
 }
 
 impl Default for PersistedConfig {
@@ -187,6 +188,7 @@ impl Default for PersistedConfig {
             broadcast_mode: crate::broadcast::BroadcastMode::Auto,
             sites_version: 0,
             blocked_sites: Vec::new(),
+            notes_seen_version: String::new(),
         }
     }
 }
@@ -280,6 +282,7 @@ impl ServerStore {
             hub.broadcast_mode = cfg.broadcast_mode;
             hub.sites_version = cfg.sites_version;
             hub.blocked_sites = cfg.blocked_sites;
+            hub.notes_seen_version = cfg.notes_seen_version;
         }
 
         let clients_path = self.dir.join("clients.json");
@@ -323,6 +326,7 @@ impl ServerStore {
             broadcast_mode: hub.broadcast_mode,
             sites_version: hub.sites_version,
             blocked_sites: hub.blocked_sites.clone(),
+            notes_seen_version: hub.notes_seen_version.clone(),
         };
         write_atomic(&self.dir.join("config.json"), &encode_json(&cfg)?)?;
         write_atomic(&self.dir.join("clients.json"), &encode_json(&hub.hosts)?)?;
@@ -344,7 +348,8 @@ impl ServerStore {
     pub fn append_audit(&self, entry: &AuditEntry) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join("audit.log");
-        rotate_audit_if_needed(&path)?;
+        // Best effort: a log held open by another program must not cost the entry (OWASP A09).
+        let _ = rotate_audit_if_needed(&path);
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         let line = serde_json::to_string(entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -375,6 +380,13 @@ impl ServerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_count_as_seen_only_on_a_new_installation() {
+        let old_config: PersistedConfig = serde_json::from_str(r#"{"lab_name":"Lab"}"#).unwrap();
+        assert_eq!(old_config.notes_seen_version, "");
+        assert_eq!(ServerHub::new("Lab", "adm", "mcp").notes_seen_version, env!("CARGO_PKG_VERSION"));
+    }
 
     #[test]
     fn atomic_write_and_audit_append_persist_cleanly() {

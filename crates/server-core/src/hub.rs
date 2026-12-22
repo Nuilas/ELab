@@ -86,6 +86,12 @@ pub struct HostRecord {
 }
 
 impl HostRecord {
+    /// Where to send the Wake-on-LAN packet; `None` while the PC has not told a usable MAC.
+    pub fn wol_target(&self) -> Option<crate::wol::WolTarget> {
+        let mac = crate::wol::parse_mac(&self.mac).ok()?;
+        Some((mac, self.ip.parse().ok()))
+    }
+
     /// Offline placeholder created at enrollment time, before the first `Hello`.
     pub fn enrolled(id: &str, hostname: &str, cert_serial: &str, cert_sha256: &str) -> Self {
         Self {
@@ -142,7 +148,7 @@ pub struct TargetSelector {
 pub enum HubError {
     #[error("hedef belirtilmedi: --all, --room veya --host gerekli")]
     EmptyTarget,
-    #[error("bilinmeyen bilgisayar: {0}")]
+    #[error("bilinmeyen ya da birden çok bilgisayara uyan ad: {0}")]
     UnknownHost(String),
     #[error("doğrulama hatası: {0}")]
     Validation(#[from] ValidationError),
@@ -193,6 +199,9 @@ pub struct ServerHub {
     /// Per-host secret derived from the enrollment SPAKE2 key (host_id -> hex). Used only to
     /// compute 10-minute offline uninstall codes; never exposed through REST/MCP.
     pub client_secrets: BTreeMap<String, String>,
+    /// Newest version whose release notes the teacher has closed. A new installation has
+    /// nothing to announce; empty = updated from a version that did not record it.
+    pub notes_seen_version: String,
 }
 
 impl ServerHub {
@@ -224,6 +233,7 @@ impl ServerHub {
             active_collect: None,
             broadcast_active: false,
             client_secrets: BTreeMap::new(),
+            notes_seen_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 
@@ -289,19 +299,23 @@ impl ServerHub {
         }
     }
 
-    /// Resolves a CLI/MCP host reference: exact id first, then case-insensitive id, hostname or alias.
+    /// Resolves a CLI/MCP host reference: the id, then the teacher's alias, then the hostname. A
+    /// name of several PCs is refused: hostnames are reported by the PCs themselves, so one could
+    /// otherwise draw commands meant for another (OWASP A01).
     fn find_host_id(&self, reference: &str) -> Option<String> {
         if self.hosts.contains_key(reference) {
             return Some(reference.to_owned());
         }
-        self.hosts
-            .values()
-            .find(|h| {
-                h.id.eq_ignore_ascii_case(reference)
-                    || h.hostname.eq_ignore_ascii_case(reference)
-                    || (!h.alias.is_empty() && h.alias.eq_ignore_ascii_case(reference))
-            })
-            .map(|h| h.id.clone())
+        let names: [fn(&HostRecord) -> &str; 3] =
+            [|h| h.id.as_str(), |h| h.alias.as_str(), |h| h.hostname.as_str()];
+        for name in names {
+            let mut hits =
+                self.hosts.values().filter(|h| !name(h).is_empty() && name(h).eq_ignore_ascii_case(reference));
+            if let Some(hit) = hits.next() {
+                return hits.next().is_none().then(|| hit.id.clone());
+            }
+        }
+        None
     }
 
     /// Resolves targets strictly: empty target selection is ALWAYS rejected (plan.md §9.1).
@@ -327,22 +341,6 @@ impl ServerHub {
         let mut list: Vec<String> = out.into_iter().collect();
         list.sort();
         Ok(list)
-    }
-
-    /// Idempotent lock/unlock across resolved targets with audit entry.
-    pub fn set_lock(&mut self, actor: &str, sel: &TargetSelector, locked: bool, dry_run: bool) -> Result<Vec<String>, HubError> {
-        let targets = self.resolve_targets(sel)?;
-        if !dry_run {
-            for id in &targets {
-                if let Some(h) = self.hosts.get_mut(id)
-                    && h.online
-                {
-                    h.locked = locked;
-                }
-            }
-            self.audit.record(actor, if locked { "lock" } else { "unlock" }, targets.clone(), "ok");
-        }
-        Ok(targets)
     }
 
     /// Records or clears sticky unauthorized freeze-disable alerts (plan.md §13).
@@ -534,6 +532,19 @@ mod tests {
             );
         }
         assert!(hub.alerts.len() <= 500);
+    }
+
+    #[test]
+    fn a_pc_cannot_draw_commands_meant_for_another_by_its_hostname() {
+        let mut hub = ServerHub::new("BT Lab 1", "adm", "mcp");
+        for (id, hostname) in [("PC-01", "LAB-A"), ("PC-02", "pc-01"), ("PC-03", "LAB-C"), ("PC-04", "lab-c")] {
+            hub.upsert_host(HostRecord::enrolled(id, hostname, "01", &format!("{id:0>64}")));
+        }
+        hub.hosts.get_mut("PC-03").unwrap().alias = "lab-a".into();
+        assert_eq!(hub.find_host_id("pc-01").as_deref(), Some("PC-01"), "the id wins");
+        assert_eq!(hub.find_host_id("Lab-A").as_deref(), Some("PC-03"), "then the teacher's name");
+        assert_eq!(hub.find_host_id("LAB-C"), None, "two PCs claim it");
+        assert_eq!(hub.find_host_id(""), None);
     }
 
     #[test]

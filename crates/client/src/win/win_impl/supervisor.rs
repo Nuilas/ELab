@@ -323,12 +323,7 @@ pub fn start_pipe_and_supervisor_win(
             if SERVICE_STOP.load(Ordering::Relaxed) {
                 break;
             }
-            if !sec_sup_pipe.is_remote_active() {
-                if !stop_ev.0.is_null() {
-                    let _ = unsafe { WaitForSingleObject(stop_ev, 60) };
-                } else {
-                    std::thread::sleep(Duration::from_millis(60));
-                }
+            if !sec_sup_pipe.wait_remote_active(Duration::from_secs(1)) {
                 continue;
             }
             if let Ok((pid, proc_handle, thread_handle, spawned_session)) =
@@ -790,7 +785,7 @@ pub fn run_secure_desktop_worker_win() -> Result<(), String> {
             match capture_virtual_screen_into(&mut surface) {
                 Ok(frame) => {
                     if let Ok(chunks) =
-                        encoder.encode_frame(frame.width, frame.height, frame.bgra, frame.cursor)
+                        encoder.encode_frame(frame.width, frame.height, frame.bgra, 0, frame.cursor)
                     {
                         for ch in chunks {
                             let reply = PipeReply::RemoteTiles {

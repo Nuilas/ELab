@@ -566,6 +566,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 }
                             }
                             PipeCommand::ShowStop => {
+                                h264_decode_buf = Vec::new();
                                 let h = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                 let _ = PostMessageW(Some(h), WM_APP_SHOW_STOP, WPARAM(0), LPARAM(0));
                             }

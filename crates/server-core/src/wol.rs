@@ -9,6 +9,14 @@ pub enum WolError {
     InvalidMac(String),
 }
 
+/// MAC and last known address of a PC.
+pub type WolTarget = ([u8; 6], Option<std::net::Ipv4Addr>);
+
+/// Audit text of a wake-up: PCs without a known MAC get no packet.
+pub fn wake_note(unknown: usize, total: usize) -> String {
+    if unknown == 0 { "ok".into() } else { format!("{unknown}/{total} bilgisayarın MAC adresi bilinmiyor") }
+}
+
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], WolError> {
     let parts: Vec<&str> = mac.trim().split([':', '-']).collect();
     if parts.len() != 6 {

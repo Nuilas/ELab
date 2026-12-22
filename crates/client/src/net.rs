@@ -3,7 +3,8 @@
 //! - UDP `7444` discovery (enrollment listing & pinned-CA server lookup)
 //! - TLS 1.3 ALPN `elab-enroll` channel-bound SPAKE2 -> CSR -> CA pin
 //! - TLS 1.3 ALPN `elab-v1` mTLS persistent session with 1..30s exponential backoff,
-//!   15s telemetry (`Ping`, `FgApp`, `FreezeState`), and `Cmd` dispatch to OS & UI helper.
+//!   15s telemetry (`Ping`, `FgApp`, `FreezeState`), a screen picture every 3s when it changed,
+//!   and `Cmd` dispatch to OS & UI helper.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,7 @@ use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
     FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
     FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
-    MAX_LISTING_ENTRIES, PingMsg,
+    MAX_LISTING_ENTRIES, NO_USER_ON_SCREEN, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
 use elab_proto::validate::ensure_not_system_folder;
@@ -393,7 +394,7 @@ pub fn execute_command(
             ui_pipe.send(&PipeCommand::Lock { text });
             match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
                 ScreenDelivery::Delivered => Ok("kilitlendi".into()),
-                ScreenDelivery::NoUser => Ok("oturum açık değil; kullanıcı oturum açınca kilitlenecek".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; kullanıcı oturum açınca kilitlenecek")),
                 ScreenDelivery::NoHelper => {
                     Err("kilit ekrana ulaşmadı: ekran yardımcısı bağlı değil (bağlanınca kilitlenecek)".into())
                 }
@@ -407,18 +408,15 @@ pub fn execute_command(
             ui_pipe.send(&PipeCommand::ShowMessage { text, timeout_s });
             match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
                 ScreenDelivery::Delivered => Ok("mesaj gösterildi".into()),
-                ScreenDelivery::NoUser => Ok("oturum açık değil; mesaj oturum açılınca gösterilecek".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; mesaj oturum açılınca gösterilecek")),
                 ScreenDelivery::NoHelper => Err("mesaj ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
             }
         }
         ClientAction::Screenshot => {
-            ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 1920 });
+            ui_pipe.request_screenshot();
             Ok("ekran görüntüsü istendi".into())
         }
-        // Not implemented on the client: report it instead of a fake success (AGENTS.md §4.6).
-        ClientAction::Stream { .. } => Err("akış ayarı bu istemcide uygulanmıyor".into()),
         ClientAction::Power { kind } => crate::win::initiate_forced_power(kind).map(|()| "güç komutu uygulandı".into()),
-        ClientAction::WolRelay { .. } => Err("WOL yönlendirme bu istemcide uygulanmıyor".into()),
         ClientAction::FreezeSetup { volumes, folder_size_mb } => {
             os_exec::execute_freeze_setup(&volumes, folder_size_mb, &store.dir)
         }
@@ -761,13 +759,110 @@ fn merge_command_config(
     outdated
 }
 
-/// One telemetry round (all blocking OS queries): Ping, FgApp, Thumb, and separately FreezeState.
+/// How often the teacher's screen grid gets a new picture of this PC (only if it changed).
+const PICTURE_EVERY: Duration = Duration::from_secs(3);
+/// Less than [`PICTURE_EVERY`]: a busy PC skips a picture instead of falling behind.
+const PICTURE_WAIT: Duration = Duration::from_secs(2);
+/// Covers the largest card of the grid (three per row on a 2560 px screen) pixel for pixel.
+const PICTURE_WIDTH: u16 = 960;
+const SCREENSHOT_WIDTH: u16 = 1920;
+
+/// Decides on every [`PICTURE_EVERY`] tick whether to take a picture, and how wide.
+#[derive(Default)]
+struct PicturePace {
+    screenshot_stays: u8,
+    slow_rest: u8,
+}
+
+impl PicturePace {
+    /// 15 seconds.
+    const SLOW_TICKS: u8 = 5;
+
+    /// `slow`: the line belongs to a broadcast (the students' screens show nothing else anyway),
+    /// or nobody looks at the pictures.
+    fn next(&mut self, screenshot_wanted: bool, slow: bool) -> Option<u16> {
+        if screenshot_wanted {
+            // `/api/hosts/{id}/thumb` hands it out: the next small picture must not replace it at once.
+            self.screenshot_stays = Self::SLOW_TICKS - 1;
+            return Some(SCREENSHOT_WIDTH);
+        }
+        if self.screenshot_stays > 0 {
+            self.screenshot_stays -= 1;
+            return None;
+        }
+        if !slow {
+            self.slow_rest = 0;
+        } else if self.slow_rest > 0 {
+            self.slow_rest -= 1;
+            return None;
+        } else {
+            self.slow_rest = Self::SLOW_TICKS - 1;
+        }
+        Some(PICTURE_WIDTH)
+    }
+}
+
+/// Sends the screen picture and the app in front, each only when it changed. A requested
+/// screenshot is sent at once and in any case: somebody waits for it.
+async fn picture_loop(ui_pipe: Arc<crate::win::UiPipeHandle>, out_tx: mpsc::Sender<Frame>) {
+    let mut tick = tokio::time::interval(PICTURE_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pace = PicturePace::default();
+    let mut sent_picture: Option<[u8; 32]> = None;
+    let mut sent_app = String::new();
+    loop {
+        let round = tokio::select! {
+            _ = tick.tick() => true,
+            () = ui_pipe.screenshot_asked() => false,
+        };
+        if !ui_pipe.is_helper_connected() {
+            // Nobody is logged on: an empty picture takes the last user's screen off the card.
+            if sent_picture.take().is_some() {
+                let f = Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: Vec::new() };
+                if out_tx.send(f).await.is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
+        let slow = ui_pipe.is_showing() || !ui_pipe.are_pictures_watched();
+        let asked = ui_pipe.take_screenshot_request();
+        if !round && !asked {
+            continue; // The round before has answered it.
+        }
+        let Some(width) = pace.next(asked, slow) else {
+            continue;
+        };
+        let ui = ui_pipe.clone();
+        let Ok(Some(jpg)) =
+            tokio::task::spawn_blocking(move || ui.fresh_picture(width, PICTURE_WAIT)).await
+        else {
+            continue;
+        };
+        if let Some(app) = ui_pipe.latest_fg_app().filter(|a| *a != sent_app) {
+            sent_app.clone_from(&app);
+            let f = frame_of(FrameKind::FgApp, &FgAppMsg { display_name: app, has_icon_png: false });
+            if out_tx.send(f).await.is_err() {
+                return;
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(&jpg).into();
+        if sent_picture == Some(digest) && !asked {
+            continue;
+        }
+        sent_picture = Some(digest);
+        let f = Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: jpg };
+        if out_tx.send(f).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One telemetry round (all blocking OS queries): Ping, FgApp, and separately FreezeState.
 /// Runs on a blocking thread so it can never stall command handling.
-/// Deduplicates consecutive identical thumbnails within a session to avoid idle LAN traffic.
 fn collect_telemetry(
     freeze_intent_next: Option<bool>,
     ui_pipe: &crate::win::UiPipeHandle,
-    last_thumb_hash: &mut Option<[u8; 32]>,
 ) -> (Vec<Frame>, Frame) {
     let mut out = Vec::new();
     let (service_ram_mb, helper_ram_mb, cpu_percent) =
@@ -784,17 +879,8 @@ fn collect_telemetry(
     ));
 
     ui_pipe.send(&PipeCommand::GetForegroundApp);
-    ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 480 });
     let fg_name = ui_pipe.latest_fg_app().unwrap_or_else(crate::win::query_foreground_app_name);
     out.push(frame_of(FrameKind::FgApp, &FgAppMsg { display_name: fg_name, has_icon_png: false }));
-    if let Some(jpg) = ui_pipe.take_thumb_jpeg() {
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(&jpg));
-        if *last_thumb_hash != Some(digest) {
-            *last_thumb_hash = Some(digest);
-            out.push(Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: jpg });
-        }
-    }
 
     let freeze_state = frame_of(
         FrameKind::FreezeState,
@@ -906,6 +992,7 @@ pub fn handle_emergency_request(
 /// - reader task: owns the read half, forwards frames to `in_rx`
 /// - command worker: executes `Cmd` frames one at a time on a blocking thread
 /// - telemetry task: 15 s round on a blocking thread
+/// - picture task: small screen picture every 3 s ([`picture_loop`])
 static EMERGENCY_UNBLOCK_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -1162,21 +1249,15 @@ async fn run_session<IO>(
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_thumb_hash: Option<[u8; 32]> = None;
             loop {
                 tick.tick().await;
                 let intent = cfg.lock().await.freeze_intent_next;
                 let ui = ui_pipe.clone();
-                let prev_hash = last_thumb_hash;
-                let Ok(((mut frames, freeze_state), next_hash)) = tokio::task::spawn_blocking(move || {
-                    let mut h = prev_hash;
-                    (collect_telemetry(intent, &ui, &mut h), h)
-                })
-                .await
+                let Ok((mut frames, freeze_state)) =
+                    tokio::task::spawn_blocking(move || collect_telemetry(intent, &ui)).await
                 else {
                     continue;
                 };
-                last_thumb_hash = next_hash;
                 // While a command runs, the freeze state and the restrictions are in flux: judge
                 // them in the next round.
                 if let Ok(gate) = ENFORCE_GATE.clone().try_write_owned() {
@@ -1203,6 +1284,9 @@ async fn run_session<IO>(
             }
         })
     };
+    // Until told otherwise; older teacher versions never tell.
+    ui_pipe.set_pictures_watched(true);
+    let pictures = tokio::spawn(picture_loop(ui_pipe.clone(), out_tx.clone()));
     let fx_out_tx = out_tx.clone();
     drop(out_tx);
 
@@ -1244,7 +1328,7 @@ async fn run_session<IO>(
             _ = remote_tick.tick(), if remote_state.is_active() => {
                 let mut write_failed = false;
                 for out in remote_state.drain_outbound(ui_pipe) {
-                    if write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    if write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err() {
                         write_failed = true;
                         break;
                     }
@@ -1511,10 +1595,7 @@ async fn run_session<IO>(
                                     request_id: req.job_id.clone(),
                                     ok: sent.is_ok(),
                                     message: match &sent {
-                                        Ok(FxGetSummary { sent, skipped: 0 }) => format!("fx_get: {sent} dosya gönderildi"),
-                                        Ok(FxGetSummary { sent, skipped }) => {
-                                            format!("fx_get: {sent} dosya gönderildi, {skipped} alınamadı (tür, boyut, sayı sınırı ya da açık dosya)")
-                                        }
+                                        Ok(summary) => summary.text(),
                                         Err(e) => format!("fx_get: {e}"),
                                     },
                                 };
@@ -1547,9 +1628,14 @@ async fn run_session<IO>(
                     FrameKind::RemoteCtl => {
                         if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
                             && let Some(out) = remote_state.handle_ctl(msg, ui_pipe)
-                            && write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err()
+                            && write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err()
                         {
                             break;
+                        }
+                    }
+                    FrameKind::Thumb => {
+                        if let Ok(m) = serde_json::from_str::<elab_proto::messages::ThumbPaceMsg>(&f.header_json) {
+                            ui_pipe.set_pictures_watched(m.watched);
                         }
                     }
                     FrameKind::Input => {
@@ -1566,6 +1652,7 @@ async fn run_session<IO>(
     reader.abort();
     worker.abort();
     telemetry.abort();
+    pictures.abort();
     for h in fx_tasks {
         h.abort();
     }
@@ -1704,10 +1791,32 @@ fn change_for_teacher(op: &FxOp) -> Result<(), String> {
     }
 }
 
-/// Outcome of one `FxGet`: `skipped` files matched but were not sent.
+/// Outcome of one `FxGet`.
 struct FxGetSummary {
     sent: usize,
+    /// Files the teacher wanted but did not get.
     skipped: usize,
+    /// Programs and shortcuts, which are never taken.
+    refused: usize,
+}
+
+impl FxGetSummary {
+    /// The teacher side splits this at `; ` and `, ` (`CollectProgress::finish`).
+    fn text(&self) -> String {
+        let mut text = format!("fx_get: {} dosya gönderildi", self.sent);
+        if self.skipped > 0 {
+            text.push_str(&format!(", {} alınamadı (boyut, sayı sınırı ya da açık dosya)", self.skipped));
+        }
+        if self.refused > 0 {
+            text.push_str(&format!("; {} program/kısayol atlandı", self.refused));
+        }
+        text
+    }
+}
+
+/// Windows keeps this hidden file in every desktop and documents folder; nobody misses it.
+fn is_folder_settings_file(name: &str) -> bool {
+    name.trim_end_matches(['.', ' ']).eq_ignore_ascii_case("desktop.ini")
 }
 
 /// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
@@ -1736,6 +1845,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<F
     let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
     let mut total_bytes = 0u64;
     let mut skipped = 0usize;
+    let mut refused = 0usize;
     let children = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
     };
@@ -1770,12 +1880,10 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<F
             continue;
         }
         if !req.allow_executables
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(elab_proto::validate::is_blocked_collect_extension)
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && elab_proto::validate::is_blocked_collect_extension(name)
         {
-            skipped += 1;
+            refused += usize::from(!is_folder_settings_file(name));
             continue;
         }
         // Cleared at the end once the file is really taken.
@@ -1812,7 +1920,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<F
         files: collected.iter().map(|(m, _)| m.clone()).collect(),
         total_bytes,
     };
-    let summary = FxGetSummary { sent: collected.len(), skipped };
+    let summary = FxGetSummary { sent: collected.len(), skipped, refused };
     let (header_json, payload) = encode_list_header(manifest)?;
     tx.blocking_send(Frame { kind: FrameKind::FxManifest, header_json, payload })
         .map_err(|_| DISCONNECTED)?;
@@ -1938,6 +2046,21 @@ mod collect_pattern_tests {
     use super::*;
 
     #[test]
+    fn pictures_slow_down_when_unneeded_and_a_screenshot_stays_a_while() {
+        let mut p = PicturePace::default();
+        assert!((0..3).all(|_| p.next(false, false) == Some(PICTURE_WIDTH)));
+
+        let during: Vec<bool> = (0..10).map(|_| p.next(false, true).is_some()).collect();
+        assert_eq!(during.iter().filter(|taken| **taken).count(), 2, "15 s apart: {during:?}");
+        assert_eq!(p.next(false, false), Some(PICTURE_WIDTH), "at once when they are needed again");
+
+        assert_eq!(p.next(true, false), Some(SCREENSHOT_WIDTH));
+        assert!((0..4).all(|_| p.next(false, false).is_none()));
+        assert_eq!(p.next(false, false), Some(PICTURE_WIDTH));
+        assert_eq!(p.next(true, true), Some(SCREENSHOT_WIDTH), "also during a broadcast");
+    }
+
+    #[test]
     fn restriction_diff_reports_only_changed_flags() {
         let base = RestrictionState {
             usb_blocked: false,
@@ -2020,6 +2143,13 @@ mod collect_pattern_tests {
         assert!(!pattern_applies("*"));
         assert!(!pattern_applies("*.*"));
         assert!(pattern_applies("*.docx"));
+
+        let text = |sent, skipped, refused| FxGetSummary { sent, skipped, refused }.text();
+        assert_eq!(text(3, 0, 0), "fx_get: 3 dosya gönderildi");
+        assert_eq!(text(3, 0, 2), "fx_get: 3 dosya gönderildi; 2 program/kısayol atlandı");
+        assert!(text(3, 1, 2).starts_with("fx_get: 3 dosya gönderildi, 1 alınamadı ("));
+        assert!(is_folder_settings_file("Desktop.ini"));
+        assert!(!is_folder_settings_file("ayar.ini"));
         assert_eq!(normalize_collect_pattern(r"..\..\Windows\*.docx"), "....Windows*.docx");
     }
 

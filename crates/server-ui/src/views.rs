@@ -387,7 +387,7 @@ fn settings_row(title: impl Into<String>, desc: impl Into<String>, trailing: El,
         .child(trailing)
 }
 
-fn seg_btn(
+pub(crate) fn seg_btn(
     key: String,
     label: &'static str,
     active: bool,
@@ -960,6 +960,18 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             .child(update_btn),
     );
 
+    card = card.child(settings_row_divider(sp)).child(settings_row(
+        "Sürüm notları",
+        "Kurulu sürümde eklenenler, düzeltilenler ve çıkarılanlar.",
+        Button::new("Göster")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(AppState::open_release_notes)
+            .build(k)
+            .key("btn-release-notes"),
+        k,
+    ));
+
     if embedded_release_pubkey().is_err() {
         card = card.child(settings_row_divider(sp)).child(
             row().w_full().px(16.0).py(10.0).child(
@@ -994,12 +1006,13 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                     .py(12.0)
                     .gap(4.0)
                     .child(text(title).font(k.ty.small_medium).color(c.text_base))
-                    .child(
-                        text(if r.notes.trim().is_empty() { "Sürüm notu yok.".to_owned() } else { r.notes.clone() })
+                    .child(match elab_update::changelog::parse_notes(&r.notes) {
+                        Some(notes) => crate::release_notes::notes_list(&notes, k).pt(4.0),
+                        None => text(if r.notes.trim().is_empty() { "Sürüm notu yok.".to_owned() } else { r.notes.clone() })
                             .font(k.ty.small)
                             .color(c.text_muted)
                             .wrap(),
-                    ),
+                    }),
             );
         }
         let chan_seg = row()

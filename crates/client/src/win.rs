@@ -15,6 +15,22 @@ use elab_proto::remote::{RemoteCursor, RemoteTile};
 /// third-party student `SendInput` injection while the PC is locked (OWASP A01).
 pub const ELAB_INPUT_TAG: usize = 0x4C4B_5243;
 
+pub const HELD_CTRL: u8 = 0b0011;
+pub const HELD_SHIFT: u8 = 0b1100;
+
+/// Follows Ctrl and Shift inside the keyboard hook. A key that the hook swallows never shows up in
+/// `GetAsyncKeyState`, but the emergency hotkey must work while the keyboard is closed.
+pub fn track_modifiers(held: u8, vk: u16, is_down: bool) -> u8 {
+    let bit = match vk {
+        0x11 | 0xA2 => 0b0001,
+        0xA3 => 0b0010,
+        0x10 | 0xA0 => 0b0100,
+        0xA1 => 0b1000,
+        _ => return held,
+    };
+    if is_down { held | bit } else { held & !bit }
+}
+
 /// Returns `true` iff a `WH_KEYBOARD_LL` injected key event may bypass lock-screen shortcut
 /// blocking: requires an active remote **control** session, `LLKHF_INJECTED` (0x10), and our
 /// exact `ELAB_INPUT_TAG` extra-info marker.
@@ -226,6 +242,11 @@ pub struct UiPipeHandle {
     pending: Mutex<Vec<PipeCommand>>,
     pending_cv: Condvar,
     latest_thumb_jpeg: Mutex<Option<Vec<u8>>>,
+    thumb_cv: Condvar,
+    screenshot_wanted: StdAtomicBool,
+    screenshot_asked: tokio::sync::Notify,
+    /// The teacher's window with the PC cards is hidden.
+    pictures_unwatched: StdAtomicBool,
     latest_fg_app: Mutex<String>,
     expected_helper_pid: Mutex<Option<u32>>,
     /// Last lock state (`Some(text)` = locked) and overlay text, replayed whenever a new helper
@@ -236,6 +257,7 @@ pub struct UiPipeHandle {
     sticky_show: Mutex<Option<(u16, u16, bool)>>,
     /// Active remote view/control session `(control, max_fps)`, replayed if helper restarts.
     sticky_remote: Mutex<Option<(bool, u8)>>,
+    remote_cv: Condvar,
     /// Emergency panel requests `(password, action)` submitted from the verified user helper.
     pending_emergency: Mutex<Vec<(String, String)>>,
     /// Bounded queue of remote tile chunks emitted by the verified user helper.
@@ -296,6 +318,7 @@ impl UiPipeHandle {
                 if let Ok(mut g) = self.sticky_remote.lock() {
                     *g = Some((*control, *max_fps));
                 }
+                self.remote_cv.notify_all();
                 if let Ok(mut sq) = self.secure_pending.lock() {
                     sq.clear();
                     sq.push(cmd.clone());
@@ -378,6 +401,15 @@ impl UiPipeHandle {
         self.helper_connected.store(connected, StdOrdering::Release);
     }
 
+    pub fn is_helper_connected(&self) -> bool {
+        self.helper_connected.load(StdOrdering::Acquire)
+    }
+
+    /// Whether this PC currently shows the teacher's broadcast.
+    pub fn is_showing(&self) -> bool {
+        self.sticky_show.lock().is_ok_and(|g| g.is_some())
+    }
+
     /// Waits until the helper has taken every queued lock and message, so the teacher is not told
     /// "locked" while nothing reaches the screen (AGENTS.md §4.6).
     pub fn confirm_shown(&self, timeout: Duration, user_logged_on: impl Fn() -> bool) -> ScreenDelivery {
@@ -443,7 +475,8 @@ impl UiPipeHandle {
         }
     }
 
-    pub fn drain_queued(&self) -> Vec<PipeCommand> {
+    #[cfg(test)]
+    pub(crate) fn drain_queued(&self) -> Vec<PipeCommand> {
         self.pending
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -478,6 +511,17 @@ impl UiPipeHandle {
 
     pub fn expected_helper_pid(&self) -> Option<u32> {
         self.expected_helper_pid.lock().ok().and_then(|g| *g)
+    }
+
+    /// Sleeps until a remote session is active or `timeout` is over; `true` when one is active.
+    pub fn wait_remote_active(&self, timeout: Duration) -> bool {
+        let Ok(guard) = self.sticky_remote.lock() else {
+            std::thread::sleep(timeout);
+            return false;
+        };
+        self.remote_cv
+            .wait_timeout_while(guard, timeout, |r| r.is_none())
+            .is_ok_and(|(r, _)| r.is_some())
     }
 
     pub fn is_remote_active(&self) -> bool {
@@ -547,10 +591,41 @@ impl UiPipeHandle {
         if let Ok(mut g) = self.latest_thumb_jpeg.lock() {
             *g = Some(jpeg);
         }
+        self.thumb_cv.notify_all();
     }
 
-    pub fn take_thumb_jpeg(&self) -> Option<Vec<u8>> {
-        self.latest_thumb_jpeg.lock().ok().and_then(|mut g| g.take())
+    /// Asks the helper for the screen and the app in front and waits for the picture, so the
+    /// teacher sees the screen as it is now and not as it was one round ago.
+    pub fn fresh_picture(&self, max_width: u16, wait: Duration) -> Option<Vec<u8>> {
+        *self.latest_thumb_jpeg.lock().ok()? = None;
+        self.send(&PipeCommand::GetForegroundApp);
+        self.send(&PipeCommand::CaptureThumb { max_width });
+        let picture = self.latest_thumb_jpeg.lock().ok()?;
+        let (mut picture, _) = self.thumb_cv.wait_timeout_while(picture, wait, |p| p.is_none()).ok()?;
+        picture.take()
+    }
+
+    pub fn set_pictures_watched(&self, watched: bool) {
+        self.pictures_unwatched.store(!watched, StdOrdering::Release);
+    }
+
+    pub fn are_pictures_watched(&self) -> bool {
+        !self.pictures_unwatched.load(StdOrdering::Acquire)
+    }
+
+    /// The next picture is a full-size one.
+    pub fn request_screenshot(&self) {
+        self.screenshot_wanted.store(true, StdOrdering::Release);
+        self.screenshot_asked.notify_one();
+    }
+
+    /// Resolves once a screenshot is requested, so that it need not wait for the next round.
+    pub async fn screenshot_asked(&self) {
+        self.screenshot_asked.notified().await;
+    }
+
+    pub fn take_screenshot_request(&self) -> bool {
+        self.screenshot_wanted.swap(false, StdOrdering::AcqRel)
     }
 
     pub fn store_fg_app(&self, name: String) {
@@ -913,6 +988,49 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_the_one_asked_for_and_not_a_leftover() {
+        let p = std::sync::Arc::new(UiPipeHandle::new());
+        p.store_thumb_jpeg(vec![1]);
+        assert_eq!(p.fresh_picture(960, Duration::ZERO), None, "an old picture is dropped");
+        let _ = p.drain_queued();
+        let helper = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let asked = loop {
+                    let q = p.drain_queued();
+                    if !q.is_empty() {
+                        break q;
+                    }
+                    std::thread::yield_now();
+                };
+                p.store_thumb_jpeg(vec![2]);
+                asked
+            })
+        };
+        assert_eq!(p.fresh_picture(960, Duration::from_secs(30)), Some(vec![2]));
+        assert!(!helper.join().unwrap().is_empty());
+
+        assert!(!p.take_screenshot_request());
+        p.request_screenshot();
+        assert!(p.take_screenshot_request());
+        assert!(!p.take_screenshot_request(), "answered once");
+    }
+
+    #[test]
+    fn a_remote_session_wakes_the_waiting_supervisor() {
+        let p = std::sync::Arc::new(UiPipeHandle::new());
+        assert!(!p.wait_remote_active(Duration::ZERO));
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || p.wait_remote_active(Duration::from_secs(30)))
+        };
+        p.send(&PipeCommand::RemoteStart { control: false, max_fps: 30 });
+        assert!(waiter.join().unwrap());
+        p.send(&PipeCommand::RemoteStop);
+        assert!(!p.wait_remote_active(Duration::ZERO));
+    }
+
+    #[test]
     fn lock_counts_as_shown_only_once_the_helper_took_it() {
         let p = UiPipeHandle::new();
         p.send(&PipeCommand::Lock { text: None });
@@ -973,6 +1091,18 @@ mod tests {
         assert!(!verify_pipe_client_pid(1234, None));
         assert!(!verify_pipe_client_pid(1234, Some(5678)));
         assert!(verify_pipe_client_pid(4242, Some(4242)));
+    }
+
+    #[test]
+    fn emergency_hotkey_modifiers_are_followed_without_windows() {
+        let ctrl = track_modifiers(0, 0xA2, true);
+        let both = track_modifiers(ctrl, 0xA1, true);
+        assert!(both & HELD_CTRL != 0 && both & HELD_SHIFT != 0);
+        assert_eq!(track_modifiers(both, 0x76, true), both, "F7 is no modifier");
+        let right_too = track_modifiers(both, 0xA3, true);
+        let left_up = track_modifiers(right_too, 0xA2, false);
+        assert!(left_up & HELD_CTRL != 0, "the other Ctrl is still down");
+        assert_eq!(track_modifiers(track_modifiers(left_up, 0xA3, false), 0xA1, false), 0);
     }
 
     #[test]

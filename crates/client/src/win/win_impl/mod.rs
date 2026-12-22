@@ -138,14 +138,14 @@ use crate::h264_dec::{
     D3D11Presenter, DxgiCaptureOutcome, DxgiRemoteCapturer, MfH264Decoder, MfH264Encoder,
 };
 use crate::remote::{
-    EncodedRemoteChunk, REMOTE_CALM_TILES, RemoteStep, RemoteTileEncoder, StillTracker,
-    clamp_remote_dimensions, count_changed_tiles, scale_cursor_to_remote,
+    EncodedRemoteChunk, PreviousPicture, REMOTE_CALM_TILES, RemoteStep, RemoteTileEncoder,
+    StillTracker, clamp_remote_dimensions, scale_cursor_to_remote,
 };
 use crate::state::{PipeCommand, PipeReply};
 use crate::win::{
-    ELAB_INPUT_TAG, RemoteTilesReply, SECURE_CMD_PIPE, SECURE_REP_PIPE, ShowFrameBuffer,
-    UI_CMD_PIPE, UI_REP_PIPE, UiPipeHandle, injected_key_allowed, letterbox_rect, pipe_arg, pipe_path,
-    parse_ipv4_cidr, verify_pipe_client_pid,
+    ELAB_INPUT_TAG, HELD_CTRL, HELD_SHIFT, RemoteTilesReply, SECURE_CMD_PIPE, SECURE_REP_PIPE,
+    ShowFrameBuffer, UI_CMD_PIPE, UI_REP_PIPE, UiPipeHandle, injected_key_allowed, letterbox_rect,
+    parse_ipv4_cidr, pipe_arg, pipe_path, track_modifiers, verify_pipe_client_pid,
 };
 
 mod capture;
@@ -187,6 +187,7 @@ const ID_BTN_CANCEL: isize = 204;
 const ID_LBL_STATUS: isize = 205;
 
 static LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HELD_MODIFIERS: AtomicU8 = AtomicU8::new(0);
 static LOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static KVKK_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHOW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -225,6 +226,9 @@ static REMOTE_MAX_FPS: AtomicU8 = AtomicU8::new(15);
 static REMOTE_GEN: AtomicU64 = AtomicU64::new(0);
 static REMOTE_FORCE_KEYFRAME: AtomicBool = AtomicBool::new(false);
 static REMOTE_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+/// Wakes the capture thread when a remote session starts.
+static REMOTE_WAKE_LOCK: Mutex<()> = Mutex::new(());
+static REMOTE_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 static EMERGENCY_RESULT_STATE: Mutex<(bool, String)> = Mutex::new((false, String::new()));
 static HELPER_OUTBOX: Mutex<Vec<PipeReply>> = Mutex::new(Vec::new());
 static HELPER_OUTBOX_CV: std::sync::Condvar = std::sync::Condvar::new();

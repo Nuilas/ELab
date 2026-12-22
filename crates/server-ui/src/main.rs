@@ -13,6 +13,7 @@ mod file_manager;
 mod h264_enc;
 mod icons;
 mod model;
+mod release_notes;
 #[allow(unsafe_code)]
 mod remote_viewer;
 mod self_update;
@@ -110,6 +111,7 @@ fn handle_marquee_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
         || s.message_modal_open
         || s.pending_power_confirm.is_some()
         || s.source_picker_visible()
+        || s.release_notes.is_some()
     {
         s.marquee = None;
         return;
@@ -227,20 +229,15 @@ fn build_ribbon_bar(s: &AppState, theme: &AppTheme) -> El {
 
     let mut summary = row().key("selected-pc-summary").gap(2.0).center_y();
     if sel_count == 1
-        && let Some(pc) = sel_pc
+        && let Some(res) = sel_pc.and_then(|pc| pc.last_result.as_ref())
+        && !res.ok
     {
-        if let Some(res) = &pc.last_result
-            && !res.ok
-        {
-            summary = summary.child(
-                Badge::new(format!("Hata ({}): {}", res.action, res.message))
-                    .variant(BadgeVariant::Danger)
-                    .build(k)
-                    .key("selected-pc-error"),
-            );
-        } else if let Some(evt) = &pc.usb_event {
-            summary = summary.child(Badge::new(evt.clone()).variant(BadgeVariant::Warning).build(k));
-        }
+        summary = summary.child(
+            Badge::new(format!("Hata ({}): {}", res.action, res.message))
+                .variant(BadgeVariant::Danger)
+                .build(k)
+                .key("selected-pc-error"),
+        );
     }
     if !all_sel {
         summary = summary.child(ribbon_btn(
@@ -412,7 +409,7 @@ fn pc_card(
                     .w_full()
                     .h(thumb_h)
                     .padding(10.0)
-                    .fill(oklch(0.32, 0.05, pc.app_hue))
+                    .fill(oklch(0.32, 0.05, 235.0))
                     .child(
                         col()
                             .w_full()
@@ -420,7 +417,7 @@ fn pc_card(
                             .radius(4.0)
                             .fill(c.layer_01)
                             .border(1.0, c.border_weak)
-                            .child(el().w_full().h(12.0).fill(oklch(0.55, 0.14, pc.app_hue)))
+                            .child(el().w_full().h(12.0).fill(oklch(0.55, 0.14, 235.0)))
                             .child(
                                 col()
                                     .padding(8.0)
@@ -666,7 +663,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         || s.files_modal_open
         || s.message_modal_open
         || s.pending_power_confirm.is_some()
-        || s.source_picker_visible();
+        || s.source_picker_visible()
+        || s.release_notes.is_some();
     cx.caption_color(if modal_open {
         rune_kit_core::over(c.scrim, c.text_base)
     } else {
@@ -1243,6 +1241,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     source_picker_dialog(s, k, &mut overlays);
+    release_notes::dialog(s, k, &mut overlays);
 
     if let Some(pos) = s.broadcast_menu {
         let (backdrop, menu) = broadcast_menu(pos, cx.window_width(), cx.window_height(), k);
@@ -1693,12 +1692,40 @@ mod tests {
         click(&mut rt, "act-files");
         assert!(rt.state.files_modal_open);
         assert!(rt.find("files-modal-dialog").is_some());
-        click(&mut rt, "fm-pc-PC-02");
+        // Settles the opening animation first: the targets are too small to hit while they move.
+        rt.click("fm-pc-PC-02");
         assert!(!rt.state.files_targets().contains(&"PC-02".to_owned()));
-        click(&mut rt, "fm-options");
-        // Settles the opening animation first: the switch is too small to hit while it moves.
+        assert!(rt.find("fm-place-Belgeler").is_some());
+        rt.state.files.local.path = r"D:\Ders".into();
+        rt.state.files.local.entries = [("Sınav", true), ("a.txt", false)]
+            .map(|(name, is_dir)| elab_proto::messages::FxEntry { name: name.into(), is_dir, size: 1, modified: 0 })
+            .into();
+        rt.click("fm-tick-l-a.txt");
+        assert_eq!(rt.state.files.basket.len(), 1);
+        rt.click("fm-tick-all-l");
+        assert_eq!(rt.state.files.basket.len(), 2);
+        rt.click("fm-basket-clear");
+        assert!(rt.state.files.basket.is_empty());
+        rt.click("fm-dir-other");
+        assert!(rt.find("fm-class-dir").is_some());
+        rt.click("fm-dir-Belgeler");
+        assert!(rt.find("fm-class-dir").is_none(), "a picked folder is not shown twice");
+        rt.click("fm-mode-Collect");
+        assert!(rt.find("fm-places").is_none(), "nothing to pick on the teacher PC while collecting");
         rt.click("fm-by-student");
         assert!(rt.state.files.by_student_folder);
+        rt.click("fm-out-dir-pick");
+        assert!(rt.file_dialog().is_some_and(|(kind, _)| kind == rune::FileDialogKind::Folder));
+        rt.resolve_file_dialog(Some(r"D:\Sınav".into())).unwrap();
+        rt.frame(3.0);
+        assert_eq!(rt.state.files.out_dir.as_deref(), Some(r"D:\Sınav"));
+        rt.click("fm-out-dir-pick");
+        rt.resolve_file_dialog(Some(r"C:\Windows\Temp".into())).unwrap();
+        rt.frame(4.0);
+        assert_eq!(rt.state.files.out_dir.as_deref(), Some(r"D:\Sınav"), "a refused folder keeps the old one");
+        assert!(rt.state.files.notice.as_ref().is_some_and(|(ok, _)| !ok));
+        rt.click("fm-out-dir-default");
+        assert!(rt.state.files.out_dir.is_none());
         click(&mut rt, "btn-close-files");
         assert!(!rt.state.files_modal_open);
 
@@ -1766,6 +1793,52 @@ mod tests {
         assert!(rt.find("btn-retry-update").is_some());
         rt.click("btn-cancel-update");
         assert!(rt.state.update_job.is_none());
+    }
+
+    fn release(version: &str, entry: &str) -> elab_update::changelog::Release {
+        let text = format!("## [{version}] - 2026-12-23\n### Eklendi\n- {entry}\n### Çıkarıldı\n- Eski ekran.");
+        elab_update::changelog::parse(&text).unwrap().releases.remove(0)
+    }
+
+    #[test]
+    fn release_notes_open_after_an_update_and_close_for_good() {
+        let mut rt = headless_rt();
+        rt.state.show_release_notes_after_update(Vec::new());
+        assert!(rt.state.release_notes.is_none(), "nothing new");
+
+        let skipped = vec![release("0.2.0", "Yeni pencere."), release("0.1.9", "Yeni düğme.")];
+        rt.state.show_release_notes_after_update(skipped);
+        rt.frame(1.0);
+        assert!(rt.find("release-notes-dialog").is_some());
+        click(&mut rt, "btn-release-notes-ok");
+        assert!(rt.state.release_notes.is_none());
+        assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn long_release_notes_scroll_and_keep_the_button_in_the_window() {
+        let mut rt = headless_rt();
+        let many: Vec<_> = (1..60).rev().map(|n| release(&format!("0.1.{n}"), "Yeni bir özellik.")).collect();
+        rt.state.show_release_notes_after_update(many);
+        rt.frame(1.0);
+        rt.frame(2.0);
+        let (_, y) = rt.find("btn-release-notes-ok").unwrap();
+        assert!(y < 760.0, "{y}");
+        click(&mut rt, "btn-release-notes-ok");
+        assert!(rt.state.release_notes.is_none());
+    }
+
+    #[test]
+    fn release_notes_button_returns_to_settings() {
+        let mut rt = headless_rt();
+        rt.state.open_settings_tab(SettingsTab::Maintenance);
+        rt.frame(1.0);
+        rt.state.open_release_notes();
+        rt.frame(2.0);
+        assert!(!rt.state.settings_open);
+        assert!(rt.find("release-notes-dialog").is_some());
+        rt.state.close_release_notes();
+        assert!(rt.state.settings_open);
     }
 
     #[test]

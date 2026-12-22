@@ -644,8 +644,10 @@ pub(super) unsafe extern "system" fn low_level_kb_proc(code: i32, wparam: WPARAM
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let vk = kb.vkCode as u16;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
-            let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
+            let held = track_modifiers(HELD_MODIFIERS.load(Ordering::Relaxed), vk, is_down);
+            HELD_MODIFIERS.store(held, Ordering::Relaxed);
+            let ctrl = held & HELD_CTRL != 0 || unsafe { GetAsyncKeyState(0x11) } < 0;
+            let shift = held & HELD_SHIFT != 0 || unsafe { GetAsyncKeyState(0x10) } < 0;
             let alt = (kb.flags.0 & 0x20) != 0;
 
             // Emergency panel hotkey (Ctrl+Shift+F7) works both while locked and unlocked
@@ -668,17 +670,20 @@ pub(super) unsafe extern "system" fn low_level_kb_proc(code: i32, wparam: WPARAM
             let emg_h = HWND(EMERGENCY_HWND.load(Ordering::SeqCst) as *mut _);
             let emg_open = !emg_h.0.is_null() && unsafe { IsWindowVisible(emg_h).as_bool() };
             if !allow_injected {
-                // During fullscreen teacher broadcast, block all student keyboard input
-                // (the emergency panel needs typing, so it is exempt from this one).
-                if !emg_open && SHOW_ACTIVE.load(Ordering::Relaxed) && !SHOW_WINDOWED.load(Ordering::Relaxed) {
+                // The lock screen and a fullscreen broadcast close the keyboard: the program behind
+                // them may still have the focus. The emergency panel needs typing.
+                let win_key = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+                let covered = LOCK_ACTIVE.load(Ordering::Relaxed)
+                    || (SHOW_ACTIVE.load(Ordering::Relaxed) && !SHOW_WINDOWED.load(Ordering::Relaxed));
+                // Releases pass: a key held when the screen was covered would stay pressed.
+                if covered && !emg_open && (is_down || win_key) {
                     return LRESULT(1);
                 }
                 // Lock escape shortcuts stay blocked even while the emergency panel is open:
                 // it opens without a password, so it must not become a way to switch
                 // desktops/windows away from the lock screen.
                 if LOCK_ACTIVE.load(Ordering::Relaxed) {
-                    let blocked = vk == VK_LWIN.0
-                        || vk == VK_RWIN.0
+                    let blocked = win_key
                         || (alt && (vk == VK_TAB.0 || vk == VK_F4.0 || vk == VK_ESCAPE.0))
                         || (ctrl && vk == VK_ESCAPE.0);
                     if blocked {
