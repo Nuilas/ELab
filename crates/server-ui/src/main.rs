@@ -1693,7 +1693,7 @@ mod tests {
         assert!(!rt.state.files_targets().contains(&"PC-02".to_owned()));
         click(&mut rt, "fm-options");
         // Settles the opening animation first: the switch is too small to hit while it moves.
-        rt.click("fm-by-student").unwrap();
+        rt.click("fm-by-student");
         assert!(rt.state.files.by_student_folder);
         click(&mut rt, "btn-close-files");
         assert!(!rt.state.files_modal_open);
