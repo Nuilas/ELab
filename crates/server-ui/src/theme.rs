@@ -62,6 +62,8 @@ pub struct SettingsPalette {
     pub divider: Color,
     pub nav_active_bg: Color,
     pub nav_active_border: Color,
+    /// Selected list row (or drop target) lying directly on `content_bg`.
+    pub row_active_bg: Color,
     pub seg_bg: Color,
     pub seg_active_bg: Color,
     pub seg_border: Color,
@@ -80,6 +82,7 @@ impl SettingsPalette {
                 divider: Color::srgb_u8(0x27, 0x27, 0x27),
                 nav_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
                 nav_active_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
+                row_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
                 seg_bg: Color::srgb_u8(0x28, 0x28, 0x28),
                 seg_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
                 seg_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
@@ -88,16 +91,18 @@ impl SettingsPalette {
             }
         } else {
             Self {
-                sidebar_bg: Color::srgb_u8(0xF4, 0xF5, 0xF7).alpha(0.95),
-                content_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF).alpha(0.96),
+                // Opaque: the windows lie over live student screens.
+                sidebar_bg: Color::srgb_u8(0xF4, 0xF5, 0xF7),
+                content_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
                 card_bg: Color::srgb_u8(0xF9, 0xFA, 0xFB),
-                card_border: Color::srgb_u8(0xE5, 0xE7, 0xEB),
-                divider: Color::srgb_u8(0xEC, 0xEE, 0xF1),
+                card_border: Color::srgb_u8(0xD0, 0xD5, 0xDC),
+                divider: Color::srgb_u8(0xDA, 0xDE, 0xE4),
                 nav_active_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                nav_active_border: Color::srgb_u8(0xD8, 0xDC, 0xE2),
+                nav_active_border: Color::srgb_u8(0xC8, 0xCE, 0xD7),
+                row_active_bg: Color::srgb_u8(0xD9, 0xEC, 0xF3),
                 seg_bg: Color::srgb_u8(0xEC, 0xEE, 0xF2),
                 seg_active_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                seg_border: Color::srgb_u8(0xD8, 0xDC, 0xE2),
+                seg_border: Color::srgb_u8(0xC8, 0xCE, 0xD7),
                 accent: Color::srgb_u8(0x08, 0x91, 0xB2),
                 badge_fg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
             }
@@ -229,5 +234,25 @@ impl AppTheme {
             .mx(margin_x)
             .fill(self.colors.divider)
             .a11y_hidden()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_edges_and_selection_are_visible_in_both_themes() {
+        for dark in [true, false] {
+            let p = SettingsPalette::for_mode(dark);
+            assert!(p.sidebar_bg.a >= 1.0 && p.content_bg.a >= 1.0, "nothing behind shows through (dark: {dark})");
+            let contrast = |c: Color| {
+                let (a, b) = (c.luminance() + 0.05, p.content_bg.luminance() + 0.05);
+                a.max(b) / a.min(b)
+            };
+            for (name, c) in [("border", p.card_border), ("divider", p.divider), ("selected row", p.row_active_bg)] {
+                assert!(contrast(c) > 1.1, "{name} is lost on the background (dark: {dark})");
+            }
+        }
     }
 }

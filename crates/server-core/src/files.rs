@@ -48,8 +48,13 @@ pub enum TransferPhase {
     /// Percent sent; `None` = unknown.
     Running(Option<u8>),
     Done,
+    /// Finished, but not everything (or nothing) was there to take.
+    Partial,
     Failed,
 }
+
+/// Shown on every PC while the students are asked to save their work.
+pub const SAVE_WARNING_TEXT: &str = "kaydet uyarısı gösteriliyor";
 
 /// One PC's line in the teacher's file window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -117,7 +122,12 @@ impl PcSend {
         }
         // 100 % is reserved for "the PC confirmed every file".
         let percent = (queued.saturating_mul(100) / self.bytes.max(1)).min(99) as u8;
-        TransferRow { phase: TransferPhase::Running(Some(percent)), text: format!("%{percent}") }
+        let text = if self.waiting_since.is_some() {
+            format!("yazılıyor, {}/{} dosya", self.ok.len(), self.files.len())
+        } else {
+            format!("%{percent}")
+        };
+        TransferRow { phase: TransferPhase::Running(Some(percent)), text }
     }
 }
 
@@ -201,6 +211,11 @@ impl SendJob {
         self.pcs.iter().map(|(id, pc)| (id.clone(), pc.row())).collect()
     }
 
+    /// `(sent, total)` bytes per PC.
+    pub fn bytes_by_pc(&self) -> BTreeMap<String, (u64, u64)> {
+        self.pcs.iter().map(|(id, pc)| (id.clone(), (pc.queued.load(Ordering::Relaxed).min(pc.bytes), pc.bytes))).collect()
+    }
+
     /// PCs that did not get everything, with the files they still miss.
     pub fn failed_pcs(&self) -> Vec<(String, HashSet<String>)> {
         self.pcs
@@ -248,9 +263,23 @@ impl CollectProgress {
         } else if let Some(why) = problem {
             self.set(pc_id, TransferPhase::Failed, format!("{stored} dosya alındı; {why}"));
         } else {
-            let skipped = detail.split_once(", ").map(|(_, rest)| format!(", {rest}")).unwrap_or_default();
-            self.set(pc_id, TransferPhase::Done, format!("{stored} dosya{skipped}"));
+            // `N dosya gönderildi, M alınamadı (possible reasons); K program/kısayol atlandı`
+            let (detail, note) = match detail.split_once("; ") {
+                Some((detail, note)) => (detail, format!(", {note}")),
+                None => (detail, String::new()),
+            };
+            let left_out = detail.split_once(", ").map(|(_, rest)| rest.split(" (").next().unwrap_or(rest));
+            match left_out {
+                Some(rest) => self.set(pc_id, TransferPhase::Partial, format!("{stored} dosya alındı, {rest}{note}")),
+                None if stored == 0 => self.set(pc_id, TransferPhase::Partial, format!("alınacak dosya yok{note}")),
+                None => self.set(pc_id, TransferPhase::Done, format!("{stored} dosya{note}")),
+            }
         }
+    }
+
+    /// Files stored on the teacher PC so far.
+    pub fn stored_total(&self) -> usize {
+        self.stored.values().map(|(n, _)| n).sum()
     }
 
     fn open(row: &TransferRow) -> bool {
@@ -306,6 +335,8 @@ pub struct ActiveCollectJob {
     ignored: HashSet<(String, String)>,
     /// Picked entries (lower case): a PC may only send files that are or lie below one of them.
     only: Option<HashSet<String>>,
+    /// The PCs lock their screen once they are done; their cards have to show that.
+    pub lock_after: bool,
 }
 
 impl ActiveCollectJob {
@@ -323,6 +354,7 @@ impl ActiveCollectJob {
             running: HashMap::new(),
             ignored: HashSet::new(),
             only: None,
+            lock_after: false,
         }
     }
 
@@ -353,6 +385,21 @@ impl ActiveCollectJob {
         if let Some(at) = self.running.get_mut(pc_id) {
             *at = Instant::now();
         }
+    }
+
+    /// `(received, announced)` bytes per PC.
+    pub fn bytes_by_pc(&self) -> BTreeMap<String, (u64, u64)> {
+        let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for ((pc, _), meta) in &self.declared {
+            let total = &mut out.entry(pc.clone()).or_default().1;
+            *total = total.saturating_add(meta.size);
+        }
+        for (pc, received) in &self.total_received_by_pc {
+            if let Some(entry) = out.get_mut(pc) {
+                entry.0 = *received;
+            }
+        }
+        out
     }
 
     fn declared_bytes(&self) -> u64 {
@@ -575,6 +622,8 @@ mod tests {
         assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Waiting);
         job.pcs["PC-01"].queued.store(100, Ordering::Relaxed);
         assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Running(Some(99)));
+        assert_eq!(job.bytes_by_pc()["PC-01"], (100, 100));
+        assert_eq!(job.bytes_by_pc()["PC-02"], (0, 100));
 
         job.on_result("PC-01", true, "fx_put:a.txt: yeni ad a (2).txt");
         job.on_result("PC-01", true, &format!(r"fx_put:Ek\b.txt{FX_PUT_SKIPPED}"));
@@ -615,7 +664,15 @@ mod tests {
         assert_eq!(p.rows()["PC-03"].phase, TransferPhase::Failed);
         p.note_file("PC-04", "a.txt", None);
         p.finish("PC-04", true, "fx_get: 1 dosya gönderildi, 2 alınamadı (tür)");
-        assert_eq!(p.rows()["PC-04"].text, "1 dosya, 2 alınamadı (tür)");
+        assert_eq!(p.rows()["PC-04"].text, "1 dosya alındı, 2 alınamadı");
+        assert_eq!(p.rows()["PC-04"].phase, TransferPhase::Partial);
+        // Programs and shortcuts are never taken: a note, not a problem.
+        p.finish("PC-04", true, "fx_get: 1 dosya gönderildi; 3 program/kısayol atlandı");
+        assert_eq!(p.rows()["PC-04"].phase, TransferPhase::Done);
+        assert_eq!(p.rows()["PC-04"].text, "1 dosya, 3 program/kısayol atlandı");
+        p.finish("PC-05", true, "fx_get: 0 dosya gönderildi");
+        assert_eq!(p.rows()["PC-05"].phase, TransferPhase::Partial);
+        assert_eq!(p.stored_total(), 2);
         p.stop_pc("PC-01", "bağlantı koptu");
         p.stop_pc("PC-02", "bağlantı koptu");
         assert!(!p.is_active());
