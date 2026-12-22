@@ -24,10 +24,10 @@ use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
     FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
     FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
-    MAX_LISTING_ENTRIES, NO_USER_ON_SCREEN, PingMsg,
+    MAX_LISTING_ENTRIES, MAX_TIMER_SECS, NO_USER_ON_SCREEN, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
-use elab_proto::validate::ensure_not_system_folder;
+use elab_proto::validate::{ensure_not_system_folder, validate_lesson_url, validate_program};
 use elab_proto::{
     Frame, FrameKind, MAX_ENROLL_FRAME_BYTES, MAX_SESSION_FRAME_BYTES, PORT_DISCOVER_UDP,
     PORT_TLS_TCP, PROTOCOL_VERSION, decode_frame, encode_frame,
@@ -49,7 +49,7 @@ use zeroize::Zeroize;
 use crate::files::WriteOutcome;
 use crate::os_exec;
 use crate::reconnect_backoff_secs;
-use crate::state::{ClientConfig, ClientStore, PipeCommand};
+use crate::state::{ClientConfig, ClientStore, LessonTool, PipeCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EnrollClientStep1 {
@@ -382,6 +382,9 @@ fn restriction_diff(old: RestrictionState, new: RestrictionState) -> Vec<Restric
 /// Longest a lock or message waits for the screen helper (it is restarted every 2 s).
 const SCREEN_CONFIRM_WAIT: Duration = Duration::from_secs(5);
 
+/// Commands run one after another: a lesson tool that hangs may hold up a lock only this long.
+const TOOL_WAIT: Duration = Duration::from_secs(6);
+
 /// Dispatches an incoming `CommandMsg` from the teacher server to local OS/UI executors.
 pub fn execute_command(
     store: &ClientStore,
@@ -410,6 +413,28 @@ pub fn execute_command(
                 ScreenDelivery::Delivered => Ok("mesaj gösterildi".into()),
                 ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; mesaj oturum açılınca gösterilecek")),
                 ScreenDelivery::NoHelper => Err("mesaj ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
+            }
+        }
+        ClientAction::OpenUrl { url } => validate_lesson_url(&url)
+            .map_err(|e| e.to_string())
+            .and_then(|url| ui_pipe.run_tool(LessonTool::OpenUrl { url }, TOOL_WAIT, crate::win::has_logged_on_user)),
+        ClientAction::OpenApp { program } => validate_program(&program).map_err(|e| e.to_string()).and_then(|program| {
+            ui_pipe.run_tool(LessonTool::OpenApp { program }, TOOL_WAIT, crate::win::has_logged_on_user)
+        }),
+        ClientAction::CloseApps => {
+            ui_pipe.run_tool(LessonTool::CloseApps, TOOL_WAIT, crate::win::has_logged_on_user)
+        }
+        ClientAction::Mute { on } => {
+            ui_pipe.run_tool(LessonTool::Mute { on }, TOOL_WAIT, crate::win::has_logged_on_user)
+        }
+        ClientAction::Timer { seconds, text } => {
+            let seconds = seconds.min(MAX_TIMER_SECS);
+            ui_pipe.send(&PipeCommand::Timer { seconds, text: text.chars().take(80).collect() });
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                _ if seconds == 0 => Ok("sayaç kaldırıldı".into()),
+                ScreenDelivery::Delivered => Ok("sayaç gösterildi".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; sayaç oturum açılınca gösterilecek")),
+                ScreenDelivery::NoHelper => Err("sayaç ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
             }
         }
         ClientAction::Screenshot => {
@@ -1193,6 +1218,7 @@ async fn run_session<IO>(
         list_payload: true,
         signed_stream: true,
         file_browser: true,
+        lesson_tools: true,
     };
     if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
         return;

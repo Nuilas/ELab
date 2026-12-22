@@ -119,9 +119,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextW,
     GetWindowThreadProcessId, HICON, HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDYES, IMAGE_ICON, IsDialogMessageW, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
-    LLMHF_INJECTED, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, LWA_ALPHA, MB_ICONINFORMATION,
-    MB_OK, MB_TOPMOST, MB_YESNO, MSG, MSLLHOOKSTRUCT, MessageBoxW, PostMessageW,
+    IMAGE_ICON, IsDialogMessageW, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
+    LLMHF_INJECTED, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, LWA_ALPHA, MSG,
+    MSLLHOOKSTRUCT, PostMessageW,
     RegisterClassW, SendMessageW, SM_CXICON, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYICON,
     SM_CYSMICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
@@ -149,8 +149,11 @@ use crate::win::{
 };
 
 mod capture;
+mod lesson;
+mod paint;
 mod pipe_codec;
 mod service;
+mod student_ui;
 mod supervisor;
 mod system;
 mod ui_helper;
@@ -179,6 +182,8 @@ const WM_APP_SHOW_START: u32 = WM_APP + 6;
 const WM_APP_SHOW_REPAINT: u32 = WM_APP + 7;
 const WM_APP_SHOW_STOP: u32 = WM_APP + 8;
 const WM_APP_SHOW_COMMIT: u32 = WM_APP + 9;
+const WM_APP_NOTICE: u32 = WM_APP + 10;
+const WM_APP_TIMER: u32 = WM_APP + 11;
 
 const ID_EDIT_PASS: isize = 201;
 const ID_BTN_UNLOCK: isize = 202;

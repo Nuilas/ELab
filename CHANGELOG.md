@@ -5,6 +5,14 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Kilit ekranı ve öğretmen mesajı yenilendi: büyük yazı, okunaklı kart ve bağlantı için ayrı düğme.
+
+### Düzeltildi
+
+- Öğrenciye gönderilen mesaj, seçilen süre dolunca gerçekten kendiliğinden kapanıyor.
+
 ## [0.1.1-beta.8] - 2026-12-23
 
 ### Eklendi

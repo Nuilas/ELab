@@ -158,6 +158,7 @@ pub struct LiveSessions {
     pub bundled_client: Option<crate::update_job::BundledClientPackage>,
     /// Set by `POST /api/update/restart`; the teacher UI performs the restart.
     pub restart_for_update: bool,
+    pub timer: Option<crate::lesson::LessonTimer>,
     /// Active teacher screen broadcast (dropped/aborted on stop or replacement).
     pub broadcast: Option<ActiveBroadcast>,
     /// Optional platform screen capture callback registered by `ELab.exe`.
@@ -285,6 +286,13 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::Update { .. } => "update",
         ClientAction::Uninstall { .. } => "uninstall",
         ClientAction::Config { .. } => "config",
+        ClientAction::OpenUrl { .. } => "open_url",
+        ClientAction::OpenApp { .. } => "open_app",
+        ClientAction::CloseApps => "close_apps",
+        ClientAction::Mute { on: true } => "mute",
+        ClientAction::Mute { on: false } => "unmute",
+        ClientAction::Timer { seconds: 0, .. } => "timer_stop",
+        ClientAction::Timer { .. } => "timer",
     }
 }
 
@@ -314,6 +322,8 @@ pub struct ClientTx {
     pub signed_stream: bool,
     /// `Hello.file_browser`: the client answers `FxList`/`FxOp` and honours the overwrite policy.
     pub file_browser: bool,
+    /// `Hello.lesson_tools`: the client knows the commands of `ClientAction::needs_lesson_tools`.
+    pub lesson_tools: bool,
     /// Bounded `request_id -> (short action name, expected results)` ring for this session
     /// (dropped on disconnect). A file job answers once per file under one id.
     pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
@@ -670,6 +680,7 @@ impl ClientTx {
             list_payload: false,
             signed_stream: false,
             file_browser: false,
+            lesson_tools: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
@@ -743,6 +754,10 @@ impl ClientTx {
     /// (e.g. the update job) **before** the command can reach the client.
     pub async fn send_action_with_id(&self, req_id: String, action: ClientAction) -> Result<String, String> {
         let action_name = client_action_short_name(&action);
+        if action.needs_lesson_tools() && !self.lesson_tools {
+            // It would drop the command without a word (AGENTS.md §4.6).
+            return Err("istemci sürümü bu komutu bilmiyor; istemciyi güncelleyin".to_owned());
+        }
         let (header_json, payload) = encode_list_header(CommandMsg {
             request_id: req_id.clone(),
             action,
@@ -1548,7 +1563,7 @@ where
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<Frame>(32);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let (generation, cfg_action, sites_action, auto_show_frame, session_tx) = {
+    let (generation, cfg_action, sites_action, timer_action, auto_show_frame, session_tx) = {
         let mut h = hub.lock().await;
         let mut s = sessions.lock().await;
         // Re-verify certificate registration under the combined lock so a host revoked while
@@ -1578,6 +1593,7 @@ where
         rec.os_edition = sanitize_display_text(&hello.os_edition, 48);
         rec.is_win10 = hello.is_win10;
         rec.online = true;
+        rec.last_seen_unix = chrono::Utc::now().timestamp();
         rec.locked = hello.locked;
         rec.mac = sanitize_display_text(&hello.mac, 32);
         rec.ip = sanitize_display_text(&hello.ip, 48);
@@ -1605,6 +1621,8 @@ where
         tx.list_payload = hello.list_payload;
         tx.signed_stream = hello.signed_stream;
         tx.file_browser = hello.file_browser;
+        tx.lesson_tools = hello.lesson_tools;
+        let timer = s.timer.as_ref().filter(|_| tx.lesson_tools).and_then(|t| t.action_for(&host_id));
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
@@ -1644,7 +1662,7 @@ where
         } else {
             None
         };
-        (g, cfg, sites, show_frame, tx)
+        (g, cfg, sites, timer, show_frame, tx)
     };
     // Push authoritative server config (emergency Argon2id hash, hotkey, safety-net) on every Hello.
     let _ = session_tx.send_action(cfg_action).await;
@@ -1653,6 +1671,9 @@ where
         && let Err(e) = session_tx.send_action(sites_action).await
     {
         audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
+    }
+    if let Some(timer) = timer_action {
+        let _ = session_tx.send_action(timer).await;
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
         let _ = session_tx.send_control(show_frame).await;
@@ -1798,6 +1819,7 @@ where
                         host.service_ram_mb = finite(p.service_ram_mb);
                         host.helper_ram_mb = finite(p.helper_ram_mb);
                         host.cpu_percent = finite(p.cpu_percent);
+                        host.last_seen_unix = chrono::Utc::now().timestamp();
                         host.freeze.overlay_used_mb = p.overlay_used_mb;
                     }
                 }
@@ -2206,6 +2228,7 @@ where
             let remote_ended = s.remote.on_disconnect(&host_id);
             if let Some(host) = h.hosts.get_mut(&host_id) {
                 host.online = false;
+                host.last_seen_unix = chrono::Utc::now().timestamp();
             }
             if let Some(e) = remote_ended {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "remote.ended", &host_id, &e.reason);
@@ -2397,6 +2420,19 @@ mod tests {
     use rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
+    #[tokio::test]
+    async fn an_old_client_is_not_sent_commands_it_would_drop() {
+        let (control, mut sent) = mpsc::channel(4);
+        let (bulk, _bulk) = mpsc::channel(4);
+        let mut old = ClientTx::new(control, bulk, 1, String::new());
+        assert!(old.send_action(ClientAction::Mute { on: true }).await.is_err());
+        assert!(sent.try_recv().is_err());
+        assert_eq!(old.pending_action_count(), 0);
+        old.lesson_tools = true;
+        assert!(old.send_action(ClientAction::Mute { on: true }).await.is_ok());
+        assert!(sent.try_recv().is_ok());
+    }
+
     #[test]
     fn one_pc_cannot_take_every_connection() {
         let peers = PeerSlots::default();
@@ -2529,6 +2565,7 @@ mod tests {
             list_payload: true,
             signed_stream: true,
             file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2614,6 +2651,7 @@ mod tests {
             list_payload: true,
             signed_stream: true,
             file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,
@@ -2725,6 +2763,7 @@ mod tests {
             list_payload: true,
             signed_stream: true,
             file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,
@@ -2877,6 +2916,7 @@ mod tests {
             list_payload: true,
             signed_stream: true,
             file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,

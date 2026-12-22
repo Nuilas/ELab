@@ -10,6 +10,7 @@ pub mod broadcast;
 pub mod browse;
 pub mod files;
 pub mod hub;
+pub mod lesson;
 pub mod remote;
 pub mod rest;
 pub mod store;
@@ -69,6 +70,7 @@ mod tests {
             cert_sha256: String::new(),
             app_version: String::new(),
             last_result: None,
+            last_seen_unix: 0,
         }
     }
 

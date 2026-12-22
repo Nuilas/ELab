@@ -86,20 +86,9 @@ pub(super) unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam:
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let brush = CreateSolidBrush(COLORREF(0x00241A12));
-            FillRect(hdc, &rc, brush);
-            let _ = DeleteObject(brush.into());
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FF_F5F0));
-            let custom = LOCK_TEXT.lock().ok().map(|s| s.clone()).unwrap_or_default();
-            let label = if custom.is_empty() {
-                "Bilgisayar öğretmen tarafından kilitlendi.".to_owned()
-            } else {
-                format!("Bilgisayar öğretmen tarafından kilitlendi — {custom}")
-            };
-            let mut wtext = wide(&label);
-            let n = wtext.len().saturating_sub(1);
-            let _ = DrawTextW(hdc, &mut wtext[..n], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let note = LOCK_TEXT.lock().ok().map(|s| s.clone()).unwrap_or_default();
+            let dpi = (windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as i32).max(96);
+            paint::buffered(hdc, rc, |dc| paint::lock_screen(dc, rc, dpi, &note));
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         },

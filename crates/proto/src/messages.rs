@@ -58,6 +58,10 @@ pub struct HelloMsg {
     /// `FxGetHeader::names`. Older clients ignore all of them (and always overwrite).
     #[serde(default)]
     pub file_browser: bool,
+    /// The client runs the lesson tools ([`ClientAction::needs_lesson_tools`]). Older clients would
+    /// drop these commands without an answer.
+    #[serde(default)]
+    pub lesson_tools: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,6 +207,30 @@ pub enum ClientAction {
         sites_enabled: bool,
         sites_version: u64,
     },
+    /// Opens a web page in the student's browser (`validate::validate_lesson_url`).
+    OpenUrl { url: String },
+    /// Starts a program as the logged-on student, never with arguments
+    /// (`validate::validate_program`).
+    OpenApp { program: String },
+    /// Asks every open window to close, as if the student had clicked its ✕: programs still ask
+    /// about unsaved work.
+    CloseApps,
+    Mute { on: bool },
+    /// Countdown on the student's screen; 0 seconds removes it.
+    Timer { seconds: u32, text: String },
+}
+
+/// Longest countdown (6 hours).
+pub const MAX_TIMER_SECS: u32 = 6 * 3600;
+
+impl ClientAction {
+    /// Commands that only clients with `HelloMsg::lesson_tools` know.
+    pub fn needs_lesson_tools(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenUrl { .. } | Self::OpenApp { .. } | Self::CloseApps | Self::Mute { .. } | Self::Timer { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

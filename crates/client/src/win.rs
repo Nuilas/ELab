@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering as StdOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use elab_proto::messages::PowerKind;
+use elab_proto::messages::{NO_USER_ON_SCREEN, PowerKind};
 use elab_proto::remote::{RemoteCursor, RemoteTile};
 
 /// Marker written into `MOUSEINPUT.dwExtraInfo` / `KEYBDINPUT.dwExtraInfo` by ELab's own
@@ -47,7 +47,7 @@ pub fn injected_key_allowed(
         && extra_info == ELAB_INPUT_TAG
 }
 
-use crate::state::PipeCommand;
+use crate::state::{LessonTool, PipeCommand};
 
 #[cfg(windows)]
 pub mod safe_fs;
@@ -276,6 +276,12 @@ pub struct UiPipeHandle {
     service_mode: StdAtomicBool,
     /// The verified helper is connected to the command pipe.
     helper_connected: StdAtomicBool,
+    /// Running countdown `(end, text)`, shown again with the time that is left.
+    sticky_timer: Mutex<Option<(std::time::Instant, String)>>,
+    tool_seq: std::sync::atomic::AtomicU64,
+    /// Answers `(id, ok, message)` nobody has picked up yet.
+    tool_results: Mutex<VecDeque<(u64, bool, String)>>,
+    tool_cv: Condvar,
 }
 
 /// Bound for queued helper commands while no helper is connected (prevents unbounded growth
@@ -333,6 +339,12 @@ impl UiPipeHandle {
                     sq.clear();
                     sq.push(PipeCommand::RemoteStop);
                     self.secure_cv.notify_one();
+                }
+            }
+            PipeCommand::Timer { seconds, text } => {
+                if let Ok(mut g) = self.sticky_timer.lock() {
+                    let end = std::time::Instant::now() + Duration::from_secs(u64::from(*seconds));
+                    *g = (*seconds > 0).then(|| (end, text.clone()));
                 }
             }
             PipeCommand::RemoteInput { .. } => {
@@ -416,7 +428,9 @@ impl UiPipeHandle {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let waiting = self.pending.lock().is_ok_and(|q| {
-                q.iter().any(|c| matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. }))
+                q.iter().any(|c| {
+                    matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. } | PipeCommand::Timer { .. })
+                })
             });
             if self.helper_connected.load(StdOrdering::Acquire) && !waiting {
                 return ScreenDelivery::Delivered;
@@ -431,6 +445,56 @@ impl UiPipeHandle {
         }
     }
 
+    /// Runs a lesson tool in the student's session and waits for what became of it. Unlike a lock
+    /// it never waits for a logon: a page that opens after the lesson would only confuse.
+    pub fn run_tool(
+        &self,
+        tool: LessonTool,
+        timeout: Duration,
+        user_logged_on: impl Fn() -> bool,
+    ) -> Result<String, String> {
+        if !user_logged_on() {
+            return Err(NO_USER_ON_SCREEN.into());
+        }
+        if !self.is_helper_connected() {
+            return Err("ekran yardımcısı bağlı değil".into());
+        }
+        let id = self.tool_seq.fetch_add(1, StdOrdering::Relaxed) + 1;
+        self.send(&PipeCommand::Tool { id, tool });
+        let deadline = std::time::Instant::now() + timeout;
+        let mut results = self.tool_results.lock().map_err(|_| "iç hata")?;
+        loop {
+            if let Some(pos) = results.iter().position(|(got, ..)| *got == id) {
+                return match results.remove(pos) {
+                    Some((_, true, message)) => Ok(message),
+                    Some((_, false, message)) => Err(message),
+                    None => Err("iç hata".into()),
+                };
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            results = self.tool_cv.wait_timeout(results, left).map_err(|_| "iç hata")?.0;
+        }
+        drop(results);
+        if let Ok(mut q) = self.pending.lock() {
+            q.retain(|c| !matches!(c, PipeCommand::Tool { id: queued, .. } if *queued == id));
+        }
+        Err("öğrenci ekranı yanıt vermedi".into())
+    }
+
+    pub fn store_tool_result(&self, id: u64, ok: bool, message: String) {
+        const MAX_UNREAD: usize = 16;
+        if let Ok(mut results) = self.tool_results.lock() {
+            if results.len() >= MAX_UNREAD {
+                results.pop_front();
+            }
+            results.push_back((id, ok, message.chars().take(200).collect()));
+            self.tool_cv.notify_all();
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         self.sticky_lock.lock().map(|g| g.is_some()).unwrap_or(false)
     }
@@ -441,6 +505,10 @@ impl UiPipeHandle {
         let overlay = self.sticky_overlay.lock().ok().and_then(|g| g.clone());
         let show = self.sticky_show.lock().ok().and_then(|g| *g);
         let remote = self.sticky_remote.lock().ok().and_then(|g| *g);
+        let timer = self.sticky_timer.lock().ok().and_then(|g| g.clone()).and_then(|(end, text)| {
+            let left = end.saturating_duration_since(std::time::Instant::now()).as_secs();
+            (left > 0).then_some(PipeCommand::Timer { seconds: left as u32, text })
+        });
         if let Ok(mut q) = self.pending.lock() {
             q.retain(|c| {
                 !matches!(
@@ -452,9 +520,10 @@ impl UiPipeHandle {
                         | PipeCommand::ShowStop
                         | PipeCommand::RemoteStart { .. }
                         | PipeCommand::RemoteStop
+                        | PipeCommand::Timer { .. }
                 )
             });
-            let mut front = Vec::new();
+            let mut front: Vec<PipeCommand> = timer.into_iter().collect();
             if let Some((width, height, windowed)) = show {
                 front.push(PipeCommand::ShowStart { width, height, windowed });
             }
@@ -985,6 +1054,47 @@ mod tests {
         assert!(p.is_locked());
         p.send(&PipeCommand::Unlock);
         assert!(!p.is_locked());
+    }
+
+    #[test]
+    fn a_countdown_is_replayed_with_the_time_that_is_left() {
+        let p = UiPipeHandle::new();
+        p.send(&PipeCommand::Timer { seconds: 600, text: "Etkinlik".into() });
+        let _ = p.drain_queued();
+        p.replay_sticky_state();
+        let q = p.drain_queued();
+        assert!(matches!(&q[..], [PipeCommand::Timer { seconds: 595..=600, text }] if text == "Etkinlik"), "{q:?}");
+        p.send(&PipeCommand::Timer { seconds: 0, text: String::new() });
+        let _ = p.drain_queued();
+        p.replay_sticky_state();
+        assert!(p.drain_queued().is_empty());
+    }
+
+    #[test]
+    fn a_lesson_tool_reports_its_own_result() {
+        let mute = || LessonTool::Mute { on: true };
+        let p = std::sync::Arc::new(UiPipeHandle::new());
+        assert_eq!(p.run_tool(mute(), Duration::ZERO, || false), Err(NO_USER_ON_SCREEN.into()));
+        assert!(p.run_tool(mute(), Duration::ZERO, || true).is_err(), "no helper");
+        p.set_helper_connected(true);
+        assert!(p.run_tool(mute(), Duration::ZERO, || true).is_err(), "no answer");
+        assert!(p.drain_queued().is_empty(), "a tool nobody waits for is not run later");
+
+        let helper = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                loop {
+                    if let Some(PipeCommand::Tool { id, .. }) = p.drain_queued().first() {
+                        p.store_tool_result(id - 1, false, "eski".into());
+                        p.store_tool_result(*id, true, "ses kapatıldı".into());
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            })
+        };
+        assert_eq!(p.run_tool(mute(), Duration::from_secs(30), || true), Ok("ses kapatıldı".into()));
+        helper.join().unwrap();
     }
 
     #[test]

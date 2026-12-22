@@ -283,6 +283,9 @@ pub fn start_pipe_and_supervisor_win(
                     PipeReply::RemoteStatus { ok, message } => {
                         sup_pipe_wake.push_remote_status(ok, message);
                     }
+                    PipeReply::ToolResult { id, ok, message } => {
+                        sup_pipe_wake.store_tool_result(id, ok, message);
+                    }
                     _ => {}
                 }
             }

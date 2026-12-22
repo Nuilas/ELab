@@ -218,6 +218,8 @@ fn rotate_audit_if_needed(path: &Path) -> std::io::Result<()> {
     fs::rename(path, &p1)
 }
 
+const PREFS_FILE: &str = "ui.json";
+
 pub struct ServerStore {
     pub dir: PathBuf,
 }
@@ -311,8 +313,17 @@ impl ServerStore {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("layout.json bozuk: {e}")))?;
         }
 
+        hub.prefs = fs::read(self.dir.join(PREFS_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+
         self.save_state(&hub)?;
         Ok(hub)
+    }
+
+    pub fn save_prefs(&self, prefs: &crate::lesson::TeacherPrefs) -> std::io::Result<()> {
+        write_atomic(&self.dir.join(PREFS_FILE), &encode_json(prefs)?)
     }
 
     pub fn save_state(&self, hub: &ServerHub) -> std::io::Result<()> {

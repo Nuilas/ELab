@@ -83,6 +83,9 @@ pub struct HostRecord {
     /// Outcome of the most recent non-update command executed on this student PC (AGENTS §5.6).
     #[serde(default)]
     pub last_result: Option<LastCommandResult>,
+    /// When the PC was last connected (Unix seconds); 0 = never.
+    #[serde(default)]
+    pub last_seen_unix: i64,
 }
 
 impl HostRecord {
@@ -122,6 +125,7 @@ impl HostRecord {
             cert_sha256: cert_sha256.to_owned(),
             app_version: String::new(),
             last_result: None,
+            last_seen_unix: 0,
         }
     }
 }
@@ -202,6 +206,7 @@ pub struct ServerHub {
     /// Newest version whose release notes the teacher has closed. A new installation has
     /// nothing to announce; empty = updated from a version that did not record it.
     pub notes_seen_version: String,
+    pub prefs: crate::lesson::TeacherPrefs,
 }
 
 impl ServerHub {
@@ -234,6 +239,7 @@ impl ServerHub {
             broadcast_active: false,
             client_secrets: BTreeMap::new(),
             notes_seen_version: env!("CARGO_PKG_VERSION").into(),
+            prefs: crate::lesson::TeacherPrefs::default(),
         }
     }
 

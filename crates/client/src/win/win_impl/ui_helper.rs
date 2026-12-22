@@ -3,39 +3,6 @@
 
 use super::*;
 
-pub(super) fn show_student_message_async(text: String) {
-    std::thread::spawn(move || {
-        let link = text
-            .split_whitespace()
-            .find(|tok| is_safe_message_url(tok))
-            .map(str::to_owned);
-        let title = wide("Öğretmen Mesajı — ELab");
-        let body = wide(&text);
-        unsafe {
-            if let Some(url) = link {
-                let ans = MessageBoxW(
-                    None,
-                    PCWSTR(body.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST,
-                );
-                if ans == IDYES {
-                    let open = wide("open");
-                    let wurl = wide(&url);
-                    ShellExecuteW(None, PCWSTR(open.as_ptr()), PCWSTR(wurl.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                }
-            } else {
-                let _ = MessageBoxW(
-                    None,
-                    PCWSTR(body.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-                );
-            }
-        }
-    });
-}
-
 /// Places the `Öğrenci Klasörü (O)` desktop shortcut at the bottom-right corner of the
 /// primary monitor work area via the official Windows Shell COM API (`IFolderView`).
 /// Best-effort: silently no-ops if `O:\` is absent, Explorer is not ready, or Auto Arrange is on.
@@ -297,6 +264,8 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         }
         EMERGENCY_HWND.store(emg_hwnd.0 as isize, Ordering::SeqCst);
 
+        student_ui::create_student_windows(hinst.into())?;
+
         let _ = CreateWindowExW(
             Default::default(),
             PCWSTR(wide("STATIC").as_ptr()),
@@ -470,11 +439,23 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 let h = HWND(LOCK_HWND.load(Ordering::SeqCst) as *mut _);
                                 let _ = PostMessageW(Some(h), WM_APP_LOCK_HIDE, WPARAM(0), LPARAM(0));
                             }
-                            PipeCommand::ShowMessage { text, .. } => show_student_message_async(text),
+                            PipeCommand::ShowMessage { text, timeout_s } => student_ui::show_notice(text, timeout_s),
+                            PipeCommand::Timer { seconds, text } => student_ui::show_countdown(seconds, text),
+                            PipeCommand::Tool { id, tool } => {
+                                // On its own thread: a slow program must not hold up the lock.
+                                std::thread::spawn(move || {
+                                    let (ok, message) = match lesson::run_lesson_tool(&tool) {
+                                        Ok(message) => (true, message),
+                                        Err(message) => (false, message),
+                                    };
+                                    queue_helper_reply(PipeReply::ToolResult { id, ok, message });
+                                });
+                            }
                             PipeCommand::ShowSaveCountdown { seconds } => {
-                                show_student_message_async(format!(
+                                let text = format!(
                                     "Öğretmen {seconds} saniye içinde dosyaları toplayacak. Lütfen açık belgelerinizi kaydedin!"
-                                ));
+                                );
+                                student_ui::show_notice(text, Some(seconds));
                             }
                             PipeCommand::SetKvkkOverlay { text } => {
                                 if let Ok(mut g) = KVKK_TEXT.lock() {
