@@ -372,7 +372,8 @@ impl AppState {
         }
     }
 
-    #[cfg(test)]
+    /// Made-up class for the tests and for looking at the window (`ELAB_DEMO=1`, debug builds).
+    #[cfg(any(test, debug_assertions))]
     pub fn sample_lab() -> Self {
         let apps = [
             "Microsoft Word",

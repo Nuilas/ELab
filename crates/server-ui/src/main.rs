@@ -1521,15 +1521,31 @@ mod single_instance {
     }
 }
 
+/// Debug builds started with `ELAB_DEMO=1` show a made-up class and never open a port, a file of
+/// the real server or the tray: this is how the window is looked at on a developer PC.
+fn is_demo() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ELAB_DEMO").is_some()
+}
+
 fn main() {
+    let demo = is_demo();
     #[cfg(windows)]
-    let _single_instance = match single_instance::acquire() {
-        Some(g) => g,
-        None => return,
+    let _single_instance = if demo {
+        None
+    } else {
+        match single_instance::acquire() {
+            Some(g) => Some(g),
+            None => return,
+        }
     };
 
     rune::text::add_static_font(IBM_PLEX_MONO_TTF);
     rune::text::set_language(Some("tr"));
+
+    #[cfg(debug_assertions)]
+    let initial: fn() -> AppState = if demo { AppState::sample_lab } else { AppState::live_initial };
+    #[cfg(not(debug_assertions))]
+    let initial: fn() -> AppState = AppState::live_initial;
 
     let app = rune::App::new(AppSpec {
         families: ("Inter", "IBM Plex Mono"),
@@ -1541,11 +1557,16 @@ fn main() {
             ("enroll", |s: &mut AppState| s.open_settings_tab(SettingsTab::Enroll)),
             ("settings", |s: &mut AppState| s.settings_open = true),
         ],
-        ..AppSpec::new("ELab — BT Lab 1", (1280.0, 760.0), AppState::live_initial, view)
+        ..AppSpec::new("ELab — BT Lab 1", (1280.0, 760.0), initial, view)
     })
-    .titlebar(rune::Titlebar::new(theme::TITLEBAR_HEIGHT))
-    .global_shortcut("ctrl+shift+f8", |s: &mut AppState, _| s.toggle_broadcast_freeze())
-    .keep_running();
+    .titlebar(rune::Titlebar::new(theme::TITLEBAR_HEIGHT));
+    if demo {
+        app.run();
+        return;
+    }
+    let app = app
+        .global_shortcut("ctrl+shift+f8", |s: &mut AppState, _| s.toggle_broadcast_freeze())
+        .keep_running();
 
     let handle = app.handle();
     remote_viewer::install_main_window_icon_watcher();
