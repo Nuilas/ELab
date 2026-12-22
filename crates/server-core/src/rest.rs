@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::audit::AuditEntry;
 use crate::files::{ActiveCollectJob, CollectSlot, TransferPhase};
-use crate::hub::{LayoutPosition, ServerHub, TargetSelector};
+use crate::hub::{HubError, LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
 use crate::transport::{LiveSessions, wake_all};
 
@@ -248,24 +248,36 @@ async fn revoke_host(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp {
-        return Err(StatusCode::FORBIDDEN);
+    let actor = {
+        let hub = st.hub.lock().await;
+        let (role, actor) = authenticate(&headers, &hub)?;
+        if role == AuthRole::Mcp {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        actor
+    };
+    revoke_live_host(&st, &actor, &id).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes a PC from the class: its certificate is refused from now on, its connection ends and
+/// what it was part of (broadcast, file work, remote view) stops.
+pub async fn revoke_live_host(st: &SharedHub, actor: &str, id: &str) -> Result<(), HubError> {
+    {
+        let mut hub = st.hub.lock().await;
+        hub.revoke_host(actor, id)?;
+        st.persist(&hub);
     }
-    hub.revoke_host(&actor, &id).map_err(|_| StatusCode::NOT_FOUND)?;
-    st.persist(&hub);
-    drop(hub);
     let mut stop_broadcast_targets: Vec<crate::transport::ClientTx> = Vec::new();
     let mut stopped_student_broadcast = false;
     {
         let mut s = st.sessions.lock().await;
-        if let Some(tx) = s.senders.remove(&id) {
+        if let Some(tx) = s.senders.remove(id) {
             let _ = tx.shutdown.send(true);
         }
         if s.broadcast
             .as_ref()
-            .is_some_and(|b| b.source_host_id.as_deref() == Some(id.as_str()))
+            .is_some_and(|b| b.source_host_id.as_deref() == Some(id))
         {
             let _ = s.broadcast.take();
             stopped_student_broadcast = true;
@@ -278,19 +290,19 @@ async fn revoke_host(
                 &active.excluded_hosts,
             ));
         }
-        s.thumbs.remove(&id);
-        s.fail_file_work(&id);
-        let _ = s.remote.on_disconnect(&id);
+        s.thumbs.remove(id);
+        s.fail_file_work(id);
+        let _ = s.remote.on_disconnect(id);
     }
     if stopped_student_broadcast {
         let mut hub = st.hub.lock().await;
         hub.broadcast_active = false;
-        hub.audit.record(&actor, "broadcast.source_revoked", vec![id.clone()], "stopped");
+        hub.audit.record(actor, "broadcast.source_revoked", vec![id.to_owned()], "stopped");
         st.persist(&hub);
         drop(hub);
         crate::transport::send_show_stop(stop_broadcast_targets).await;
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn get_screenshot(

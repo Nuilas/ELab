@@ -1451,7 +1451,7 @@ fn offline_line(offline: &[&PcEntry], k: &Kit) -> Option<El> {
     if offline.is_empty() {
         return None;
     }
-    let names = offline.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ");
+    let names = offline.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
     let line = text(format!("Kapalı ({}): {names}", offline.len())).font(k.ty.small).color(k.c.text_faint).wrap();
     Some(row().w_full().px(10.0).py(10.0).child(line))
 }
@@ -1468,7 +1468,7 @@ fn pc_picker(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         let r = row()
             .key(format!("fm-target-{}", p.id))
             .role("option")
-            .label(p.id.clone())
+            .label(p.name().to_owned())
             .focusable(true)
             .w_full()
             .h(BIG_ROW_H)
@@ -1478,7 +1478,7 @@ fn pc_picker(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             .radius(6.0)
             .on_press(move |st: &mut AppState| st.choose_files_target(Some(target.clone())))
             .child(icon(&icons::MONITOR, 16.0).color(sp.accent))
-            .child(text(p.id.clone()).font(k.ty.small_medium).color(c.text_base))
+            .child(text(p.name().to_owned()).font(k.ty.small_medium).color(c.text_base))
             .child(el().grow(1.0))
             .child(text("Aç ›").font(k.ty.small).color(c.text_muted));
         list = list.child(k.surface_state(r, State::Rest, Color::TRANSPARENT, c.hover, c.pressed, true));
@@ -1678,7 +1678,7 @@ fn class_row(s: &AppState, p: &PcEntry, sp: SettingsPalette, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(p.id.clone()).font(k.ty.small_medium).color(color).truncate());
+        .child(text(p.name().to_owned()).font(k.ty.small_medium).color(color).truncate());
     let mut side = Vec::new();
     if let Some(r) = fm.row(&p.id) {
         let (line, color) = row_text(fm, &p.id, r, k);
@@ -1713,7 +1713,7 @@ fn class_row(s: &AppState, p: &PcEntry, sp: SettingsPalette, k: &Kit) -> El {
         .on_press(toggle(p.id.clone()))
         .child(
             Checkbox::new(checked)
-                .label(p.id.clone())
+                .label(p.name().to_owned())
                 .hide_label()
                 .disabled(!on)
                 .on_toggle(toggle(p.id.clone()))
@@ -2047,7 +2047,7 @@ fn one_pc_cards(s: &AppState, id: &str, surface: Color, sp: SettingsPalette, k: 
     let other = button("fm-target", "Başka bilgisayar", ButtonVariant::Ghost, false, k, |st| st.choose_files_target(None));
     let right = card(if fm.drop_hover == Some(true) { sp.row_active_bg } else { surface }, sp)
         .key("fm-right")
-        .child(title(id).child(el().grow(1.0)).child(other))
+        .child(title(&s.name_of(id)).child(el().grow(1.0)).child(other))
         .child(pc_view(s, sp, k));
     [left, sends_drops(right)]
 }
@@ -2162,7 +2162,6 @@ pub(crate) fn files_view(s: &AppState, dark: bool, k: &Kit) -> El {
     col()
         .w_full()
         .max_w(1160.0)
-        .h(680.0)
         .min_h(0.0)
         .radius(12.0)
         .fill(surface)

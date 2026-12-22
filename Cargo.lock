@@ -994,7 +994,6 @@ dependencies = [
  "elab-server-core",
  "elab-stream",
  "elab-update",
- "procwatch",
  "rune",
  "rune-kit-core",
  "serde_json",

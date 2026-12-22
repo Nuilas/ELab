@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! "Yenilikler": what an update added, fixed and removed. Opens by itself once after an update
-//! (plan.md §8.1) and from Ayarlar → Bakım. The text is `CHANGELOG.md`, built into `ELab.exe`.
+//! (plan.md §8.1) and from Ayarlar → Güncelleme ve yedek. The text is `CHANGELOG.md`, built into `ELab.exe`.
 
 #![forbid(unsafe_code)]
 

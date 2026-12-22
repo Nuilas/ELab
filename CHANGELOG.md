@@ -7,10 +7,31 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ### Eklendi
 
+- Ana ekran baştan tasarlandı: komutlar üstte, sınıf ortada, seçilen bilgisayarın bilgileri sağda.
+- Bilgisayar seçilmediğinde komutlar tüm sınıfa gider; kime gideceği sol üstte her zaman yazar.
+- Sınıf, masaların gerçek yerine göre dizilebiliyor; bilgisayarlar sürüklenerek yerleştiriliyor.
+- Web sayfası ya da program tüm sınıfta tek tıkla açılıyor; sık kullanılanlar listeye kaydediliyor.
+- Öğrencilerin açık programları tek komutla kapatılabiliyor.
+- Öğrenci ekranlarında görünen geri sayım başlatılabiliyor.
+- Öğrenci bilgisayarlarının sesi topluca kapatılıp açılabiliyor.
+- Kilit ekranına özel yazı eklenebiliyor; sık kullanılan yazılar ve mesajlar kaydediliyor.
+- Bilgisayarlara ad verilebiliyor, seçilenler grup olarak kaydedilip yeniden seçilebiliyor.
+- Rastgele öğrenci seçiliyor ve ekranı istenirse sınıfa gösteriliyor.
+- Öğrenci ekranının görüntüsü Belgeler'deki ELab Ekran Görüntüleri klasörüne kaydedilebiliyor.
+- Ctrl+K ile komut, bilgisayar ve kayıtlı öğe aranıyor; F1 bütün kısayolları gösteriyor.
+- Sınıfı normale döndür komutu yayını, süreyi, kilidi, internet engelini ve sessizi birlikte kaldırıyor.
+- Kullanılmayan bilgisayarın kaydı ana ekrandan silinebiliyor.
+- Laboratuvarın adı Ayarlar'dan değiştirilebiliyor.
 - Kilit ekranı ve öğretmen mesajı yenilendi: büyük yazı, okunaklı kart ve bağlantı için ayrı düğme.
 
 ### Düzeltildi
 
+- Bilgisayarlar her zaman ad sırasıyla diziliyor; PC-2 artık PC-10'dan önce geliyor.
+- Kaldırma kodu, süresi dolana kadar ekranda kalıyor.
+- Yazılar büyütüldü, koyu temada düğmeler belirginleşti.
+- Ayarlar'daki teknik terimler sade Türkçeyle değiştirildi.
+- Dosyalar ve Ayarlar pencereleri küçük ekranda taşmıyor.
+- Yapay zekâ aracının onay isteği, ne yapılacağını Türkçe yazıyor.
 - Öğrenciye gönderilen mesaj, seçilen süre dolunca gerçekten kendiliğinden kapanıyor.
 
 ## [0.1.1-beta.8] - 2026-12-23

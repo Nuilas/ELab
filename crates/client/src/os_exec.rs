@@ -667,7 +667,7 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
         // UWF boots with "Filter state: ON" and zero protected volumes (silent no-op freeze).
         if let Err(e) = run_uwf_idempotent(&["volume", "protect", "C:"]) {
             if is_uwf_missing(&e) {
-                return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+                return Err("UWF özelliği kapalı. Önce Ayarlar → Dondurma ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
             }
             return Err(e);
         }
@@ -676,7 +676,7 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     let verb = if enabled { "enable" } else { "disable" };
     if let Err(e) = run_bin("uwfmgr.exe", &["filter", verb]) {
         if is_uwf_missing(&e) {
-            return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+            return Err("UWF özelliği kapalı. Önce Ayarlar → Dondurma ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
         }
         return Err(e);
     }

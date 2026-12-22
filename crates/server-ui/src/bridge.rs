@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use elab_proto::messages::{CanaryStatus, ClientAction, OverwritePolicy, PowerKind, RemoteInputMsg};
 use elab_proto::{Frame, FrameKind};
-use elab_server_core::hub::{HostRecord, ServerHub, TargetSelector};
+use elab_server_core::hub::{HostRecord, LayoutPosition, ServerHub, TargetSelector};
+use elab_server_core::lesson::{LessonTimer, TeacherPrefs};
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
     LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop, send_actions,
@@ -25,6 +26,7 @@ use crate::model::{
     AppState, FreezeStatus, PcEntry, PcStatus, RemoteSessionSummary,
     SourceChoice, UpdateHostItem, UpdateJobSummary,
 };
+use crate::class::{NetSwitch, ROOM_MAX};
 use crate::file_manager::{self, TransferSnapshot};
 use crate::source_capture::{self, CaptureTarget, SourceKind, TargetState};
 
@@ -40,7 +42,20 @@ pub enum FreezeAction {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
-    SetLock { host_ids: Vec<String>, locked: bool },
+    /// `text`: shown on the lock screen instead of the usual line.
+    SetLock { host_ids: Vec<String>, locked: bool, text: Option<String> },
+    /// `host_ids: None`: the whole class, also PCs that are off (they get it when they connect).
+    SetSwitch { switch: NetSwitch, blocked: bool, host_ids: Option<Vec<String>> },
+    /// Page, program, sound: needs a client that knows lesson tools.
+    Lesson { host_ids: Option<Vec<String>>, action: ClientAction },
+    /// Starts, changes or (`None`) ends the countdown.
+    SetTimer { timer: Option<LessonTimer> },
+    SavePrefs(Box<TeacherPrefs>),
+    SetAlias { host_id: String, alias: String },
+    SetLayout { cells: std::collections::BTreeMap<String, (i32, i32)> },
+    SetLabName { name: String },
+    SaveScreenshot { host_id: String },
+    ForgetHosts { host_ids: Vec<String> },
     RefreezeAllAlarms,
     WakeHosts { host_ids: Vec<String> },
     PowerHosts { host_ids: Vec<String>, kind: PowerKind },
@@ -53,9 +68,6 @@ pub enum UiCommand {
     IssueUninstallCode { host_id: String },
     ExportBackup { path: String, password: String },
     ImportBackup { path: String, password: String },
-    SetGlobalUsb { blocked: bool },
-    SetGlobalWan { blocked: bool },
-    SetGlobalSites { enabled: bool },
     ReplaceSites { domains: Vec<String> },
     SetBroadcast {
         active: bool,
@@ -421,6 +433,7 @@ fn host_to_pc_entry(
 
     PcEntry {
         id: h.id.clone(),
+        alias: h.alias.clone(),
         account: h.account_name.clone(),
         fg_app: h.fg_app.clone(),
         os_label: format!("{} {}", h.os_version, h.os_edition).trim().to_owned(),
@@ -445,6 +458,7 @@ fn host_to_pc_entry(
         update_status,
         last_result: h.last_result.clone(),
         app_version: h.app_version.clone(),
+        last_seen_unix: h.last_seen_unix,
     }
 }
 
@@ -469,6 +483,12 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             } else {
                 handle.update(move |ui, _| ui.show_release_notes_after_update(news));
             }
+            let (prefs, lab_name) = (initial_hub.prefs.clone(), initial_hub.lab_name.clone());
+            handle.update(move |ui, _| {
+                ui.lab_edit = rune::TextEdit::new(&lab_name);
+                ui.lab_name = lab_name;
+                ui.prefs = prefs;
+            });
             let hub = Arc::new(Mutex::new(initial_hub));
             let mut initial_sessions = LiveSessions::default();
             initial_sessions.frame_capturer =
@@ -549,9 +569,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             let mut last_digest: Option<u64> = None;
             let mut thumbs = ThumbPictures::default();
-            let mut seen_real_hosts = false;
-            let mut synced_initial_online = false;
-            let mut rss_tick: u8 = 0;
             let mut updater_tick: u32 = 0;
             let mut updater_fast_ticks: u8 = 0;
             // A 16 MB package arrives in about a second on a fast line: at the 2 Hz main tick the
@@ -559,9 +576,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut updater_busy = false;
             let mut updater_progress = tokio::time::interval(Duration::from_millis(100));
             updater_progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let toast_timers: Arc<
-                std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
-            > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let toast_shown: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>> = Arc::default();
+            let mut timer_was_on = false;
 
             let mut tray_mode = TrayMode::Idle;
 
@@ -618,93 +634,22 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     run_restart_for_update(&handle, &store, &hub).await;
                 }
 
-                // Refresh process working-set RAM at ~0.5 Hz instead of on every 60fps UI frame.
-                rss_tick = rss_tick.wrapping_add(1);
-                if rss_tick.is_multiple_of(4) {
-                    let rss_mb = crate::remote_viewer::current_process_working_set_mb();
-                    handle.update(move |ui, _| {
-                        if ui.server_rss_mb != rss_mb {
-                            ui.server_rss_mb = rss_mb;
-                        }
-                    });
+                let timer = {
+                    let mut s = sessions.lock().await;
+                    // Kept a little longer so that the teacher sees "Süre doldu".
+                    if s.timer.as_ref().is_some_and(|t| t.ends_at.elapsed() > TIMER_AFTERGLOW) {
+                        s.timer = None;
+                    }
+                    s.timer.clone()
+                };
+                let toast = toast_shown.clone();
+                // Only with something to show: an update draws the window again.
+                let timer_on = timer.is_some();
+                if timer_on || timer_was_on {
+                    handle.update(move |ui, _| ui.timer = timer);
                 }
-
-                // Auto-dismiss every toast notification in `toast-stack` after 3 seconds.
-                {
-                    let tt = toast_timers.clone();
-                    handle.update(move |ui, _| {
-                        let Ok(mut timers) = tt.lock() else { return };
-                        let now = std::time::Instant::now();
-                        let mut active: Vec<(String, String)> = Vec::new();
-
-                        // Never auto-dismiss interactive MCP approval controls (`mcp-banner`) or
-                        // active freeze-tamper alerts (`alarm-banner`); both must stay visible until
-                        // acted upon or manually dismissed.
-                        if ui.broadcast_active {
-                            active.push((
-                                "broadcast-banner".into(),
-                                format!("{:?}:{}", ui.broadcast_source_host, ui.broadcast_frozen),
-                            ));
-                        }
-                        for rs in &ui.remote_sessions {
-                            // Keep the signature independent of `stalled` so idle-frame flips
-                            // never repeatedly re-pop the banner during an active remote session.
-                            active.push((
-                                format!("remote-banner-{}", rs.host_id),
-                                rs.control.to_string(),
-                            ));
-                        }
-                        if let Some(job) = &ui.update_job {
-                            active.push((
-                                "update-banner".into(),
-                                format!("{}:{}", job.version, job.failed_count()),
-                            ));
-                        }
-                        if let Some(msg) = &ui.status_banner {
-                            active.push(("status-banner".into(), msg.clone()));
-                        }
-
-                        let active_keys: std::collections::HashSet<&str> =
-                            active.iter().map(|(k, _)| k.as_str()).collect();
-                        let has_alarms = !ui.alarm_ids().is_empty();
-                        let has_mcp = ui.mcp_pending_approval.is_some();
-                        timers.retain(|k, _| active_keys.contains(k.as_str()));
-                        ui.dismissed_banners.retain(|k| {
-                            active_keys.contains(k.as_str())
-                                || (k == "alarm-banner" && has_alarms)
-                                || (k == "mcp-banner" && has_mcp)
-                        });
-
-                        for (key, sig) in active {
-                            match timers.get(&key) {
-                                Some((prev_sig, shown_at)) if *prev_sig == sig => {
-                                    if key != "status-banner" && ui.is_banner_dismissed(&key) {
-                                        continue;
-                                    }
-                                    if now.saturating_duration_since(*shown_at)
-                                        >= Duration::from_secs(3)
-                                    {
-                                        ui.dismiss_banner(&key);
-                                        // Keep the entry in `timers` while this exact `(key, sig)`
-                                        // remains active; removing it would hit `_ =>` next tick
-                                        // and un-dismiss the banner in an infinite 3s blink loop.
-                                        if key == "status-banner" {
-                                            timers.remove(&key);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    // Content/state changed (e.g. new alarm or new MCP approval):
-                                    // allow the updated toast to show once.
-                                    if key != "status-banner" {
-                                        ui.dismissed_banners.remove(&key);
-                                    }
-                                    timers.insert(key, (sig, now));
-                                }
-                            }
-                        }
-                    });
-                }
+                timer_was_on = timer_on;
+                handle.update(move |ui, _| hide_old_toast(ui, &toast));
 
                 // Zero-allocation u64 digest first: avoid cloning JPEG thumbnails or building
                 // PcEntry vecs when nothing changed.
@@ -784,6 +729,11 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     let mut h = hub.lock().await;
                     h.hosts.len().hash(&mut hasher);
                     h.sites_version.hash(&mut hasher);
+                    h.lab_name.hash(&mut hasher);
+                    for (id, at) in &h.layout {
+                        id.hash(&mut hasher);
+                        (at.x.to_bits(), at.y.to_bits()).hash(&mut hasher);
+                    }
                     h.enroll.active_code().hash(&mut hasher);
                     h.approvals.pending().into_iter().next().map(|a| a.id).hash(&mut hasher);
                     h.broadcast_active.hash(&mut hasher);
@@ -812,6 +762,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         p.freeze.authorized.hash(&mut hasher);
                         p.freeze.overlay_used_mb.hash(&mut hasher);
                         p.app_version.hash(&mut hasher);
+                        // Only shown for a PC that is off; it changes all the time for the others.
+                        (!p.online).then_some(p.last_seen_unix).hash(&mut hasher);
                         p.os_version.hash(&mut hasher);
                         p.os_edition.hash(&mut hasher);
                         p.usb_blocked.hash(&mut hasher);
@@ -863,6 +815,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         broadcast_fps,
                         broadcast_mode,
                         audit_snap,
+                        lab_name,
+                        layout,
                     ) = {
                         let mut h = hub.lock().await;
                         let pcs: Vec<PcEntry> = h
@@ -893,51 +847,27 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             h.broadcast_fps,
                             h.broadcast_mode,
                             h.audit.tail(UI_AUDIT_ENTRIES),
+                            h.lab_name.clone(),
+                            h.layout.iter().map(|(id, at)| (id.clone(), seat(at))).collect(),
                         )
                     };
-                    let first_real_sync = !seen_real_hosts && !pcs.is_empty();
-                    let has_online_now = pcs.iter().any(|p| p.status != PcStatus::Offline);
-                    let first_online_sync = !synced_initial_online && has_online_now;
-                    if !pcs.is_empty() {
-                        seen_real_hosts = true;
-                    }
-                    if has_online_now {
-                        synced_initial_online = true;
-                    }
                     let formatted_code = if enroll_code.len() == 6 {
                         format!("{} {}", &enroll_code[..3], &enroll_code[3..])
                     } else {
                         enroll_code
                     };
                     handle.update(move |ui, _| {
-                        let prev_alarms: Vec<String> = ui.alarm_ids().into_iter().map(str::to_owned).collect();
-                        let all_filtered_were_selected = !first_real_sync && ui.all_filtered_selected();
-                        ui.pcs = pcs;
-                        if first_real_sync {
-                            ui.selected_ids.clear();
-                            ui.selected_id.clear();
-                            ui.select_all_filtered();
-                        } else {
-                            ui.selected_ids.retain(|id| ui.pcs.iter().any(|p| &p.id == id));
-                            if all_filtered_were_selected || (first_online_sync && ui.selected_ids.is_empty()) {
-                                ui.select_all_filtered();
-                            }
-                            if !ui.selected_id.is_empty() && !ui.pcs.iter().any(|p| p.id == ui.selected_id) {
-                                ui.selected_id = ui.selected_ids.iter().next().cloned().unwrap_or_default();
-                            }
-                        }
-                        let next_alarms: Vec<String> = ui.alarm_ids().into_iter().map(str::to_owned).collect();
-                        if next_alarms != prev_alarms && !next_alarms.is_empty() {
-                            ui.dismissed_banners.remove("alarm-banner");
+                        ui.set_pcs(pcs);
+                        ui.lab_name = lab_name;
+                        // The teacher is moving PCs around: the saved plan must not undo it.
+                        if !ui.room_edit {
+                            ui.layout = layout;
                         }
                         ui.blocked_sites = sites;
                         ui.sites_version = sites_ver;
                         ui.enroll_open = enroll_open;
                         ui.enroll_code = formatted_code;
                         ui.transfers_updated(transfers);
-                        if broadcast && !ui.broadcast_active {
-                            ui.dismissed_banners.remove("broadcast-banner");
-                        }
                         if !broadcast {
                             ui.broadcast_targets.clear();
                             ui.broadcast_source_host = None;
@@ -955,23 +885,18 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         ui.broadcast_fps = broadcast_fps;
                         ui.broadcast_mode = broadcast_mode;
                         ui.audit = audit_snap;
-                        let new_upd_ver = update_summary.as_ref().map(|u| u.version.clone());
-                        let old_upd_ver = ui.update_job.as_ref().map(|u| u.version.clone());
-                        if new_upd_ver != old_upd_ver && new_upd_ver.is_some() {
-                            ui.dismissed_banners.remove("update-banner");
-                        }
                         ui.update_job = update_summary;
                         if let Some(p) = pending_approval {
                             if ui.mcp_pending_id.as_deref() != Some(p.id.as_str()) {
-                                ui.dismissed_banners.remove("mcp-banner");
                                 ui.mcp_pending_since = Some(std::time::Instant::now());
                             }
                             let mut detail = p.detail();
                             if !detail.is_empty() {
                                 detail = format!(" ({detail})");
                             }
-                            ui.mcp_pending_approval =
-                                Some(format!("{} → {}{detail}: {}", p.actor, p.action, p.targets.join(", ")));
+                            let who: Vec<String> = p.targets.iter().map(|id| ui.name_of(id)).collect();
+                            let what = crate::class::action_label(&p.action);
+                            ui.mcp_pending_approval = Some(format!("{what}{detail}: {}", who.join(", ")));
                             ui.mcp_pending_id = Some(p.id);
                         } else {
                             ui.mcp_pending_id = None;
@@ -984,6 +909,34 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
     });
 
     LiveBridge { tx }
+}
+
+/// How long "Süre doldu" stays in the window.
+const TIMER_AFTERGLOW: Duration = Duration::from_secs(60);
+
+/// Seat of the room plan; positions written by other tools are brought into the room.
+fn seat(at: &LayoutPosition) -> (i32, i32) {
+    let cell = |v: f32| (v.round() as i32).clamp(0, ROOM_MAX - 1);
+    (cell(at.x), cell(at.y))
+}
+
+/// The short answer at the bottom goes away by itself, long ones later.
+fn hide_old_toast(ui: &mut AppState, shown: &std::sync::Mutex<Option<(String, std::time::Instant)>>) {
+    let Ok(mut shown) = shown.lock() else { return };
+    let Some(msg) = &ui.status_banner else {
+        *shown = None;
+        return;
+    };
+    match shown.as_ref() {
+        Some((known, since)) if known == msg => {
+            let stay = Duration::from_millis(3000 + 45 * msg.chars().count() as u64);
+            if since.elapsed() >= stay {
+                ui.status_banner = None;
+                *shown = None;
+            }
+        }
+        _ => *shown = Some((msg.clone(), std::time::Instant::now())),
+    }
 }
 
 /// The pictures on the PC cards. The toolkit draws nothing while a picture is being decoded, so
@@ -1082,6 +1035,50 @@ fn report_sites_push_failures(handle: &AppHandle<AppState>, failed: usize) {
     }
 }
 
+fn report_outdated(handle: &AppHandle<AppState>, missed: usize) {
+    if missed > 0 {
+        handle.update(move |ui, _| {
+            ui.status_banner =
+                Some(format!("{missed} bilgisayar komutu almadı: öğrenci programı güncellenince çalışır."));
+        });
+    }
+}
+
+/// Asks the PC for a fresh picture of its screen and writes it to the teacher's documents.
+async fn save_screenshot(sessions: &Mutex<LiveSessions>, host_id: &str) -> Result<String, String> {
+    const WAIT: Duration = Duration::from_secs(5);
+    let before = sessions.lock().await.thumbs.get(host_id).cloned();
+    let tx = sender_of(sessions, host_id).await.ok_or("bilgisayar kapalı")?;
+    tx.send_action(ClientAction::Screenshot).await.map_err(|_| "bilgisayara ulaşılamadı")?;
+    let asked = std::time::Instant::now();
+    let jpeg = loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let now = sessions.lock().await.thumbs.get(host_id).cloned();
+        match (now, &before) {
+            (Some(new), Some(old)) if Arc::ptr_eq(&new, old) => {}
+            (Some(new), _) => break new,
+            (None, _) => {}
+        }
+        if asked.elapsed() > WAIT {
+            // An unchanged screen is not sent again: the picture shown is the current one.
+            break before.ok_or("görüntü gelmedi")?;
+        }
+    };
+    let name: String = host_id.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H.%M.%S");
+    tokio::task::spawn_blocking(move || {
+        let documents = crate::capture::known_folder(elab_proto::validate::ProfileShortcut::Documents)
+            .ok_or("Belgeler klasörü bulunamadı")?;
+        let dir = std::path::Path::new(&documents).join("ELab Ekran Görüntüleri");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("{name} {stamp}.jpg"));
+        std::fs::write(&file, jpeg.as_slice()).map_err(|e| e.to_string())?;
+        Ok(file.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Records a command to some PCs (`None`: all) before it is sent, with those it cannot reach.
 async fn record_command(
     store: &ServerStore,
@@ -1136,7 +1133,7 @@ async fn apply_ui_command(
     cmd: UiCommand,
 ) {
     match cmd {
-        UiCommand::SetLock { host_ids, locked } => {
+        UiCommand::SetLock { host_ids, locked, text } => {
             {
                 let mut h = hub.lock().await;
                 for id in &host_ids {
@@ -1147,7 +1144,7 @@ async fn apply_ui_command(
                 let action = if locked { "lock" } else { "unlock" };
                 record_command(store, &mut h, sessions, action, Some(&host_ids), "").await;
             }
-            let act = if locked { ClientAction::Lock { text: None } } else { ClientAction::Unlock };
+            let act = if locked { ClientAction::Lock { text } } else { ClientAction::Unlock };
             send_to_pcs(sessions, Some(&host_ids), |_| act.clone()).await;
         }
         UiCommand::RefreezeAllAlarms => {
@@ -1271,7 +1268,11 @@ async fn apply_ui_command(
             let banner = {
                 let mut h = hub.lock().await;
                 match elab_server_core::rest::issue_uninstall_code_for_host(&shared, &mut h, "app", &host_id) {
-                    Ok((code, _)) => format!("{host_id} 10 dk kaldırma kodu: {code}"),
+                    Ok((code, _)) => {
+                        let until = std::time::Instant::now() + Duration::from_secs(600);
+                        handle.update(move |ui, _| ui.uninstall_code = Some((host_id, code, until)));
+                        return;
+                    }
                     Err(axum_code) if axum_code.as_u16() == 409 => {
                         format!("{host_id}: eski kayıt (kaldırma sırrı yok — yeniden kaydedin).")
                     }
@@ -1310,46 +1311,130 @@ async fn apply_ui_command(
                 ui.status_banner = Some(banner);
             });
         }
-        UiCommand::SetGlobalUsb { blocked } => {
-            {
+        UiCommand::SetSwitch { switch, blocked, host_ids } => {
+            let sites = {
                 let mut h = hub.lock().await;
                 for host in h.hosts.values_mut() {
-                    host.usb_blocked = blocked;
+                    if host_ids.as_ref().is_none_or(|ids| ids.contains(&host.id)) {
+                        match switch {
+                            NetSwitch::Internet => host.internet_blocked = blocked,
+                            NetSwitch::Usb => host.usb_blocked = blocked,
+                            NetSwitch::Sites => host.sites_enabled = blocked,
+                        }
+                    }
                 }
-                let action = if blocked { "usb_block" } else { "usb_unblock" };
-                record_command(store, &mut h, sessions, action, None, "").await;
-            }
-            send_to_pcs(sessions, None, |_| ClientAction::UsbSet { blocked }).await;
-        }
-        UiCommand::SetGlobalWan { blocked } => {
-            {
-                let mut h = hub.lock().await;
-                for host in h.hosts.values_mut() {
-                    host.internet_blocked = blocked;
-                }
-                let action = if blocked { "internet_off" } else { "internet_on" };
-                record_command(store, &mut h, sessions, action, None, "").await;
-            }
-            send_to_pcs(sessions, None, |tx| ClientAction::InternetSet {
-                blocked,
-                teacher_ip: if blocked { tx.server_local_ip.clone() } else { String::new() },
-                proxy_addr: None,
+                let action = match (switch, blocked) {
+                    (NetSwitch::Internet, true) => "internet_off",
+                    (NetSwitch::Internet, false) => "internet_on",
+                    (NetSwitch::Usb, true) => "usb_block",
+                    (NetSwitch::Usb, false) => "usb_unblock",
+                    (NetSwitch::Sites, true) => "sites_on",
+                    (NetSwitch::Sites, false) => "sites_off",
+                };
+                record_command(store, &mut h, sessions, action, host_ids.as_deref(), "").await;
+                ClientAction::SitesSet { enabled: blocked, version: h.sites_version, domains: h.blocked_sites.clone() }
+            };
+            let failed = send_to_pcs(sessions, host_ids.as_deref(), |tx| match switch {
+                NetSwitch::Usb => ClientAction::UsbSet { blocked },
+                NetSwitch::Sites => sites.clone(),
+                NetSwitch::Internet => ClientAction::InternetSet {
+                    blocked,
+                    teacher_ip: if blocked { tx.server_local_ip.clone() } else { String::new() },
+                    proxy_addr: None,
+                },
             })
             .await;
+            if switch == NetSwitch::Sites {
+                report_sites_push_failures(handle, failed);
+            }
         }
-        UiCommand::SetGlobalSites { enabled } => {
-            let (ver, domains) = {
+        UiCommand::Lesson { host_ids, action } => {
+            {
                 let mut h = hub.lock().await;
-                for host in h.hosts.values_mut() {
-                    host.sites_enabled = enabled;
-                }
-                let action = if enabled { "sites_on" } else { "sites_off" };
-                record_command(store, &mut h, sessions, action, None, "").await;
-                (h.sites_version, h.blocked_sites.clone())
+                let name = elab_server_core::transport::client_action_short_name(&action);
+                let detail = match &action {
+                    ClientAction::OpenUrl { url } => url.clone(),
+                    ClientAction::OpenApp { program } => program.clone(),
+                    _ => String::new(),
+                };
+                record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;
+            }
+            let missed = send_to_pcs(sessions, host_ids.as_deref(), |_| action.clone()).await;
+            report_outdated(handle, missed);
+        }
+        UiCommand::SetTimer { timer } => {
+            let ended = std::mem::replace(&mut sessions.lock().await.timer, timer.clone());
+            let action = match &timer {
+                Some(t) => ClientAction::Timer { seconds: t.left_secs(), text: t.text.clone() },
+                None => ClientAction::Timer { seconds: 0, text: String::new() },
             };
-            let set = ClientAction::SitesSet { enabled, version: ver, domains };
-            let failed = send_to_pcs(sessions, None, |_| set.clone()).await;
-            report_sites_push_failures(handle, failed);
+            // Ending it concerns the PCs that show it.
+            let host_ids = timer.or(ended).and_then(|t| t.hosts);
+            {
+                let mut h = hub.lock().await;
+                let name = elab_server_core::transport::client_action_short_name(&action);
+                let detail = match &action {
+                    ClientAction::Timer { seconds, .. } if *seconds > 0 => format!("{} dk", seconds.div_ceil(60)),
+                    _ => String::new(),
+                };
+                record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;
+            }
+            let missed = send_to_pcs(sessions, host_ids.as_deref(), |_| action.clone()).await;
+            report_outdated(handle, missed);
+        }
+        UiCommand::SavePrefs(prefs) => {
+            let mut h = hub.lock().await;
+            h.prefs = *prefs;
+            if let Err(e) = store.save_prefs(&h.prefs) {
+                handle.update(move |ui, _| ui.status_banner = Some(format!("Tercihler kaydedilemedi: {e}")));
+            }
+        }
+        UiCommand::SetAlias { host_id, alias } => {
+            let mut h = hub.lock().await;
+            if let Some(host) = h.hosts.get_mut(&host_id) {
+                host.alias = alias;
+                h.audit.record("app", "alias", vec![host_id], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+        }
+        UiCommand::SetLayout { cells } => {
+            let mut h = hub.lock().await;
+            h.layout = cells
+                .into_iter()
+                .map(|(id, (x, y))| (id, LayoutPosition { x: x as f32, y: y as f32 }))
+                .collect();
+            h.audit.record("app", "layout.put", vec![], "ok");
+            persist_hub_and_audit(store, &h);
+        }
+        UiCommand::SetLabName { name } => {
+            let mut h = hub.lock().await;
+            h.lab_name = name.clone();
+            h.audit.record("app", "settings.update", vec![], format!("lab_name={name}"));
+            persist_hub_and_audit(store, &h);
+        }
+        UiCommand::SaveScreenshot { host_id } => {
+            {
+                let mut h = hub.lock().await;
+                record_command(store, &mut h, sessions, "screenshot", Some(std::slice::from_ref(&host_id)), "").await;
+            }
+            let (handle, sessions) = (handle.clone(), sessions.clone());
+            // Beside this loop: the picture takes a moment.
+            tokio::spawn(async move {
+                let done = save_screenshot(&sessions, &host_id).await;
+                handle.update(move |ui, _| {
+                    ui.status_banner = Some(match done {
+                        Ok(path) => format!("{} ekranı kaydedildi: {path}", ui.name_of(&host_id)),
+                        Err(e) => format!("{} ekranı kaydedilemedi: {e}", ui.name_of(&host_id)),
+                    });
+                });
+            });
+        }
+        UiCommand::ForgetHosts { host_ids } => {
+            let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+            for id in host_ids {
+                crate::remote_viewer::close_viewer(&id);
+                let _ = elab_server_core::rest::revoke_live_host(&shared, "app", &id).await;
+            }
         }
         UiCommand::ReplaceSites { domains } => {
             {

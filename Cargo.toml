@@ -23,7 +23,6 @@ repository = "https://github.com/Nuilas/ELab"
 # Pinned anomalyco/rune dev commit (2026-12-15)
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1", default-features = false }
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

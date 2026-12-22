@@ -14,6 +14,7 @@ use elab_update::HostUpdateStatus;
 use rune::TextEdit;
 
 use crate::bridge::{FreezeAction, LiveBridge, UiCommand};
+use crate::class::{MenuKind, RoomDrag, Tool};
 use crate::source_capture::{CaptureTarget, SourceKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,20 +32,41 @@ impl SettingsTab {
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "Genel",
-            Self::Enroll => "Kayıt & Kaldırma",
-            Self::Freeze => "Dondurma & O:",
+            Self::Enroll => "Bilgisayarlar",
+            Self::Freeze => "Dondurma",
             Self::Restrictions => "Kısıtlamalar",
             Self::Security => "Güvenlik",
-            Self::Maintenance => "Güncelleme & Yedek",
-            Self::Audit => "Denetim Kayıtları",
+            Self::Maintenance => "Güncelleme ve yedek",
+            Self::Audit => "İşlem kayıtları",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorLayout {
-    Grid,
+    /// Cards with the student screens.
+    Screens,
+    /// The cards where the PCs stand in the room.
+    Room,
     List,
+}
+
+impl MonitorLayout {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Screens => "screens",
+            Self::Room => "room",
+            Self::List => "list",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "room" => Self::Room,
+            "list" => Self::List,
+            _ => Self::Screens,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +75,8 @@ pub enum FilterKind {
     Online,
     Locked,
     Offline,
-    Alarm,
+    /// Needs a look: tampered freeze, failed command or update.
+    Problem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +170,8 @@ impl UpdateJobSummary {
 #[derive(Clone, Debug)]
 pub struct PcEntry {
     pub id: String,
+    /// The teacher's own name for this PC (`""` = none).
+    pub alias: String,
     pub account: String,
     pub fg_app: String,
     pub os_label: String,
@@ -164,6 +189,7 @@ pub struct PcEntry {
     pub last_result: Option<LastCommandResult>,
     /// Installed ELab client version reported in the last `Hello` (`""` = unknown).
     pub app_version: String,
+    pub last_seen_unix: i64,
 }
 
 impl PcEntry {
@@ -224,6 +250,9 @@ pub enum PowerConfirmAction {
     Wake,
     Reboot,
     Shutdown,
+    CloseApps,
+    /// Removes the PC from the class; it has to be enrolled again.
+    Forget,
 }
 
 #[derive(Clone, Debug)]
@@ -253,17 +282,37 @@ pub struct AppState {
     pub settings_tab: SettingsTab,
     pub settings_search: TextEdit,
     pub files_modal_open: bool,
-    pub message_modal_open: bool,
+    pub lab_name: String,
+    /// Saved with the server: look of the window, saved texts, groups.
+    pub prefs: elab_server_core::lesson::TeacherPrefs,
+    /// Seat (column, row) of each PC in the room plan.
+    pub layout: BTreeMap<String, (i32, i32)>,
+    pub timer: Option<elab_server_core::lesson::LessonTimer>,
+    pub tool: Option<Tool>,
+    pub menu: Option<(MenuKind, [f32; 2])>,
+    pub palette_open: bool,
+    pub palette_edit: TextEdit,
+    pub palette_index: usize,
+    pub search_edit: TextEdit,
+    pub lock_edit: TextEdit,
+    pub open_edit: TextEdit,
+    /// Name typed for a PC, a group or a quick item.
+    pub name_edit: TextEdit,
+    pub timer_edit: TextEdit,
+    pub minutes_edit: TextEdit,
+    pub lab_edit: TextEdit,
+    /// How long a message stays; `None` = until the student closes it.
+    pub message_secs: Option<u32>,
+    pub room_edit: bool,
+    pub room_drag: Option<RoomDrag>,
+    /// Failed commands the teacher has read (`request_id`).
+    pub seen_results: BTreeSet<String>,
+    /// `(PC, code, end of its 10 minutes)`.
+    pub uninstall_code: Option<(String, String, std::time::Instant)>,
     pub pending_power_confirm: Option<PendingPowerConfirm>,
     pub marquee: Option<MarqueeDrag>,
-    /// Right-click context menu anchor for a student PC: `(host_id, [window_x, window_y])`.
-    pub context_menu: Option<(String, [f32; 2])>,
-    /// Anchor of the three-option broadcast menu under the ribbon button.
-    pub broadcast_menu: Option<[f32; 2]>,
     pub source_picker: Option<SourcePicker>,
     pub release_notes: Option<crate::release_notes::ReleaseNotes>,
-    pub monitor_layout: MonitorLayout,
-    pub grid_cols: usize,
     pub filter: FilterKind,
     pub files: crate::file_manager::FileManager,
     pub pcs: Vec<PcEntry>,
@@ -304,10 +353,8 @@ pub struct AppState {
     pub updater_error: Option<String>,
     /// Set while "Yeniden başlat" is running so the button cannot fire twice.
     pub restart_pending: bool,
+    /// Short answer to what the teacher just did; goes away by itself.
     pub status_banner: Option<String>,
-    pub dismissed_banners: BTreeSet<String>,
-    pub dark_override: Option<bool>,
-    pub server_rss_mb: u64,
     pub audit: AuditLog,
     pub bridge: Option<LiveBridge>,
 }
@@ -321,15 +368,31 @@ impl AppState {
             settings_tab: SettingsTab::Restrictions,
             settings_search: TextEdit::new(""),
             files_modal_open: false,
-            message_modal_open: false,
+            lab_name: "BT Lab 1".into(),
+            prefs: Default::default(),
+            layout: BTreeMap::new(),
+            timer: None,
+            tool: None,
+            menu: None,
+            palette_open: false,
+            palette_edit: TextEdit::default(),
+            palette_index: 0,
+            search_edit: TextEdit::default(),
+            lock_edit: TextEdit::default(),
+            open_edit: TextEdit::default(),
+            name_edit: TextEdit::default(),
+            timer_edit: TextEdit::default(),
+            minutes_edit: TextEdit::default(),
+            lab_edit: TextEdit::default(),
+            message_secs: Some(30),
+            room_edit: false,
+            room_drag: None,
+            seen_results: BTreeSet::new(),
+            uninstall_code: None,
             pending_power_confirm: None,
             marquee: None,
-            context_menu: None,
-            broadcast_menu: None,
             source_picker: None,
             release_notes: None,
-            monitor_layout: MonitorLayout::Grid,
-            grid_cols: 5,
             filter: FilterKind::Online,
             files: Default::default(),
             pcs: Vec::new(),
@@ -364,9 +427,6 @@ impl AppState {
             updater_error: None,
             restart_pending: false,
             status_banner: None,
-            dismissed_banners: BTreeSet::new(),
-            dark_override: Some(false),
-            server_rss_mb: 0,
             audit: AuditLog::default(),
             bridge: None,
         }
@@ -398,6 +458,7 @@ impl AppState {
             let n = i + 1;
             pcs.push(PcEntry {
                 id: format!("PC-{n:02}"),
+                alias: String::new(),
                 account: format!("LAB5-OGRENCI{n:02}"),
                 fg_app: app_name.into(),
                 os_label: if n == 12 {
@@ -437,6 +498,7 @@ impl AppState {
                 update_status: None,
                 last_result: None,
                 app_version: env!("CARGO_PKG_VERSION").into(),
+                last_seen_unix: chrono::Utc::now().timestamp() - if n == 9 { 3 * 86_400 } else { 0 },
             });
         }
 
@@ -444,71 +506,43 @@ impl AppState {
         audit.record("app", "enroll.ok", vec!["PC-15".into()], "Kayıtlı (Pro)");
         audit.record("alarm", "freeze.disabled", vec!["PC-04".into(), "PC-13".into()], "İzinsiz kapatıldı");
 
-        let initial_online_ids: BTreeSet<String> = pcs
-            .iter()
-            .filter(|p| p.status != PcStatus::Offline)
-            .map(|p| p.id.clone())
-            .collect();
-
+        let page = |title: &str, url: &str| elab_server_core::lesson::QuickItem {
+            title: title.into(),
+            target: elab_server_core::lesson::QuickTarget::Page(url.into()),
+        };
+        let program = |title: &str, name: &str| elab_server_core::lesson::QuickItem {
+            title: title.into(),
+            target: elab_server_core::lesson::QuickTarget::Program(name.into()),
+        };
         Self {
-            settings_open: false,
-            settings_tab: SettingsTab::Restrictions,
-            settings_search: TextEdit::new(""),
-            files_modal_open: false,
-            message_modal_open: false,
-            pending_power_confirm: None,
-            marquee: None,
-            context_menu: None,
-            broadcast_menu: None,
-            source_picker: None,
-            release_notes: None,
-            monitor_layout: MonitorLayout::Grid,
-            grid_cols: 5,
-            filter: FilterKind::Online,
-            files: Default::default(),
             pcs,
-            freeze_volume_choices: BTreeMap::new(),
-            selected_id: "PC-04".into(),
-            selected_ids: initial_online_ids,
-            blocked_sites: vec![
-                "youtube.com".into(),
-                "www.youtube.com".into(),
-                "instagram.com".into(),
-                "poki.com".into(),
-            ],
+            lab_edit: TextEdit::new("BT Lab 1"),
+            prefs: elab_server_core::lesson::TeacherPrefs {
+                quick: vec![page("EBA", "https://www.eba.gov.tr"), page("Scratch", "https://scratch.mit.edu"), program("Excel", "Excel")],
+                lock_notes: vec!["Lütfen tahtaya bakın".into()],
+                messages: vec!["Kaydedip çıkın".into(), "5 dakika kaldı".into()],
+                groups: BTreeMap::from([("Ön sıra".into(), (1..=5).map(|n| format!("PC-{n:02}")).collect())]),
+                ..Default::default()
+            },
+            blocked_sites: ["youtube.com", "www.youtube.com", "instagram.com", "poki.com"].map(String::from).into(),
             sites_version: 7,
-            new_site_edit: rune::TextEdit::default(),
-            message_edit: rune::TextEdit::default(),
             enroll_open: true,
             enroll_code: "482 917".into(),
-            unlock_on_disconnect: true,
-            mcp_screenshot_enabled: false,
-            broadcast_fps: 30,
-            broadcast_mode: elab_server_core::broadcast::BroadcastMode::Auto,
-            emergency_configured: false,
-            emergency_pass_edit: rune::TextEdit::default(),
-            backup_path_edit: rune::TextEdit::default(),
-            backup_pass_edit: rune::TextEdit::default(),
-            mcp_pending_id: None,
-            mcp_pending_since: None,
-            mcp_pending_approval: Some("mcp → freeze_set (on, reboot=true): PC-04, PC-13".into()),
-            broadcast_active: false,
-            broadcast_targets: Vec::new(),
-            broadcast_source_host: None,
-            broadcast_source_label: None,
-            broadcast_frozen: false,
-            remote_sessions: Vec::new(),
-            update_job: None,
-            updater: None,
-            updater_error: None,
-            restart_pending: false,
-            status_banner: None,
-            dismissed_banners: BTreeSet::new(),
-            dark_override: Some(false),
-            server_rss_mb: procwatch::memory_usage().footprint.unwrap_or(0) / (1024 * 1024),
+            mcp_pending_approval: Some("Dondurma (hemen yeniden başlatır): PC-04, PC-13".into()),
             audit,
-            bridge: None,
+            ..Self::live_initial()
         }
+    }
+
+    /// [`Self::sample_lab`] with a drawn screen on every card, to judge the window as it is in class.
+    #[cfg(debug_assertions)]
+    pub fn demo_lab() -> Self {
+        let mut s = Self::sample_lab();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        for pc in s.pcs.iter_mut().filter(|p| p.status != PcStatus::Offline) {
+            pc.thumb = Some(cache.rgba(480, 270, demo_screen(&pc.fg_app)));
+        }
+        s
     }
 
     pub fn alarm_ids(&self) -> Vec<&str> {
@@ -557,41 +591,25 @@ impl AppState {
         self.files_opened();
     }
 
-    pub fn open_message_modal(&mut self) {
-        self.message_modal_open = true;
-        self.marquee = None;
+    /// The one PC that is chosen, if it is just one.
+    pub fn only_selected(&self) -> Option<&PcEntry> {
+        let id = self.selected_ids.first().filter(|_| self.selected_ids.len() == 1)?;
+        self.pcs.iter().find(|p| &p.id == id)
     }
 
-    pub fn close_message_modal(&mut self) {
-        self.message_modal_open = false;
+    pub fn view(&self) -> MonitorLayout {
+        MonitorLayout::from_id(&self.prefs.view)
     }
 
-    pub fn dismiss_banner(&mut self, key: &str) {
-        if key == "status-banner" {
-            self.status_banner = None;
-        } else {
-            self.dismissed_banners.insert(key.to_owned());
-        }
-    }
-
-    pub fn is_banner_dismissed(&self, key: &str) -> bool {
-        self.dismissed_banners.contains(key)
-    }
-
-    pub fn selected_pc(&self) -> Option<&PcEntry> {
-        self.pcs.iter().find(|p| p.id == self.selected_id)
+    pub fn set_view(&mut self, view: MonitorLayout) {
+        self.prefs.view = view.id().into();
+        self.room_edit = false;
+        self.room_drag = None;
+        self.save_prefs();
     }
 
     pub fn is_selected(&self, id: &str) -> bool {
         self.selected_ids.contains(id)
-    }
-
-    pub fn selected_count(&self) -> usize {
-        self.selected_ids.len()
-    }
-
-    pub fn target_ids(&self) -> Vec<String> {
-        self.selected_ids.iter().cloned().collect()
     }
 
     pub fn select_only_pc(&mut self, id: String) {
@@ -600,23 +618,21 @@ impl AppState {
         self.selected_id = id;
     }
 
-    /// Karta veya liste satırına tıklandığında çoklu seçimi (`len > 1`) bozmadan odağı günceller.
-    /// Seçim boşsa veya tek PC seçiliyse tıklanan PC'yi seçer (böylece tekli görünüm ile hedef
-    /// asla birbirinden kopmaz).
-    pub fn focus_or_select_pc(&mut self, id: String) {
-        self.selected_id = id.clone();
-        if self.selected_ids.len() <= 1 {
-            self.selected_ids.clear();
-            self.selected_ids.insert(id);
-        }
-    }
-
     pub fn toggle_select_pc(&mut self, id: String) {
         if !self.selected_ids.remove(&id) {
             self.selected_ids.insert(id.clone());
             self.selected_id = id;
         } else if self.selected_id == id {
             self.selected_id = self.selected_ids.iter().next().cloned().unwrap_or_default();
+        }
+    }
+
+    /// Everybody who is on, among those shown; again: nobody.
+    pub fn toggle_select_all(&mut self) {
+        let before = self.selected_ids.clone();
+        self.select_all_filtered();
+        if self.selected_ids == before {
+            self.clear_selection();
         }
     }
 
@@ -633,57 +649,6 @@ impl AppState {
     pub fn clear_selection(&mut self) {
         self.selected_ids.clear();
         self.selected_id.clear();
-    }
-
-    pub fn all_filtered_selected(&self) -> bool {
-        let indices = self.filtered_indices();
-        !indices.is_empty() && indices.iter().all(|&i| self.selected_ids.contains(&self.pcs[i].id))
-    }
-
-    pub fn toggle_lock_selected(&mut self) {
-        let targets = self.target_ids();
-        if targets.is_empty() {
-            self.status_banner = Some("Önce kilitlemek istediğiniz PC'leri seçin.".into());
-            return;
-        }
-        let any_online = self
-            .pcs
-            .iter()
-            .any(|p| targets.contains(&p.id) && p.status == PcStatus::Online);
-        let lock_action = any_online;
-        let mut changed = Vec::new();
-        for pc in &mut self.pcs {
-            if !targets.contains(&pc.id) {
-                continue;
-            }
-            if lock_action && pc.status == PcStatus::Online {
-                pc.status = PcStatus::Locked;
-                changed.push(pc.id.clone());
-            } else if !lock_action && pc.status == PcStatus::Locked {
-                pc.status = PcStatus::Online;
-                changed.push(pc.id.clone());
-            }
-        }
-        if changed.is_empty() {
-            self.status_banner = Some("Seçili PC'ler kapalı — önce WoL ile açın.".into());
-            return;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::SetLock { host_ids: changed.clone(), locked: lock_action });
-        }
-        let act = if lock_action { "lock" } else { "unlock" };
-        let msg = if changed.len() == 1 {
-            format!("{} {}.", changed[0], if lock_action { "kilitlendi" } else { "kilidi açıldı" })
-        } else {
-            format!(
-                "{} PC {}: {}.",
-                changed.len(),
-                if lock_action { "kilitlendi" } else { "kilidi açıldı" },
-                changed.join(", ")
-            )
-        };
-        self.audit.record("app", act, changed, "ok");
-        self.status_banner = Some(msg);
     }
 
     pub fn refreeze_all_alarms(&mut self) {
@@ -714,8 +679,10 @@ impl AppState {
     }
 
     pub fn request_power_confirm(&mut self, action: PowerConfirmAction) {
+        self.menu = None;
         let targets = self.target_ids();
         let effective_targets = match action {
+            PowerConfirmAction::Forget => self.selected_ids.iter().cloned().collect(),
             PowerConfirmAction::Wake => {
                 let offline: Vec<String> = self
                     .pcs
@@ -725,15 +692,15 @@ impl AppState {
                     .collect();
                 if offline.is_empty() {
                     self.status_banner = Some(if targets.is_empty() {
-                        "Önce uyandırmak istediğiniz kapalı PC'leri seçin.".into()
+                        "Kayıtlı bilgisayar yok.".into()
                     } else {
-                        "Seçili PC'ler zaten açık.".into()
+                        "Bilgisayarlar zaten açık.".into()
                     });
                     return;
                 }
                 offline
             }
-            PowerConfirmAction::Reboot | PowerConfirmAction::Shutdown => {
+            PowerConfirmAction::Reboot | PowerConfirmAction::Shutdown | PowerConfirmAction::CloseApps => {
                 let online: Vec<String> = self
                     .pcs
                     .iter()
@@ -741,10 +708,10 @@ impl AppState {
                     .map(|p| p.id.clone())
                     .collect();
                 if online.is_empty() {
-                    self.status_banner = Some(if targets.is_empty() {
-                        "Önce hedef PC'leri seçin.".into()
+                    self.status_banner = Some(if self.selected_ids.is_empty() {
+                        "Açık bilgisayar yok.".into()
                     } else {
-                        "Seçili PC'ler çevrimdışı.".into()
+                        "Seçili bilgisayarlar kapalı.".into()
                     });
                     return;
                 }
@@ -769,6 +736,20 @@ impl AppState {
             PowerConfirmAction::Wake => self.wake_hosts(pending.targets),
             PowerConfirmAction::Reboot => self.power_hosts(pending.targets, PowerKind::Reboot),
             PowerConfirmAction::Shutdown => self.power_hosts(pending.targets, PowerKind::Shutdown),
+            PowerConfirmAction::CloseApps => self.close_apps(pending.targets),
+            PowerConfirmAction::Forget => self.forget_hosts(pending.targets),
+        }
+    }
+
+    fn forget_hosts(&mut self, ids: Vec<String>) {
+        self.pcs.retain(|p| !ids.contains(&p.id));
+        self.clear_selection();
+        self.status_banner = Some(format!("{} bilgisayarın kaydı silindi.", ids.len()));
+        match &self.bridge {
+            Some(b) => b.send(UiCommand::ForgetHosts { host_ids: ids }),
+            None => {
+                self.audit.record("app", "revoke", ids, "ok");
+            }
         }
     }
 
@@ -778,11 +759,7 @@ impl AppState {
         }
         if let Some(b) = &self.bridge {
             b.send(UiCommand::WakeHosts { host_ids: woken.clone() });
-            self.status_banner = Some(if woken.len() == 1 {
-                format!("{} için Wake-on-LAN paketi gönderildi.", woken[0])
-            } else {
-                format!("{} PC için Wake-on-LAN paketi gönderildi: {}.", woken.len(), woken.join(", "))
-            });
+            self.status_banner = Some(format!("{} açılıyor. Bir iki dakika sürebilir.", self.who(&woken)));
             return;
         }
         for pc in &mut self.pcs {
@@ -791,61 +768,8 @@ impl AppState {
                 pc.ram_label = "6+11 MB".into();
             }
         }
-        let msg = if woken.len() == 1 {
-            format!("{} Wake-on-LAN ile uyandırıldı.", woken[0])
-        } else {
-            format!("{} PC Wake-on-LAN ile uyandırıldı: {}.", woken.len(), woken.join(", "))
-        };
+        self.status_banner = Some(format!("{} açıldı.", self.who(&woken)));
         self.audit.record("app", "wake", woken, "ok");
-        self.status_banner = Some(msg);
-    }
-
-    pub fn toggle_global_usb(&mut self) {
-        if self.pcs.is_empty() {
-            self.status_banner = Some("Önce en az bir öğrenci bilgisayarı kaydedin.".into());
-            return;
-        }
-        let next = !self.pcs.iter().all(|p| p.usb_blocked);
-        for p in &mut self.pcs {
-            p.usb_blocked = next;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::SetGlobalUsb { blocked: next });
-        }
-        self.audit.record("app", if next { "usb.block" } else { "usb.unblock" }, vec!["all".into()], "ok");
-        self.status_banner = Some(if next { "Tüm sınıfta USB depolama engellendi." } else { "Tüm sınıfta USB serbest bırakıldı." }.into());
-    }
-
-    pub fn toggle_global_wan(&mut self) {
-        if self.pcs.is_empty() {
-            self.status_banner = Some("Önce en az bir öğrenci bilgisayarı kaydedin.".into());
-            return;
-        }
-        let next = !self.pcs.iter().all(|p| p.wan_blocked);
-        for p in &mut self.pcs {
-            p.wan_blocked = next;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::SetGlobalWan { blocked: next });
-        }
-        self.audit.record("app", if next { "internet.off" } else { "internet.on" }, vec!["all".into()], "ok");
-        self.status_banner = Some(if next { "Dış internet (WAN) kapatıldı; yerel ağ açık." } else { "İnternet erişimi açıldı." }.into());
-    }
-
-    pub fn toggle_global_sites(&mut self) {
-        if self.pcs.is_empty() {
-            self.status_banner = Some("Önce en az bir öğrenci bilgisayarı kaydedin.".into());
-            return;
-        }
-        let next = !self.pcs.iter().all(|p| p.sites_blocked);
-        for p in &mut self.pcs {
-            p.sites_blocked = next;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::SetGlobalSites { enabled: next });
-        }
-        self.audit.record("app", if next { "sites.on" } else { "sites.off" }, vec!["all".into()], "ok");
-        self.status_banner = Some(if next { "hosts site engeli uygulandı." } else { "hosts site engeli kaldırıldı." }.into());
     }
 
     pub fn add_site(&mut self) {
@@ -874,48 +798,6 @@ impl AppState {
                 self.status_banner = Some(format!("Geçersiz alan adı: {e}"));
             }
         }
-    }
-
-    pub fn send_message(&mut self, all: bool) {
-        let msg = self.message_edit.text.trim().to_owned();
-        if msg.is_empty() {
-            self.status_banner = Some("Gönderilecek mesaj metnini yazın.".into());
-            return;
-        }
-        if all {
-            if let Some(b) = &self.bridge {
-                b.send(UiCommand::SendMessage {
-                    host_ids: None,
-                    text: msg.clone(),
-                    timeout_s: Some(30),
-                });
-            }
-            self.audit.record("app", "message", vec!["all".into()], "ok");
-            self.status_banner = Some(format!("Mesaj tüm sınıfa gönderildi: {msg}"));
-        } else {
-            let targets = self.target_ids();
-            if targets.is_empty() {
-                self.status_banner = Some("Mesaj göndermek için en az bir PC seçin.".into());
-                return;
-            }
-            if let Some(b) = &self.bridge {
-                b.send(UiCommand::SendMessage {
-                    host_ids: Some(targets.clone()),
-                    text: msg.clone(),
-                    timeout_s: Some(30),
-                });
-            }
-            let label = if targets.len() == 1 {
-                targets[0].clone()
-            } else {
-                format!("{} PC", targets.len())
-            };
-            self.audit.record("app", "message", targets, "ok");
-            self.status_banner = Some(format!("Mesaj gönderildi ({label}): {msg}"));
-        }
-        self.message_edit.text.clear();
-        self.message_edit.anchor = 0;
-        self.message_edit.focus = 0;
     }
 
     fn power_hosts(&mut self, targets: Vec<String>, kind: PowerKind) {
@@ -1036,17 +918,10 @@ impl AppState {
         self.status_banner = Some(format!("{host_id}: O: Ödevlerim klasörü temizleme komutu gönderildi."));
     }
 
-    pub fn issue_uninstall_code_selected(&mut self) {
-        let id = self.selected_id.trim().to_owned();
-        if id.is_empty() {
-            self.status_banner = Some("Kaldırma kodu üretmek için önce bir PC seçin.".into());
-            return;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::IssueUninstallCode { host_id: id });
-            self.status_banner = Some("10 dakikalık çevrimdışı kaldırma kodu üretiliyor...".into());
-        } else {
-            self.status_banner = Some("Önizleme kipinde canlı kaldırma kodu üretilmez.".into());
+    pub fn issue_uninstall_code(&mut self, id: String) {
+        match &self.bridge {
+            Some(b) => b.send(UiCommand::IssueUninstallCode { host_id: id }),
+            None => self.status_banner = Some("Önizleme kipinde kaldırma kodu üretilmez.".into()),
         }
     }
 
@@ -1134,25 +1009,15 @@ impl AppState {
         }
     }
 
-    pub fn open_broadcast_menu(&mut self, pos: [f32; 2]) {
-        self.marquee = None;
-        self.context_menu = None;
-        self.broadcast_menu = Some(pos);
-    }
-
-    pub fn close_broadcast_menu(&mut self) {
-        self.broadcast_menu = None;
-    }
-
     /// "Yayınla": shares the primary screen right away.
     pub fn broadcast_primary(&mut self) {
-        self.broadcast_menu = None;
+        self.menu = None;
         self.set_broadcast(true, None);
     }
 
     /// Asks the backend for the monitors or windows that can be shared.
     pub fn open_source_picker(&mut self, kind: SourceKind) {
-        self.broadcast_menu = None;
+        self.menu = None;
         let Some(b) = &self.bridge else {
             self.status_banner = Some("Önizleme kipinde kaynak seçilemez.".into());
             return;
@@ -1198,7 +1063,6 @@ impl AppState {
         self.broadcast_source_host = None;
         self.broadcast_source_label = source.as_ref().map(|(_, label)| label.clone());
         self.broadcast_frozen = false;
-        self.dismissed_banners.remove("broadcast-banner");
         let target_host_ids = if active {
             let all_online_selected = self
                 .pcs
@@ -1227,19 +1091,10 @@ impl AppState {
         }
     }
 
-    pub fn open_context_menu(&mut self, host_id: String, pos: [f32; 2]) {
-        self.marquee = None;
-        self.context_menu = Some((host_id, pos));
-    }
-
-    pub fn close_context_menu(&mut self) {
-        self.context_menu = None;
-    }
-
     /// Starts broadcasting the given online student PC's screen to all other PCs,
     /// or stops the active broadcast if that exact student is already being broadcast.
     pub fn broadcast_student_host(&mut self, host_id: String) {
-        self.context_menu = None;
+        self.menu = None;
         if self.broadcast_active && self.broadcast_source_host.as_deref() == Some(host_id.as_str()) {
             self.broadcast_active = false;
             self.broadcast_source_host = None;
@@ -1263,7 +1118,6 @@ impl AppState {
         self.broadcast_source_label = None;
         self.broadcast_frozen = false;
         self.broadcast_targets.clear();
-        self.dismissed_banners.remove("broadcast-banner");
         if let Some(b) = &self.bridge {
             b.send(UiCommand::SetBroadcast {
                 active: true,
@@ -1279,11 +1133,11 @@ impl AppState {
     }
 
     pub fn start_remote_for(&mut self, host_id: &str, control: bool) {
+        self.menu = None;
         if host_id.trim().is_empty() {
             self.status_banner = Some("Önce bir PC seçin.".into());
             return;
         }
-        self.dismissed_banners.remove(&format!("remote-banner-{host_id}"));
         if self.pcs.iter().find(|p| p.id == host_id).is_some_and(|p| p.status == PcStatus::Offline) {
             self.status_banner = Some(format!("{host_id} çevrimdışı — uzaktan izleme başlatılamaz."));
             return;
@@ -1422,20 +1276,114 @@ impl AppState {
         }
     }
 
+    /// PCs that pass the filter and the search, in the order they are shown.
     pub fn filtered_indices(&self) -> Vec<usize> {
+        let wanted = crate::class::fold(self.search_edit.text.trim());
+        let found = |p: &PcEntry| {
+            wanted.is_empty()
+                || [p.name(), &p.id, &p.fg_app, &p.account].iter().any(|t| crate::class::fold(t).contains(&wanted))
+        };
         self.pcs
             .iter()
             .enumerate()
+            .filter(|(_, p)| found(p))
             .filter(|(_, p)| match self.filter {
                 FilterKind::All => true,
                 FilterKind::Online => p.status != PcStatus::Offline,
                 FilterKind::Locked => p.status == PcStatus::Locked,
                 FilterKind::Offline => p.status == PcStatus::Offline,
-                FilterKind::Alarm => p.freeze == FreezeStatus::TamperedAlarm,
+                FilterKind::Problem => self.problem_of(p).is_some(),
             })
             .map(|(i, _)| i)
             .collect()
     }
+}
+
+/// A rough drawing of a program on a 480×270 screen.
+#[cfg(debug_assertions)]
+fn demo_screen(app: &str) -> Vec<u8> {
+    const W: usize = 480;
+    const H: usize = 270;
+    let mut px = vec![255u8; W * H * 4];
+    let mut fill = |x: usize, y: usize, w: usize, h: usize, rgb: u32| {
+        for row in y..(y + h).min(H) {
+            for col in x..(x + w).min(W) {
+                let at = (row * W + col) * 4;
+                px[at..at + 3].copy_from_slice(&rgb.to_be_bytes()[1..]);
+            }
+        }
+    };
+    match app {
+        "Microsoft Word" => {
+            fill(0, 0, W, H, 0xE6E6E6);
+            fill(0, 0, W, 14, 0x2B579A);
+            fill(0, 14, W, 30, 0xF3F3F3);
+            fill(120, 54, 240, 216, 0xFFFFFF);
+            fill(145, 70, 120, 8, 0x333333);
+            for line in 0..14 {
+                fill(145, 90 + line * 12, if line % 5 == 4 { 110 } else { 190 }, 4, 0x9A9A9A);
+            }
+        }
+        "Microsoft Excel" => {
+            fill(0, 0, W, 14, 0x217346);
+            fill(0, 14, W, 30, 0xF3F3F3);
+            for row in 0..19 {
+                fill(0, 44 + row * 12, W, 1, 0xD4D4D4);
+            }
+            for col in 0..11 {
+                fill(col * 48, 44, 1, H, 0xD4D4D4);
+            }
+            fill(48, 56, 144, 12, 0xC6E0B4);
+            for row in 0..9 {
+                fill(54, 72 + row * 12, 30, 4, 0x555555);
+                fill(104, 72 + row * 12, 22, 4, 0x555555);
+            }
+            for (bar, tall) in [60, 95, 40, 110, 75].into_iter().enumerate() {
+                fill(270 + bar * 32, 220 - tall, 20, tall, 0x4472C4);
+            }
+        }
+        "Google Chrome" => {
+            fill(0, 0, W, 16, 0xDEE1E6);
+            fill(8, 4, 90, 12, 0xFFFFFF);
+            fill(90, 20, 300, 10, 0xF1F3F4);
+            fill(0, 34, W, 80, 0x1A73E8);
+            fill(30, 56, 170, 10, 0xFFFFFF);
+            fill(30, 76, 120, 6, 0xC6DAFC);
+            for card in 0..4 {
+                fill(30 + card * 108, 130, 96, 64, [0xFBBC04, 0x34A853, 0xEA4335, 0x4285F4][card]);
+                fill(30 + card * 108, 202, 80, 5, 0x777777);
+                fill(30 + card * 108, 213, 56, 4, 0xAAAAAA);
+            }
+        }
+        "Scratch" => {
+            fill(0, 0, W, 18, 0x855CD6);
+            fill(0, 18, 80, H, 0xF9F9F9);
+            fill(300, 24, 174, 130, 0xCDE8FF);
+            fill(370, 90, 34, 40, 0xFFAB19);
+            for (n, color) in [0xFFBF00, 0x4C97FF, 0x4C97FF, 0xFFAB19, 0x9966FF, 0xCF63CF].into_iter().enumerate() {
+                fill(8, 30 + n * 30, 60, 16, color);
+                fill(110 + (n / 3) * 12, 50 + n * 22, 120, 20, color);
+            }
+        }
+        "Paint" => {
+            fill(0, 0, W, 40, 0xF5F6F7);
+            fill(0, 40, W, 150, 0xBFE3FF);
+            fill(0, 180, W, 90, 0x7CC36A);
+            fill(150, 120, 110, 80, 0xE07A5F);
+            fill(190, 155, 28, 45, 0x6B3F2A);
+            fill(380, 60, 40, 40, 0xFFD43B);
+        }
+        _ => {
+            fill(0, 0, W, H, 0x1E1E1E);
+            fill(0, 0, W, 14, 0x323233);
+            fill(0, 14, 90, H, 0x252526);
+            for line in 0..18 {
+                let color = [0x569CD6, 0xCE9178, 0x9CDCFE, 0x6A9955][line % 4];
+                fill(110 + (line % 3) * 16, 28 + line * 13, 60 + (line * 37) % 150, 5, color);
+            }
+        }
+    }
+    px
 }
 
 #[cfg(test)]

@@ -298,7 +298,7 @@ begin
       end else if (not Ok) or (ResultCode <> 0) then begin
         SuppressibleMsgBox(
           'UWF ve O: öğrenci bölümü kurulumu tamamlanamadı (çıkış kodu: ' + IntToStr(ResultCode) +
-          '). Kurulum sonrası öğretmen konsolundan Dondurma & O: ekranından tekrar deneyebilirsiniz.',
+          '). Kurulum sonrası öğretmen konsolundan Ayarlar > Dondurma ekranından tekrar deneyebilirsiniz.',
           mbInformation,
           MB_OK,
           IDOK

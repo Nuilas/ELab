@@ -18,7 +18,6 @@ elab-stream = { path = "../stream" }
 # native-file-dialog: the Windows folder picker of the file window.
 rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit-core.workspace = true
-procwatch.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

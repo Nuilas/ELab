@@ -216,19 +216,6 @@ pub fn open_or_update_viewer(host_id: String, control: bool, bridge: LiveBridge)
     }
 }
 
-/// Returns the current server UI process Working Set RAM in MB.
-/// (`procwatch::memory_usage().footprint` returns `None` on Windows.)
-pub fn current_process_working_set_mb() -> u64 {
-    #[cfg(windows)]
-    {
-        win_impl::current_process_working_set_mb_win()
-    }
-    #[cfg(not(windows))]
-    {
-        procwatch::memory_usage().footprint.unwrap_or(0) / (1024 * 1024)
-    }
-}
-
 /// Spawns a lightweight background watcher (Windows only) that applies the embedded EXE icon
 /// (resource ID 1) via `WM_SETICON` (`ICON_BIG` + `ICON_SMALL`) to Rune's main window so both
 /// the title bar and the Windows taskbar show the ELab logo.
@@ -257,10 +244,7 @@ mod win_impl {
     use elab_proto::messages::RemoteInputMsg;
     use elab_proto::remote::RemoteCursor;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
@@ -1429,34 +1413,6 @@ mod win_impl {
                 .map(|h| HICON(h.0))
                 .unwrap_or_default();
             (big, small)
-        }
-    }
-
-    pub fn current_process_working_set_mb_win() -> u64 {
-        unsafe {
-            let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
-                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-                ..Default::default()
-            };
-            if GetProcessMemoryInfo(
-                GetCurrentProcess(),
-                (&mut pmc2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-                pmc2.cb,
-            )
-            .is_ok()
-                && pmc2.PrivateWorkingSetSize > 0
-            {
-                return (pmc2.PrivateWorkingSetSize as u64) / (1024 * 1024);
-            }
-            let mut pmc = PROCESS_MEMORY_COUNTERS {
-                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                ..Default::default()
-            };
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
-                (pmc.WorkingSetSize as u64) / (1024 * 1024)
-            } else {
-                0
-            }
         }
     }
 

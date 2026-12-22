@@ -83,6 +83,8 @@ pub struct TeacherPrefs {
     pub view: String,
     /// Cards side by side; 0 = as many as fit.
     pub columns: usize,
+    /// The panel beside the cards is closed.
+    pub panel_hidden: bool,
     pub quick: Vec<QuickItem>,
     pub lock_notes: Vec<String>,
     pub messages: Vec<String>,
