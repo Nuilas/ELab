@@ -1808,6 +1808,7 @@ mod tests {
 
         let skipped = vec![release("0.2.0", "Yeni pencere."), release("0.1.9", "Yeni düğme.")];
         rt.state.show_release_notes_after_update(skipped);
+        rt.invalidate();
         rt.frame(1.0);
         assert!(rt.find("release-notes-dialog").is_some());
         click(&mut rt, "btn-release-notes-ok");
@@ -1820,6 +1821,7 @@ mod tests {
         let mut rt = headless_rt();
         let many: Vec<_> = (1..60).rev().map(|n| release(&format!("0.1.{n}"), "Yeni bir özellik.")).collect();
         rt.state.show_release_notes_after_update(many);
+        rt.invalidate();
         rt.frame(1.0);
         rt.frame(2.0);
         let (_, y) = rt.find("btn-release-notes-ok").unwrap();
@@ -1832,8 +1834,10 @@ mod tests {
     fn release_notes_button_returns_to_settings() {
         let mut rt = headless_rt();
         rt.state.open_settings_tab(SettingsTab::Maintenance);
+        rt.invalidate();
         rt.frame(1.0);
         rt.state.open_release_notes();
+        rt.invalidate();
         rt.frame(2.0);
         assert!(!rt.state.settings_open);
         assert!(rt.find("release-notes-dialog").is_some());
