@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.1.1-beta.8] - 2026-12-23
+
 ### Eklendi
 
 - Güncellemeden sonra yeni sürümün notları bir kez gösteriliyor; Ayarlar → Bakım'dan yeniden açılabiliyor.
