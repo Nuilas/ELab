@@ -46,6 +46,7 @@ hatalı kod, birkaç gün içinde tüm okullardaki öğretmen ve öğrenci PC'le
 
 - Tek kaynak: kök `Cargo.toml` → `[workspace.package] version`. `installer/ELab.iss` içindeki `MyAppVersion` aynı olmalı (CI denetler).
 - Etiket sürümle **birebir** aynı olmalı: `version = "0.3.0-beta.1"` → etiket `v0.3.0-beta.1`. Uymazsa `release.yml` durur (yoksa istemci kurulumdan sonra eski sürümü bildirip sonsuz güncelleme döngüsüne girer).
+- Her sürümün `CHANGELOG.md` içinde notu olmalı (§13). Yoksa CI testi ve `release.yml` durur.
 - Protokol kırılırsa `proto` içindeki `PROTOCOL_VERSION` artırılır; sunucu bir önceki protokoldeki istemcileri kabul etmeye devam eder (plan §8.1).
 
 ## 5. Günlük akış
@@ -55,6 +56,7 @@ git switch dev
 git pull
 # ... kod ...
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+# kullanıcı fark edecekse: CHANGELOG.md → [Yayınlanmadı]
 git add <dosyalar>
 git commit -m "feat(client): Kilit ekranına saat eklendi"
 git push
@@ -70,7 +72,7 @@ gh run watch
 
 ## 6. Okulda denemek: ön sürüm (beta)
 
-1. `dev`'de `Cargo.toml` ve `installer/ELab.iss` sürümünü güncelle: `0.3.0-beta.1`.
+1. `dev`'de `Cargo.toml` ve `installer/ELab.iss` sürümünü güncelle: `0.3.0-beta.1`. `CHANGELOG.md`'de `[Yayınlanmadı]` başlığını bu sürüme çevir (§13).
 2. Commit + push, CI yeşil olsun.
 3. Etiketle ve gönder:
    ```powershell
@@ -83,7 +85,7 @@ gh run watch
 
 ## 7. Herkese dağıtmak: kararlı sürüm
 
-1. `dev`'de sürümü `0.3.0` yap (beta eki yok), commit + push.
+1. `dev`'de sürümü `0.3.0` yap (beta eki yok), `CHANGELOG.md`'de beta başlıklarını tek `[0.3.0]` başlığında birleştir (§13), commit + push.
 2. PR aç ve birleştir:
    ```powershell
    gh pr create --base main --head dev --title "Sürüm 0.3.0" --body "Değişiklikler: ..."
@@ -109,7 +111,7 @@ gh run watch
 git switch main
 git pull
 git switch -c hotfix/kilit-ekrani
-# düzelt, sürümü 0.3.1 yap
+# düzelt, sürümü 0.3.1 yap, CHANGELOG.md'ye [0.3.1] başlığını ekle
 git push -u origin hotfix/kilit-ekrani
 gh pr create --base main --title "Düzeltme 0.3.1" --body "..."
 # birleştikten sonra:
@@ -156,7 +158,7 @@ Birden çok ajan (Claude Code, Codex, OpenCode, Gemini vb.) aynı repoda çalı�
 2. **Dal:** ajanlar yalnız `dev`'de (veya kendi `feature/<ajan>-<konu>` dalında) çalışır. `main`'e push, PR birleştirme, **etiket (tag) atma ve kararlı sürüm (`release-stable`) onayı yalnız insan** (repo sahibi) tarafından yapılır.
 3. **Kişisel PC kuralı:** geliştirme PC'sinde yalnız `cargo check`, `cargo clippy`, `cargo build`, `build.ps1 -SkipTests`. `cargo test`, kurulum, servis, UWF/ağ denemesi, ELab ikililerini çalıştırma yok. Test sonucu CI'dan okunur (`gh run view --log-failed`).
 4. **Doğrulama kapısı:** her teslimden önce `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` → 0 hata, 0 uyarı. Kanıtı (komut + çıktı özeti) raporla.
-5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma. Başlık ve gövde aşağıdaki "Commit mesajı" kuralına uyar.
+5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma. Başlık ve gövde aşağıdaki "Commit mesajı" kuralına uyar. Kullanıcının fark edeceği değişiklik aynı commit'te `CHANGELOG.md`'ye de yazılır (§13).
 6. **Gizli bilgi:** repo herkese açık. Kod, belge veya commit mesajına parola, token, imza anahtarı, okul adı, öğretmen/öğrenci kişisel bilgisi, iç IP adresi yazılmaz.
 7. **Güncelleme yoluna dokunurken:** imza doğrulaması, sürüm geri düşürme reddi, sabit komut kümesi (pipe) ve "sahte başarı yok" kuralları zayıflatılmaz (AGENTS.md §4). Yeni bir güncelleme özelliği okulda Test kanalıyla denenmeden kararlıya alınmaz.
 8. **Ortak çalışma:** aynı dosyada iki ajan aynı anda yazmaz. İşe başlamadan `git status` ve `git log -5` ile durumu gör; başkasının değiştirdiği dosyayı yeniden oku.
@@ -178,3 +180,54 @@ Biçim: `<tür>(<kapsam>): <Başlık>`
 | `fix(files): Toplama sınırlarını uygula` | `fix(files): Dosya toplamaya PC ve boyut sınırı eklendi` |
 | `fix(update): Başarısız güncelleme ve denetimden temiz çık` | `fix(update): Başarısız güncellemede ekranın takılı kalması düzeltildi` |
 | `docs: Yayın menüsünü belgele` | `docs: Yayın menüsü belgelere eklendi` |
+
+## 13. Sürüm notu (`CHANGELOG.md`)
+
+ELab güncellenip yeniden açıldığında öğretmene **"ELab güncellendi"** penceresi bir kez açılır ve yeni sürümde
+nelerin eklendiğini, düzeltildiğini ve çıkarıldığını gösterir. Metin `CHANGELOG.md`'den gelir; aynı metin GitHub
+Release açıklaması ve Ayarlar → Bakım'daki Sürüm kartı olur. Başka bir yere sürüm notu yazılmaz.
+
+```markdown
+## [Yayınlanmadı]
+
+### Eklendi
+
+- Dosya gönderirken kalan süre görünüyor.
+
+## [0.3.0-beta.1] - 2027-01-15
+
+### Düzeltildi
+
+- Yayını durdurunca ELab kapanmıyor.
+```
+
+**Her değişiklikte**
+
+1. Değişikliği yapan kişi ya da ajan, notu **aynı commit'te** `[Yayınlanmadı]` altına yazar.
+2. Yalnız üç bölüm vardır; boş bölüm yazılmaz:
+
+   | Bölüm | Ne yazılır |
+   |---|---|
+   | `### Eklendi` | Yeni özellik, yeni seçenek, eskisinden farklı çalışan davranış |
+   | `### Düzeltildi` | Giderilen hata, hızlanma, okunurluk |
+   | `### Çıkarıldı` | Kaldırılan ekran, seçenek, komut |
+
+3. Not öğretmene yazılır: ekranda ne göreceğini söyler. Dosya, işlev, crate adı ve İngilizce terim geçmez.
+4. Her madde tek kısa cümledir (en çok 160 karakter) ve düz metindir: kod işareti, kalın yazı, bağlantı kullanılmaz.
+5. Öğretmenin fark etmeyeceği iş (test, CI, belge, iç düzenleme) yazılmaz.
+6. Güvenlik düzeltmesinde saldırının nasıl yapıldığı yazılmaz; okul, kişi ve iç IP bilgisi geçmez.
+
+**Sürüm çıkarken**
+
+1. `## [Yayınlanmadı]` başlığı `## [<sürüm>] - YYYY-AA-GG` olur, üstüne boş bir `## [Yayınlanmadı]` açılır. Bu değişiklik `chore(release)` commit'ine girer.
+2. Kararlı sürümde o sürümün beta başlıkları tek `## [X.Y.Z]` başlığında birleştirilir. Yalnız betada ortaya çıkıp betada düzelen hatalar silinir; okullar onları hiç görmedi.
+3. En yeni sürüm en üstte durur. Yayınlanmış sürümün notu sonradan değiştirilmez.
+
+**Denetim:** `this_version_has_release_notes` testi biçim hatasında ya da sürümün notu yoksa CI'ı durdurur.
+`release.yml` aynı dosyadan `epkg notes` ile Release metnini üretir; not yoksa sürüm yayınlanmaz.
+
+| Yanlış | Doğru |
+|---|---|
+| `file_manager.rs refactor edildi` | (yazılmaz) |
+| `Hatalar düzeltildi` | `Yayını durdurunca ELab kapanmıyor.` |
+| `Thumb interval 15 sn → 3 sn` | `Ana ekrandaki öğrenci ekranları 3 saniyede bir yenileniyor.` |

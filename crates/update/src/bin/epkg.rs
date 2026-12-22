@@ -4,6 +4,7 @@
 //!   epkg keygen                                   # prints a new key pair (store the secret in GitHub Secrets)
 //!   epkg sign   --component client|server --version X.Y.Z --in <exe> --out <file.epkg> [--requires-unfreeze]
 //!   epkg verify --component client|server --current X.Y.Z --in <file.epkg> [--pubkey <hex>]
+//!   epkg notes  --version X.Y.Z --in CHANGELOG.md --out <file.md>   # text of the GitHub release
 //!
 //! The signing key is read ONLY from the `ELAB_UPDATE_SIGNING_KEY_HEX` environment
 //! variable (never a CLI argument, which would leak into process listings / CI logs).
@@ -19,6 +20,7 @@ use elab_update::{
 };
 use sha2::{Digest, Sha256};
 
+const MAX_CHANGELOG_BYTES: usize = 1024 * 1024;
 const MAX_VERIFY_FILE_BYTES: usize = MAX_PACKAGE_BYTES + MAX_MANIFEST_BYTES + 64;
 
 /// Reads a file with a hard byte cap using `Read::take` (no metadata TOCTOU, no OOM on huge input).
@@ -127,7 +129,22 @@ fn run() -> Result<(), String> {
             println!("GEÇERLİ: {} {}", m.component.as_str(), m.version);
             Ok(())
         }
-        _ => Err("kullanım: epkg keygen | sign ... | verify ...".into()),
+        Some("notes") => {
+            let version = need(&args, "--version")?;
+            let version = semver::Version::parse(&version).map_err(|e| format!("geçersiz sürüm: {e}"))?;
+            let output = need(&args, "--out")?;
+            let text = String::from_utf8(read_bounded(&need(&args, "--in")?, MAX_CHANGELOG_BYTES)?)
+                .map_err(|_| "CHANGELOG.md UTF-8 değil".to_owned())?;
+            let release = elab_update::changelog::parse(&text)?
+                .releases
+                .into_iter()
+                .find(|r| r.version == version)
+                .ok_or_else(|| format!("CHANGELOG.md içinde {version} başlığı yok"))?;
+            std::fs::write(&output, release.notes.to_markdown()).map_err(|e| format!("{output} yazılamadı: {e}"))?;
+            println!("{output}: {version} sürüm notu yazıldı");
+            Ok(())
+        }
+        _ => Err("kullanım: epkg keygen | sign ... | verify ... | notes ...".into()),
     }
 }
 

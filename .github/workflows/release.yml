@@ -74,6 +74,10 @@ jobs:
           if ($ver -ne $cargoVer) {
             throw "Etiket sürümü ($ver) Cargo.toml sürümüyle ($cargoVer) aynı olmalı."
           }
+          # Tam denetimi testler ve `epkg notes` yapar; bu satır eksik notu derlemeden önce yakalar.
+          if (-not (Select-String -Path CHANGELOG.md -SimpleMatch "## [$ver] - " -Quiet)) {
+            throw "CHANGELOG.md içinde $ver sürümünün notu yok (docs/GELISTIRME.md, Sürüm notu)."
+          }
           foreach ($pair in @(
             @('ELAB_UPDATE_PUBKEY_HEX', $env:ELAB_UPDATE_PUBKEY_HEX),
             @('ELAB_UPDATE_SIGNING_KEY_HEX', $env:ELAB_UPDATE_SIGNING_KEY_HEX)
@@ -140,6 +144,14 @@ jobs:
           & $epkg verify --component server --current 0.0.0 --in "dist\ELab-${ver}.epkg"
           if ($LASTEXITCODE -ne 0) { throw "sunucu paketi kendi doğrulayıcımızdan geçmedi" }
 
+      # Release metni ile ELab'ın güncelleme sonrası penceresi aynı kaynaktan çıkar: CHANGELOG.md.
+      - name: Sürüm notunu hazırla
+        shell: pwsh
+        run: |
+          & .\target\release\epkg.exe notes --version $env:ELAB_VERSION --in CHANGELOG.md --out dist\surum-notu.md
+          if ($LASTEXITCODE -ne 0) { throw "sürüm notu hazırlanamadı" }
+          Get-Content -Encoding utf8 dist\surum-notu.md
+
       # .epkg dosyaları build.ps1'den sonra oluştuğu için özet burada yalnız yayınlanan dosyalar için üretilir.
       - name: SHA256SUMS (yalnız yayınlanan paketler)
         shell: pwsh
@@ -174,7 +186,7 @@ jobs:
         with:
           prerelease: ${{ env.ELAB_PRERELEASE == 'true' }}
           make_latest: ${{ env.ELAB_PRERELEASE == 'true' && 'false' || 'true' }}
-          generate_release_notes: true
+          body_path: dist/surum-notu.md
           files: |
             dist/ELab-Setup.exe
             dist/ELab-Client-*.epkg
