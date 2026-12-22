@@ -223,6 +223,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn site_list_edit_reaches_only_pcs_with_the_block_on() {
+        let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
+        for id in ["PC-01", "PC-02", "PC-03"] {
+            let mut host = sample_host(id);
+            host.sites_enabled = id != "PC-02";
+            hub.upsert_host(host);
+        }
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(hub)));
+        let (mut rx1, _b1) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-02");
+        let resp = build_router(shared.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/sites")
+                    .header(header::HOST, "127.0.0.1:7080")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"domains":["oyun.com"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!((body["dispatched"].as_u64(), body["offline"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(body["failed"], 0);
+        assert!(rx1.try_recv().unwrap().header_json.contains("oyun.com"));
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn pc_that_stops_reading_is_disconnected_instead_of_blocking_commands() {
         let mut sessions = crate::transport::LiveSessions::default();
         let (_rx, _bulk_rx) = attach_fake_session(&mut sessions, "PC-01");

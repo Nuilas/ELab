@@ -152,7 +152,7 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 **D. Kısıtlamalar**
 13. `usb block --all`, `usb allow --for 30m --all` → 30 dk sonra USB kendiliğinden yeniden kilitlenir.
 14. `internet off --all` → yalnız öğretmen IP'sine erişim; `internet on --all` geri açar.
-15. `sites add <alan>` + `sites on --all` → hosts engeli; `sites export yedek.json` / `sites import yedek.json`.
+15. `sites add <alan>` + `sites on --all` → hosts engeli; `sites export yedek.json` / `sites import yedek.json`. Engel açıkken `sites add` ile eklenen alan hemen etkili olmalı.
 
 **E. Ekran yayını, uzaktan kontrol ve dosya**
 16. `show start --all` → öğrenci ekranında öğretmen ekranı (7445/udp, yerel alt ağ).

@@ -550,7 +550,7 @@ elabctl files      put --host id YEREL_YOL UZAK_YOL           # tek PC: öğrenc
 | GET | `/api/hosts/{id}/freeze` (2) | UWF mevcut mu, şimdiki / sonraki açılış, overlay, istisnalar, kanarya sonucu |
 | POST | `/api/actions` (2) | `action`: `freeze_setup` (`folder_size_mb` opsiyonel, varsayılan 1024; `volumes`: `{"D:": true, "E:": false}`, eksik ek birim varsa reddedilir ve birim listesi döner; `C:` kabul edilmez), `freeze_on`, `freeze_off`, `freeze_servicing`, `freeze_commit`, `freeze_exclude`, `freeze_volumes`, `freeze_teardown` (MCP'ye kapalı), `folder_clear` |
 | POST | `/api/actions` (3) | `action`: `usb_block`, `usb_unblock`, `usb_allow` (`for`: `30m` / `ders`), `internet_off`, `internet_on`, `sites_on`, `sites_off`, `sites_check` |
-| GET / PUT | `/api/sites` (3) | engelli site listesi ve sürümü; PUT tüm listeyi değiştirir, her girdi alan adı biçiminde doğrulanır (MCP'ye kapalı) |
+| GET / PUT | `/api/sites` (3) | engelli site listesi ve sürümü; PUT tüm listeyi değiştirir, her girdi alan adı biçiminde doğrulanır (MCP'ye kapalı) ve site engeli açık PC'lere hemen gönderilir; yanıtta `dispatched`, `offline`, `failed` |
 | GET | `/api/hosts/{id}/restrict` (3) | USB engeli, geçici izin bitişi, internet kapalı mı, bulunan okul proxy'si, site engeli ve uygulanan liste sürümü |
 | POST | `/api/files/send`, `/api/files/collect` (4) | `{paths, to/from, pattern, name_by, options, targets, dry_run}`; sistem klasörü hedefi reddedilir (MCP'ye kapalı) |
 | GET / DELETE | `/api/files/jobs/{id}` (4) | iş durumu ve PC başına sonuç / iptal |

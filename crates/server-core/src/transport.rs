@@ -407,6 +407,41 @@ pub async fn broadcast_client_config(
     }
 }
 
+/// How far a changed blocked-sites list got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SitesPush {
+    pub dispatched: usize,
+    /// Not connected: they get the list when they reconnect.
+    pub offline: usize,
+    /// Connected, but the list could not be sent (connection closing or client too old).
+    pub failed: usize,
+}
+
+/// Sends the current blocked-sites list to every PC whose site block is on.
+pub async fn push_blocked_sites(hub: &Arc<Mutex<ServerHub>>, sessions: &Arc<Mutex<LiveSessions>>) -> SitesPush {
+    let mut push = SitesPush::default();
+    let pairs: Vec<(ClientTx, ClientAction)> = {
+        let h = hub.lock().await;
+        let s = sessions.lock().await;
+        h.hosts
+            .keys()
+            .filter_map(|id| h.build_client_sites_action(id).map(|action| (id, action)))
+            .filter_map(|(id, action)| {
+                let tx = s.senders.get(id).cloned();
+                push.offline += usize::from(tx.is_none());
+                Some((tx?, action))
+            })
+            .collect()
+    };
+    for (tx, action) in pairs {
+        match tx.send_action(action).await {
+            Ok(_) => push.dispatched += 1,
+            Err(_) => push.failed += 1,
+        }
+    }
+    push
+}
+
 /// Stops any active screen broadcast task cleanly and returns the previous student `source_host_id`
 /// if the broadcast was rebroadcasting a student PC.
 pub fn stop_live_broadcast(hub: &mut ServerHub, sessions: &mut LiveSessions) -> Option<String> {

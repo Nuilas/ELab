@@ -582,7 +582,18 @@ fn send_action(
 
 fn put_sites(api: &str, token: &str, j: bool, domains: Vec<String>, done: &str) -> i32 {
     match http::request_json(api, "PUT", "/api/sites", token, "elabctl", Some(&json!({ "domains": domains }))) {
-        Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), done),
+        Ok(r) if r.status == 200 => {
+            let v = r.json().unwrap_or(Value::Null);
+            let count = |key: &str| v[key].as_u64().unwrap_or(0);
+            let mut msg = format!("{done} Site engeli açık PC'ler: {} gönderildi", count("dispatched"));
+            if count("offline") > 0 {
+                msg.push_str(&format!(", {} çevrimdışı (bağlanınca alacak)", count("offline")));
+            }
+            if count("failed") > 0 {
+                msg.push_str(&format!(", {} PC'ye GÖNDERİLEMEDİ", count("failed")));
+            }
+            emit_ok(j, &v, &format!("{msg}."))
+        }
         Ok(r) => http_err(j, &r),
         Err(e) => emit_err(j, EXIT_ERR, &e),
     }

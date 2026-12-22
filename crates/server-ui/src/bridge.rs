@@ -1304,7 +1304,7 @@ async fn apply_ui_command(
             report_sites_push_failures(handle, failed);
         }
         UiCommand::ReplaceSites { domains } => {
-            let (ver, clean, active_hosts) = {
+            {
                 let mut h = hub.lock().await;
                 if let Err(e) = h.replace_blocked_sites("app", &domains) {
                     // The UI edited its own copy first: show the list that is really in force.
@@ -1318,30 +1318,9 @@ async fn apply_ui_command(
                     return;
                 }
                 persist_hub_and_audit(store, &h);
-                let active: Vec<String> = h
-                    .hosts
-                    .values()
-                    .filter(|host| host.sites_enabled)
-                    .map(|host| host.id.clone())
-                    .collect();
-                (h.sites_version, h.blocked_sites.clone(), active)
-            };
-            let senders: Vec<_> = {
-                let s = sessions.lock().await;
-                active_hosts.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
-            };
-            let mut failed = 0usize;
-            for tx in senders {
-                let sent = tx
-                    .send_action(ClientAction::SitesSet {
-                        enabled: true,
-                        version: ver,
-                        domains: clean.clone(),
-                    })
-                    .await;
-                failed += usize::from(sent.is_err());
             }
-            report_sites_push_failures(handle, failed);
+            let push = elab_server_core::transport::push_blocked_sites(hub, sessions).await;
+            report_sites_push_failures(handle, push.failed);
         }
         UiCommand::SetBroadcast { active, target_host_ids, source_host_id, capture } => {
             // Open the chosen monitor/window first: if it yields no picture nothing is started.

@@ -1013,14 +1013,23 @@ async fn put_sites(
     headers: HeaderMap,
     Json(req): Json<PutSitesReq>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let ver = hub.replace_blocked_sites(&actor, &req.domains).map_err(|_| StatusCode::BAD_REQUEST)?;
-    st.persist(&hub);
-    Ok(Json(serde_json::json!({ "version": ver })))
+    let ver = {
+        let mut hub = st.hub.lock().await;
+        let (role, actor) = authenticate(&headers, &hub)?;
+        if role == AuthRole::Mcp {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let ver = hub.replace_blocked_sites(&actor, &req.domains).map_err(|_| StatusCode::BAD_REQUEST)?;
+        st.persist(&hub);
+        ver
+    };
+    let push = crate::transport::push_blocked_sites(&st.hub, &st.sessions).await;
+    Ok(Json(serde_json::json!({
+        "version": ver,
+        "dispatched": push.dispatched,
+        "offline": push.offline,
+        "failed": push.failed
+    })))
 }
 
 async fn get_layout(
