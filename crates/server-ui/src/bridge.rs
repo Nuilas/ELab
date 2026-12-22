@@ -987,10 +987,15 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         if let Some(p) = pending_approval {
                             if ui.mcp_pending_id.as_deref() != Some(p.id.as_str()) {
                                 ui.dismissed_banners.remove("mcp-banner");
+                                ui.mcp_pending_since = Some(std::time::Instant::now());
                             }
-                            ui.mcp_pending_id = Some(p.id);
+                            let mut detail = p.detail();
+                            if !detail.is_empty() {
+                                detail = format!(" ({detail})");
+                            }
                             ui.mcp_pending_approval =
-                                Some(format!("{} → {}: {}", p.actor, p.action, p.targets.join(", ")));
+                                Some(format!("{} → {}{detail}: {}", p.actor, p.action, p.targets.join(", ")));
+                            ui.mcp_pending_id = Some(p.id);
                         } else {
                             ui.mcp_pending_id = None;
                             ui.mcp_pending_approval = None;

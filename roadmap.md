@@ -124,7 +124,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [x] Kalıcı depolama: `clients.json`, `layout.json`, `audit.log` (dönemlik saklama, JSON satırları), kalıcı uyarı deposu.
 - [x] Kayıt modu yöneticisi (6 haneli bellek içi kod, 2 saat zaman aşımı, 5 yanlışta yenileme + uyarı).
 - [x] Wake-on-LAN gönderici (UDP 9/7, alt ağ yayını + `255.255.255.255`, 30 sn sonra `wol_relay` yedeği).
-- [x] MCP onay kuyruğu (60 sn zaman aşımı; `power`, `freeze_set`, `show_start`, >3 PC toplu işlemler).
+- [x] MCP onay kuyruğu (60 sn zaman aşımı; `power`, `freeze_set`, `show_start`, kısıtlama kaldırma, 10 dakikada >3 PC).
 - [x] REST API (`axum`, `127.0.0.1:7080`): sabit zamanlı Bearer token, `Host` başlığı denetimi, 64 KB gövde sınırı, dar kapsamlı `mcp.token`.
 
 #### 3. İstemci (`crates/client`)

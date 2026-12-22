@@ -63,8 +63,12 @@ const KNOWN_ACTIONS: &[&str] = &[
 ];
 
 /// MCP actions that always wait for teacher approval, regardless of target count (plan.md §8, §9.2).
-const MCP_APPROVAL_ACTIONS: &[&str] =
-    &["shutdown", "reboot", "freeze_on", "freeze_off", "show_start"];
+/// Everything that lifts a restriction is here: the agent reads names chosen by students
+/// (`list_hosts`), which may try to talk it into unlocking a PC.
+const MCP_APPROVAL_ACTIONS: &[&str] = &[
+    "shutdown", "reboot", "freeze_on", "freeze_off", "show_start", "unlock", "internet_on",
+    "usb_unblock", "sites_off",
+];
 
 #[derive(Clone)]
 pub struct SharedHub {
@@ -929,9 +933,15 @@ async fn post_action(
         // High-impact MCP requests require teacher UI approval (plan.md §8, §9.2)
         let needs_approval = role == AuthRole::Mcp
             && !req.dry_run
-            && (MCP_APPROVAL_ACTIONS.contains(&req.action.as_str()) || targets.len() > 3);
+            && (MCP_APPROVAL_ACTIONS.contains(&req.action.as_str())
+                || !hub.approvals.take_unapproved(&req.action, &targets, std::time::Instant::now()));
         if needs_approval {
             let rec = hub.approvals.request(actor.clone(), req.action.clone(), targets.clone(), req.params.clone());
+            let detail = rec.detail();
+            let summary =
+                if detail.is_empty() { req.action.clone() } else { format!("{}: {detail}", req.action) };
+            hub.audit.record(actor.clone(), "approval.requested", targets.clone(), summary);
+            st.persist(&hub);
             (actor, targets, Some(rec.id))
         } else {
             (actor, targets, None)

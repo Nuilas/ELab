@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,10 @@ use uuid::Uuid;
 pub const APPROVAL_TIMEOUT_SECS: u64 = 60;
 const APPROVAL_RETENTION_SECS: u64 = 10 * 60;
 const MAX_APPROVAL_RECORDS: usize = 256;
+/// PCs one MCP action may reach without approval within [`UNAPPROVED_WINDOW`] (plan.md §9.2).
+pub const MAX_UNAPPROVED_PCS: usize = 3;
+/// The limit counts over time: otherwise three PCs at a time would cover the whole class.
+const UNAPPROVED_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -37,12 +41,65 @@ pub struct ApprovalRecord {
     pub created_at: Instant,
 }
 
+impl ApprovalRecord {
+    /// What the teacher approves besides action and PCs: message or lock text and options.
+    /// One line without control characters; a shortened text says how much is hidden.
+    pub fn detail(&self) -> String {
+        const MAX_TEXT: usize = 200;
+        let p = &self.params;
+        let mut parts = Vec::new();
+        if let Some(text) = p.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+            let total = text.chars().count();
+            let mut shown = format!("metin: “{}”", elab_proto::sanitize_display_text(text, MAX_TEXT));
+            if total > MAX_TEXT {
+                shown.push_str(&format!(" (+{} karakter daha)", total - MAX_TEXT));
+            }
+            parts.push(shown);
+        }
+        if let Some(s) = p.get("timeout").and_then(|v| v.as_u64()) {
+            parts.push(format!("süre: {s} sn"));
+        }
+        if let Some(op) = p.get("op").and_then(|v| v.as_str()) {
+            parts.push(format!("işlem: {}", elab_proto::sanitize_display_text(op, 32)));
+        }
+        if p.get("windowed").and_then(|v| v.as_bool()) == Some(true) {
+            parts.push("pencerede".into());
+        }
+        if p.get("reboot").and_then(|v| v.as_bool()) == Some(true) {
+            parts.push("hemen yeniden başlatır".into());
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: BTreeMap<String, ApprovalRecord>,
+    /// `(when, action, PC)` of MCP actions that ran without approval.
+    unapproved: VecDeque<(Instant, String, String)>,
 }
 
 impl ApprovalQueue {
+    /// Books an MCP action that needs no approval by itself. Returns `false`, booking nothing, when
+    /// it would take this action past [`MAX_UNAPPROVED_PCS`] different PCs in the window.
+    pub fn take_unapproved(&mut self, action: &str, targets: &[String], now: Instant) -> bool {
+        self.unapproved.retain(|(at, _, _)| now.saturating_duration_since(*at) < UNAPPROVED_WINDOW);
+        let known: HashSet<&str> =
+            self.unapproved.iter().filter(|(_, a, _)| a == action).map(|(_, _, pc)| pc.as_str()).collect();
+        let fresh: HashSet<&str> =
+            targets.iter().map(String::as_str).filter(|t| !known.contains(t)).collect();
+        if known.len() + fresh.len() > MAX_UNAPPROVED_PCS {
+            return false;
+        }
+        let fresh: Vec<String> = fresh.into_iter().map(str::to_owned).collect();
+        // Repeats restart the window, so a steady trickle cannot rotate through the class.
+        for entry in self.unapproved.iter_mut().filter(|(_, a, pc)| a == action && targets.contains(pc)) {
+            entry.0 = now;
+        }
+        self.unapproved.extend(fresh.into_iter().map(|pc| (now, action.to_owned(), pc)));
+        true
+    }
+
     pub fn request(
         &mut self,
         actor: impl Into<String>,
@@ -108,9 +165,13 @@ impl ApprovalQueue {
         self.items.get(id).cloned()
     }
 
+    /// Oldest first, so a new request never takes the place of the one on the teacher's screen.
     pub fn pending(&mut self) -> Vec<ApprovalRecord> {
         self.expire_stale(Instant::now());
-        self.items.values().filter(|r| r.state == ApprovalState::Pending).cloned().collect()
+        let mut list: Vec<_> =
+            self.items.values().filter(|r| r.state == ApprovalState::Pending).cloned().collect();
+        list.sort_by_key(|r| r.created_at);
+        list
     }
 }
 
@@ -135,6 +196,37 @@ mod tests {
         assert_eq!(q.decide(&rec.id, true), Some((ApprovalState::Approved, true)));
         assert_eq!(q.decide(&rec.id, true), Some((ApprovalState::Approved, false)));
         assert_eq!(q.get(&rec.id).unwrap().params["text"], "Merhaba");
+    }
+
+    #[test]
+    fn splitting_a_class_into_small_requests_does_not_avoid_approval() {
+        let mut q = ApprovalQueue::default();
+        let now = Instant::now();
+        let pcs = |ids: &[u8]| ids.iter().map(|i| format!("PC-{i}")).collect::<Vec<_>>();
+        assert!(q.take_unapproved("lock", &pcs(&[1, 2]), now));
+        assert!(q.take_unapproved("lock", &pcs(&[2, 3]), now));
+        assert!(!q.take_unapproved("lock", &pcs(&[4]), now));
+        // Same PCs again and other actions stay free.
+        assert!(q.take_unapproved("lock", &pcs(&[1, 2, 3]), now));
+        assert!(q.take_unapproved("message", &pcs(&[4]), now));
+        assert!(!q.take_unapproved("message", &pcs(&[1, 2, 3]), now));
+        assert!(q.take_unapproved("lock", &pcs(&[4]), now + UNAPPROVED_WINDOW));
+    }
+
+    #[test]
+    fn teacher_sees_the_oldest_request_first_and_its_text() {
+        let mut q = ApprovalQueue::default();
+        let params = serde_json::json!({"text": "Sınav\nbitti", "timeout": 30});
+        let first = q.request("mcp", "message", vec!["PC-01".into()], params);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(1));
+            q.request("mcp", "reboot", vec!["PC-01".into()], serde_json::Value::Null);
+            assert_eq!(q.pending()[0].id, first.id);
+        }
+        assert!(first.detail().contains("Sınav") && first.detail().contains("30 sn"));
+        assert!(!first.detail().contains('\n'));
+        let long = q.request("mcp", "message", vec![], serde_json::json!({"text": "a".repeat(250)}));
+        assert!(long.detail().contains("+50 karakter"));
     }
 
     #[test]

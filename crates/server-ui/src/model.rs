@@ -252,6 +252,8 @@ pub struct AppState {
     pub backup_path_edit: rune::TextEdit,
     pub backup_pass_edit: rune::TextEdit,
     pub mcp_pending_id: Option<String>,
+    /// When the shown request appeared.
+    pub mcp_pending_since: Option<std::time::Instant>,
     pub mcp_pending_approval: Option<String>,
     pub broadcast_active: bool,
     pub broadcast_targets: Vec<String>,
@@ -323,6 +325,7 @@ impl AppState {
             backup_path_edit: rune::TextEdit::default(),
             backup_pass_edit: rune::TextEdit::default(),
             mcp_pending_id: None,
+            mcp_pending_since: None,
             mcp_pending_approval: None,
             broadcast_active: false,
             broadcast_targets: Vec::new(),
@@ -470,6 +473,7 @@ impl AppState {
             backup_path_edit: rune::TextEdit::default(),
             backup_pass_edit: rune::TextEdit::default(),
             mcp_pending_id: None,
+            mcp_pending_since: None,
             mcp_pending_approval: Some("mcp → freeze_set (on, reboot=true): PC-04, PC-13".into()),
             broadcast_active: false,
             broadcast_targets: Vec::new(),
@@ -1495,6 +1499,11 @@ impl AppState {
     }
 
     pub fn decide_mcp_approval(&mut self, approve: bool) {
+        // The next request takes the same place: a click meant for the previous one must not
+        // approve it unread.
+        if approve && self.mcp_pending_since.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
         if self.mcp_pending_approval.take().is_some() {
             if let (Some(b), Some(id)) = (&self.bridge, self.mcp_pending_id.take()) {
                 b.send(UiCommand::DecideMcpApproval { approval_id: id, approved: approve });

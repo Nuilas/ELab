@@ -519,7 +519,7 @@ elabctl files      put --host id YEREL_YOL UZAK_YOL           # tek PC: öğrenc
 - stdio taşıması, kendi küçük JSON-RPC katmanımız (`crates/elabctl/src/mcp.rs`; resmî SDK `rmcp` kullanılmadı); Claude Code, Codex vb. bir MCP sunucusu olarak ekler.
 - Araçlar: `list_hosts`, `lock`, `unlock`, `message`, `wake`, `power`, `bench`, (1b) `show_start` / `show_stop` (öğretmen penceresinde onay zorunlu: öğretmenin ekranında kişisel bilgi olabilir; canlı izleme ve uzaktan kontrol MCP'de yok), (Aşama 2) `freeze_status`, `freeze_set`, `folder_status`, `list_alerts`, (Aşama 3) `usb_set`, `internet_set`, `sites_set` (yalnız aç/kapat; liste düzenleme MCP'ye kapalı), `sites_list`. Aşama 4 dosya gönderme/toplama MCP'de yoktur (2026-12-15). `screenshot` yalnız ayarlardan açılırsa (§5.10).
 - `mcp.token` ile çalışır; `revoke`, `uninstall` / kaldırma kodu, kayıt modu, `folder clear`, `freeze teardown` ve güncelleme yetkisi yok.
-- `power`, `freeze_set` ve 3'ten fazla PC'yi etkileyen işlemler öğretmen penceresinde onay bekler (§8).
+- `power`, `freeze_set`, `show_start`, kısıtlama kaldıran işlemler (`unlock`, internet/USB açma, site engelini kaldırma) ve 3'ten fazla PC'yi etkileyen işlemler öğretmen penceresinde onay bekler (§8). PC sayısı işlem türü başına son 10 dakikada toplanır; sınıf küçük parçalara bölünerek onay atlanamaz. Onay şeridi mesaj metnini ve seçenekleri gösterir, en eski isteği önce getirir.
 - Audit'te `actor=mcp`.
 
 ### 9.3 REST API
