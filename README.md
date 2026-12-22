@@ -168,7 +168,7 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 
 ## Güvenlik ve KVKK Notları
 - Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.
-- Ekran akışı AES-256-GCM ile şifrelenir; anahtar her oturumda 32 rastgele bayttır, UDP TTL=1 (yönlendiriciyi geçmez).
+- Ekran akışı AES-256-GCM ile şifrelenir; anahtar her oturumda 32 rastgele bayttır, UDP TTL=1 (yönlendiriciyi geçmez). Paketleri öğretmen ayrıca Ed25519 ile imzalar; aynı anahtarı bilen bir öğrenci sahte görüntü yayınlayamaz. Eski istemciler güncellenene kadar yayını göremez.
 - REST API yalnız `127.0.0.1`'i dinler; yönetim işlemleri Admin token'ı ister. MCP araçları **izin listesi** (`MCP_ALLOWED_ACTIONS`) ile sınırlıdır; yasak listesi yaklaşımı kullanılmaz.
 - İlk sürümler kod imzasızdır; indirmeleri yalnız GitHub Releases'tan yapıp `SHA256SUMS` ve GitHub derleme kanıtı (`gh attestation verify`) ile doğrulayın.
 - Dondurma (UWF) yalnız Windows Education / Enterprise / IoT Enterprise baskılarında çalışır (Pro'da yoktur). KMS etkinleştirmesi kullanan okullar 180 günlük yenileme süresini UWF ile birlikte dikkate almalıdır.

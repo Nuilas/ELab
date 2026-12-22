@@ -851,7 +851,8 @@ async fn dispatch_live_action(
             let senders: Vec<_> = if action == "show_stop" {
                 s.senders.values().cloned().collect()
             } else {
-                targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+                // Older clients cannot check the teacher's signature (they count as not reached).
+                targets.iter().filter_map(|id| s.senders.get(id)).filter(|tx| tx.signed_stream).cloned().collect()
             };
             (frame, senders)
         };

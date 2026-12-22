@@ -1004,7 +1004,9 @@ name = "elab-stream"
 version = "0.1.1-beta.5"
 dependencies = [
  "aes-gcm",
+ "ed25519-dalek",
  "jpeg-encoder",
+ "sha2",
  "thiserror 2.0.21",
  "zstd",
  "zune-core",

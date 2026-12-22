@@ -50,6 +50,10 @@ pub struct HelloMsg {
     /// clients omit it; sending them such a frame would look like an *empty* list.
     #[serde(default)]
     pub list_payload: bool,
+    /// The client checks the teacher's signature on screen broadcasts. Clients that omit it would
+    /// misread signed packets, so they are not invited to a broadcast.
+    #[serde(default)]
+    pub signed_stream: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,6 +207,10 @@ pub struct ShowStartMsg {
     pub width: u16,
     pub height: u16,
     pub session_key_b64: String,
+    /// Ed25519 public key of this broadcast (32 bytes). The session key is known to the whole
+    /// class; only this proves that a packet comes from the teacher.
+    #[serde(default)]
+    pub sign_pub_b64: String,
     pub windowed: bool,
 }
 

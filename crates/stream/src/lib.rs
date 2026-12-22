@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ELab Phase 1b screen streaming: 64x64 lossless zstd tiles with
-//! AES-256-GCM authenticated encryption and sliding-window replay protection.
+//! AES-256-GCM authenticated encryption, sliding-window replay protection and the teacher's
+//! Ed25519 batch signature (`auth`).
 
 #![forbid(unsafe_code)]
+
+mod auth;
 
 use std::io::Read;
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
+pub use auth::{BatchSigner, MAX_BATCH, MAX_TRAILER_LEN};
+
 pub const TILE_SIZE: u16 = 64;
 pub const MAX_TILE_BGRA_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 4;
 /// Maximum compressed payload that still fits inside a single 1500-byte Ethernet/Wi-Fi
-/// UDP datagram without IP fragmentation: 12B nonce + 8B header + 1320B payload + 16B GCM tag = 1356B.
-pub const MAX_SINGLE_MTU_PAYLOAD: usize = 1320;
+/// UDP datagram without IP fragmentation: 12B nonce + 8B header + 1200B payload + 16B GCM tag +
+/// at most 146B signature trailer = 1382B.
+pub const MAX_SINGLE_MTU_PAYLOAD: usize = 1200;
 /// Magic `x` value in the 8-byte encrypted inner header marking an H.264 Annex-B video chunk.
 /// Real tile `x` coordinates are <= 3840, so `0xFFFF` can never collide with a valid tile.
 pub const H264_MAGIC_X: u16 = 0xFFFF;
 /// High bit of the `h` field in an H.264 chunk header indicating an IDR keyframe access unit.
 pub const H264_KEYFRAME_FLAG: u16 = 0x8000;
-/// Hard cap on chunks per H.264 access unit (~675 KB max, prevents OOM DoS on corrupted headers).
+/// Hard cap on chunks per H.264 access unit (~614 KB max, prevents OOM DoS on corrupted headers).
 pub const MAX_H264_CHUNKS_PER_FRAME: u16 = 512;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -28,6 +34,8 @@ pub enum StreamError {
     PacketTooShort,
     #[error("AES-GCM authentication failed — packet dropped before parsing")]
     AuthFailed,
+    #[error("packet is not signed by the teacher")]
+    SignatureInvalid,
     #[error("replayed or out-of-window sequence number: {0}")]
     ReplayDetected(u64),
     #[error("tile out of screen bounds")]
@@ -271,7 +279,7 @@ impl StreamSealer {
         }
     }
 
-    /// Compresses a single `w x h` BGRA tile (lossless zstd when <= 1320 B, else JPEG q=75/55
+    /// Compresses a single `w x h` BGRA tile (lossless zstd when it fits, else JPEG q=75/55
     /// so the datagram fits in a single MTU without IP fragmentation) and seals it with
     /// AES-256-GCM directly into `out` (`[12B nonce | ciphertext | 16B tag]`).
     #[allow(clippy::too_many_arguments)]
@@ -556,9 +564,24 @@ pub struct StreamOpener {
     expected_session_tag: [u8; 4],
     replay: ReplayWindow,
     decompressor: zstd::bulk::Decompressor<'static>,
+    /// `Some` for a real broadcast: packets without the teacher's signature are dropped.
+    verifier: Option<auth::BatchVerifier>,
 }
 
 impl StreamOpener {
+    /// Opener for a live broadcast. The session key is shared by the whole class, so only the
+    /// teacher's signature proves where a packet comes from.
+    pub fn new_signed(
+        key: &[u8; 32],
+        expected_session_tag: [u8; 4],
+        teacher_public_key: &[u8; 32],
+    ) -> Result<Self, StreamError> {
+        let mut opener = Self::new(key, expected_session_tag)?;
+        opener.verifier = Some(auth::BatchVerifier::new(teacher_public_key)?);
+        Ok(opener)
+    }
+
+    /// Opener without a signature check: proves only that the sender knows the session key.
     pub fn new(key: &[u8; 32], expected_session_tag: [u8; 4]) -> Result<Self, StreamError> {
         let decompressor = zstd::bulk::Decompressor::new()
             .map_err(|e| StreamError::Zstd(e.to_string()))?;
@@ -567,10 +590,11 @@ impl StreamOpener {
             expected_session_tag,
             replay: ReplayWindow::default(),
             decompressor,
+            verifier: None,
         })
     }
 
-    /// Verifies AES-256-GCM tag and replay window FIRST, then dispatches either an H.264 video
+    /// Verifies AES-256-GCM tag, signature and replay window FIRST, then dispatches either an H.264 video
     /// chunk (`x == 0xFFFF`), an `EndOfFrame` marker (`[0; 8]`), or a bounded hybrid tile.
     pub fn open_packet_event(
         &mut self,
@@ -578,6 +602,12 @@ impl StreamOpener {
         screen_w: u16,
         screen_h: u16,
     ) -> Result<StreamEvent, StreamError> {
+        let (datagram, trailer) = if self.verifier.is_some() {
+            let (sealed, trailer) = auth::split_trailer(datagram)?;
+            (sealed, Some(trailer))
+        } else {
+            (datagram, None)
+        };
         if datagram.len() < 12 + 16 {
             return Err(StreamError::PacketTooShort);
         }
@@ -594,6 +624,10 @@ impl StreamOpener {
             .cipher
             .decrypt(Nonce::from_slice(&datagram[..12]), &datagram[12..])
             .map_err(|_| StreamError::AuthFailed)?;
+        // Before the replay window: a student's packet must not use up the teacher's numbers.
+        if let (Some(verifier), Some(trailer)) = (&mut self.verifier, &trailer) {
+            verifier.verify(datagram, trailer)?;
+        }
         self.replay.check_and_record(seq)?;
 
         if plain.len() < 8 {
@@ -838,6 +872,33 @@ mod tests {
             TilePacket::decode_bounded(&crafted, 1920, 1080),
             Err(StreamError::DecompressionBomb)
         );
+    }
+
+    #[test]
+    fn classmate_with_the_session_key_cannot_forge_or_silence_the_broadcast() {
+        let key = [0x44u8; 32];
+        let tag = [4, 3, 2, 1];
+        let teacher = BatchSigner::from_seed(&[1; 32]);
+        let student = BatchSigner::from_seed(&[2; 32]);
+        let mut sealer = StreamSealer::new(&key, tag).unwrap();
+        let mut opener = StreamOpener::new_signed(&key, tag, &teacher.public_key()).unwrap();
+        let bgra = vec![0x10u8; 16 * 16 * 4];
+        let sign = |s: &BatchSigner, pkt: &[u8]| [pkt, &s.sign_batch(&[pkt])[0]].concat();
+
+        let first = sealer.seal_tile(1, 0, 0, 16, 16, &bgra).unwrap();
+        assert!(opener.open_tile(&sign(&teacher, &first), 1920, 1080).is_ok());
+
+        // Correct AES key, highest possible number, but no or a wrong signature.
+        let fake = sealer.seal_tile(u64::MAX, 0, 0, 16, 16, &bgra).unwrap();
+        assert!(opener.open_tile(&fake, 1920, 1080).is_err());
+        assert_eq!(
+            opener.open_tile(&sign(&student, &fake), 1920, 1080),
+            Err(StreamError::SignatureInvalid)
+        );
+
+        // The forged number was not recorded, so the teacher's next packet still arrives.
+        let next = sealer.seal_tile(2, 0, 0, 16, 16, &bgra).unwrap();
+        assert!(opener.open_tile(&sign(&teacher, &next), 1920, 1080).is_ok());
     }
 
     #[test]

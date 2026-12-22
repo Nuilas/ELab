@@ -238,6 +238,8 @@ pub struct ClientTx {
     pub peer_ip: Option<Ipv4Addr>,
     /// `Hello.list_payload`: long lists may be sent in the frame payload.
     pub list_payload: bool,
+    /// `Hello.signed_stream`: the client can check broadcast packets and may be sent `ShowStart`.
+    pub signed_stream: bool,
     /// Bounded `request_id -> (short action name, expected results)` ring for this session
     /// (dropped on disconnect). A file job answers once per file under one id.
     pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
@@ -258,7 +260,7 @@ pub(crate) fn collect_broadcast_peer_ips(
 ) -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = senders
         .iter()
-        .filter(|(id, _)| !excluded.contains(*id))
+        .filter(|(id, tx)| tx.signed_stream && !excluded.contains(*id))
         .filter_map(|(_, tx)| tx.peer_ip)
         .collect();
     ips.sort_unstable();
@@ -316,7 +318,9 @@ pub fn start_live_broadcast_with_source(
         })
         .unwrap_or((1920, 1080));
 
+    let signer = crate::broadcast::new_stream_signer();
     let msg = elab_proto::messages::ShowStartMsg {
+        sign_pub_b64: B64.encode(signer.public_key()),
         session_id: Uuid::new_v4().to_string(),
         multicast_group,
         udp_port: elab_proto::PORT_STREAM_UDP,
@@ -352,6 +356,7 @@ pub fn start_live_broadcast_with_source(
     let sender = effective_capturer.map(|capturer| {
         crate::broadcast::start_broadcast_sender(
             msg.clone(),
+            signer,
             capturer,
             h264_factory,
             initial_peers,
@@ -521,6 +526,7 @@ impl ClientTx {
             server_local_ip,
             peer_ip,
             list_payload: false,
+            signed_stream: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
@@ -1396,6 +1402,7 @@ where
         let g = s.next_generation;
         let mut tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
         tx.list_payload = hello.list_payload;
+        tx.signed_stream = hello.signed_stream;
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
@@ -1416,6 +1423,7 @@ where
         // after `writer_handle` is spawned so the student has time to receive `ShowStart` and join
         // UDP multicast first.
         let show_frame = if let Some(active) = s.broadcast.as_ref()
+            && hello.signed_stream
             && !active.excluded_hosts.contains(&host_id)
             && let Ok(header_json) = serde_json::to_string(&active.start_msg)
         {
@@ -2207,6 +2215,7 @@ mod tests {
             folder_used_mb: 120,
             folder_total_mb: 1024,
             list_payload: true,
+            signed_stream: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2290,6 +2299,7 @@ mod tests {
             folder_used_mb: 10,
             folder_total_mb: 1024,
             list_payload: true,
+            signed_stream: true,
         };
         write_frame(
             &mut cli,
@@ -2399,6 +2409,7 @@ mod tests {
             folder_used_mb: 10,
             folder_total_mb: 1024,
             list_payload: true,
+            signed_stream: true,
         };
         write_frame(
             &mut cli,
@@ -2549,6 +2560,7 @@ mod tests {
             folder_used_mb: 10,
             folder_total_mb: 1024,
             list_payload: true,
+            signed_stream: true,
         };
         write_frame(
             &mut cli,

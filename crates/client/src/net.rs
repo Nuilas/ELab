@@ -1035,6 +1035,7 @@ async fn run_session<IO>(
         folder_used_mb: mb(inv.o_total - inv.o_free),
         folder_total_mb: mb(inv.o_total),
         list_payload: true,
+        signed_stream: true,
     };
     if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
         return;
@@ -1260,6 +1261,15 @@ async fn run_session<IO>(
                                 prev.abort();
                                 let _ = prev.await;
                             }
+                            // Without the teacher's key nothing could be verified: show nothing.
+                            let Some(teacher_key) = B64
+                                .decode(start.sign_pub_b64.as_bytes())
+                                .ok()
+                                .and_then(|k| <[u8; 32]>::try_from(k).ok())
+                            else {
+                                ui_pipe.send(&PipeCommand::ShowStop);
+                                continue;
+                            };
                             ui_pipe.send(&PipeCommand::ShowStart {
                                 width: start.width,
                                 height: start.height,
@@ -1271,6 +1281,7 @@ async fn run_session<IO>(
                             };
                             broadcast_task = Some(tokio::spawn(run_multicast_receiver(
                                 start,
+                                teacher_key,
                                 bind_v4,
                                 ui_pipe.clone(),
                             )));
@@ -1623,6 +1634,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<u
 /// and forwarding decoded 64x64 BGRA tiles to the user-session broadcast display window.
 async fn run_multicast_receiver(
     start: ShowStartMsg,
+    teacher_key: [u8; 32],
     local_v4: Ipv4Addr,
     ui_pipe: Arc<crate::win::UiPipeHandle>,
 ) {
@@ -1655,7 +1667,7 @@ async fn run_multicast_receiver(
         let _ = sock.join_multicast_v4(mcast, Ipv4Addr::UNSPECIFIED);
     }
 
-    let Ok(mut opener) = elab_stream::StreamOpener::new(&key, session_tag) else {
+    let Ok(mut opener) = elab_stream::StreamOpener::new_signed(&key, session_tag, &teacher_key) else {
         return;
     };
     let mut h264_reasm = elab_stream::H264Reassembler::new();

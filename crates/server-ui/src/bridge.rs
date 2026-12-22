@@ -1437,7 +1437,7 @@ async fn apply_ui_command(
                     None
                 };
 
-            let (frame, target_tx, stopped_src) = {
+            let (frame, target_tx, stopped_src, outdated) = {
                 let mut h = hub.lock().await;
                 let mut s = sessions.lock().await;
                 let (frame, stopped_src) = if active {
@@ -1481,7 +1481,7 @@ async fn apply_ui_command(
                         prev,
                     )
                 };
-                let (audit_targets, senders): (Vec<String>, Vec<_>) = match (active, target_host_ids) {
+                let (audit_targets, mut senders): (Vec<String>, Vec<_>) = match (active, target_host_ids) {
                     (true, Some(ids)) if !ids.is_empty() => {
                         let list: Vec<_> = ids
                             .iter()
@@ -1507,8 +1507,21 @@ async fn apply_ui_command(
                 };
                 h.audit.record("app", if active { "show_start" } else { "show_stop" }, audit_targets, "ok");
                 persist_hub_and_audit(store, &h);
-                (frame, senders, stopped_src)
+                // Older clients cannot check the teacher's signature and would show a black screen.
+                let all = senders.len();
+                if active {
+                    senders.retain(|tx| tx.signed_stream);
+                }
+                let outdated = all - senders.len();
+                (frame, senders, stopped_src, outdated)
             };
+            if outdated > 0 {
+                handle.update(move |ui, _| {
+                    ui.status_banner = Some(format!(
+                        "{outdated} PC'nin istemcisi eski; güncellenene kadar yayını göremez."
+                    ));
+                });
+            }
             for tx in target_tx {
                 let _ = tx.send_control(frame.clone()).await;
             }

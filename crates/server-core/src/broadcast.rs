@@ -13,7 +13,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use elab_proto::messages::ShowStartMsg;
-use elab_stream::{StreamSealer, TILE_SIZE, multicast_group_from_ca};
+use elab_stream::{BatchSigner, MAX_BATCH, MAX_TRAILER_LEN, StreamSealer, TILE_SIZE, multicast_group_from_ca};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
@@ -196,6 +196,15 @@ pub fn derive_stream_crypto(session_id: &str, session_key_b64: &str) -> Option<(
     Some((key, session_tag))
 }
 
+/// Fresh Ed25519 signing key for one broadcast. It never leaves this process; students receive the
+/// public half in `ShowStartMsg::sign_pub_b64`.
+pub fn new_stream_signer() -> BatchSigner {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    BatchSigner::from_seed(&seed)
+}
+
 /// Threshold below which the broadcaster sends UDP unicast directly to each target student PC
 /// instead of `239.255.x.y` multicast. Over Wi-Fi (802.11), multicast is throttled to the lowest
 /// basic rate (6-12 Mbps) with zero MAC-layer ACK/retransmit, whereas unicast runs at full link
@@ -360,8 +369,8 @@ impl TileWorker {
         }
     }
 
-    /// Queues the whole picture as tiles plus the end-of-frame marker. Student clients of every
-    /// version understand this: it is the wire format of the non-H.264 fallback.
+    /// Queues the whole picture as tiles plus the end-of-frame marker (the wire format of the
+    /// non-H.264 fallback).
     fn seal_still_frame(&mut self, frame: &CapturedFrame, seq: &mut u64, stop_flag: &AtomicBool) {
         for y in (0..frame.height).step_by(usize::from(TILE_SIZE)) {
             for x in (0..frame.width).step_by(usize::from(TILE_SIZE)) {
@@ -722,8 +731,10 @@ impl BroadcastEncoderState {
 /// Spawns the live `7445/udp` (TTL=1) encrypted broadcaster.
 /// Static screen regions send 0 bytes; prefers H.264 Low-Latency stream with 64x64 hybrid
 /// zstd/JPEG tile fallback sealed with AES-256-GCM at the configured FPS (30 or 60).
+/// `signer` proves to students that packets come from here and not from a classmate.
 pub fn start_broadcast_sender(
     msg: ShowStartMsg,
+    signer: BatchSigner,
     capturer: FrameCapturer,
     h264_factory: Option<VideoEncoderFactory>,
     initial_peers: Vec<Ipv4Addr>,
@@ -762,6 +773,9 @@ pub fn start_broadcast_sender(
         let _ = sock.set_multicast_ttl_v4(1);
         let mcast_dest = SocketAddrV4::new(mcast, msg.udp_port);
 
+        let mut wire = Vec::with_capacity(
+            12 + 8 + elab_stream::MAX_SINGLE_MTU_PAYLOAD + 16 + MAX_TRAILER_LEN,
+        );
         let mut encoder = Some(BroadcastEncoderState {
             workers,
             h264_factory,
@@ -817,12 +831,20 @@ pub fn start_broadcast_sender(
             };
             let mut sent = 0usize;
             let pass_start = tokio::time::Instant::now();
-            for worker in &enc.workers {
-                for range in &worker.pkt_ranges {
+            let packets: Vec<&[u8]> = enc
+                .workers
+                .iter()
+                .flat_map(|w| w.pkt_ranges.iter().map(|r| &w.pkt_buf[r.clone()]))
+                .collect();
+            for batch in packets.chunks(MAX_BATCH) {
+                for (sealed, trailer) in batch.iter().zip(signer.sign_batch(batch)) {
                     if stop_flag.load(Ordering::Relaxed) {
                         return;
                     }
-                    let pkt = &worker.pkt_buf[range.clone()];
+                    wire.clear();
+                    wire.extend_from_slice(sealed);
+                    wire.extend_from_slice(&trailer);
+                    let pkt = wire.as_slice();
                     let sent_ok = if use_unicast {
                         let mut any_ok = false;
                         for &ip in &peers_snap {
