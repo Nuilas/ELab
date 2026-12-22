@@ -255,6 +255,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pcs_left_out_of_a_new_broadcast_are_told_to_stop_the_old_one() {
+        let mut sessions = crate::transport::LiveSessions::default();
+        let (mut rx1, _b1) = attach_fake_session(&mut sessions, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut sessions, "PC-02");
+        let out = crate::transport::show_dropouts(&sessions, &["PC-01".to_owned()]);
+        crate::transport::send_show_stop(out).await;
+        assert!(rx1.try_recv().is_err());
+        assert_eq!(rx2.try_recv().unwrap().kind, elab_proto::FrameKind::ShowStop);
+    }
+
+    #[tokio::test]
     async fn pc_that_stops_reading_is_disconnected_instead_of_blocking_commands() {
         let mut sessions = crate::transport::LiveSessions::default();
         let (_rx, _bulk_rx) = attach_fake_session(&mut sessions, "PC-01");

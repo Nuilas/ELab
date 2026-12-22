@@ -823,9 +823,14 @@ async fn dispatch_live_action(
     }
 
     if action == "show_start" || action == "show_stop" {
-        let (frame, senders) = {
+        let (frame, senders, dropouts) = {
             let mut hub = st.hub.lock().await;
             let mut s = st.sessions.lock().await;
+            let dropouts = if action == "show_start" && hub.broadcast_active {
+                crate::transport::show_dropouts(&s, targets)
+            } else {
+                Vec::new()
+            };
             let frame = if action == "show_start" {
                 let windowed = params.get("windowed").and_then(|v| v.as_bool()).unwrap_or(false);
                 let group_override = if actor == "mcp" {
@@ -859,8 +864,9 @@ async fn dispatch_live_action(
                 // Older clients cannot check the teacher's signature (they count as not reached).
                 targets.iter().filter_map(|id| s.senders.get(id)).filter(|tx| tx.signed_stream).cloned().collect()
             };
-            (frame, senders)
+            (frame, senders, dropouts)
         };
+        crate::transport::send_show_stop(dropouts).await;
         offline = targets.len().saturating_sub(senders.len());
         for tx in senders {
             if tx.send_control(frame.clone()).await.is_ok() {

@@ -1363,8 +1363,9 @@ async fn apply_ui_command(
                     remote_start(hub, sessions, Some(store.as_ref()), src_id, "app", true, 30).await
                 {
                     let banner = format!("{src_id} ekranı yayınlanamadı: {msg}");
+                    let still_active = hub.lock().await.broadcast_active;
                     handle.update(move |ui, _| {
-                        ui.broadcast_active = false;
+                        ui.broadcast_active = still_active;
                         ui.broadcast_source_host = None;
                         ui.status_banner = Some(banner);
                     });
@@ -1422,9 +1423,10 @@ async fn apply_ui_command(
                     None
                 };
 
-            let (frame, target_tx, stopped_src, outdated) = {
+            let (frame, target_tx, dropouts, stopped_src, outdated) = {
                 let mut h = hub.lock().await;
                 let mut s = sessions.lock().await;
+                let replaces_running = active && h.broadcast_active;
                 let (frame, stopped_src) = if active {
                     let msg = elab_server_core::transport::start_live_broadcast_with_source(
                         &mut h,
@@ -1466,21 +1468,21 @@ async fn apply_ui_command(
                         prev,
                     )
                 };
-                let (audit_targets, mut senders): (Vec<String>, Vec<_>) = match (active, target_host_ids) {
+                let (audit_targets, receiving): (Vec<String>, Vec<String>) = match (active, target_host_ids) {
                     (true, Some(ids)) if !ids.is_empty() => {
-                        let list: Vec<_> = ids
+                        let list = ids
                             .iter()
                             .filter(|id| source_host_id.as_deref() != Some(id.as_str()))
-                            .filter_map(|id| s.senders.get(id).cloned())
+                            .cloned()
                             .collect();
                         (ids, list)
                     }
                     _ => {
-                        let list: Vec<_> = s
+                        let list = s
                             .senders
-                            .iter()
-                            .filter(|(id, _)| !active || source_host_id.as_deref() != Some(id.as_str()))
-                            .map(|(_, tx)| tx.clone())
+                            .keys()
+                            .filter(|id| !active || source_host_id.as_deref() != Some(id.as_str()))
+                            .cloned()
                             .collect();
                         let targets = if let Some(ref src) = source_host_id {
                             vec![format!("from:{src}")]
@@ -1490,6 +1492,12 @@ async fn apply_ui_command(
                         (targets, list)
                     }
                 };
+                let mut senders: Vec<_> = receiving.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
+                let dropouts = if replaces_running {
+                    elab_server_core::transport::show_dropouts(&s, &receiving)
+                } else {
+                    Vec::new()
+                };
                 h.audit.record("app", if active { "show_start" } else { "show_stop" }, audit_targets, "ok");
                 persist_hub_and_audit(store, &h);
                 // Older clients cannot check the teacher's signature and would show a black screen.
@@ -1498,8 +1506,9 @@ async fn apply_ui_command(
                     senders.retain(|tx| tx.signed_stream);
                 }
                 let outdated = all - senders.len();
-                (frame, senders, stopped_src, outdated)
+                (frame, senders, dropouts, stopped_src, outdated)
             };
+            elab_server_core::transport::send_show_stop(dropouts).await;
             if outdated > 0 {
                 handle.update(move |ui, _| {
                     ui.status_banner = Some(format!(

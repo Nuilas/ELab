@@ -407,6 +407,20 @@ pub async fn broadcast_client_config(
     }
 }
 
+/// Connected PCs that a newly started broadcast does not reach. If they were showing the previous
+/// one they need a `ShowStop`: the client has no timeout and would keep its last picture.
+pub fn show_dropouts(sessions: &LiveSessions, receiving: &[String]) -> Vec<ClientTx> {
+    sessions.senders.iter().filter(|(id, _)| !receiving.contains(id)).map(|(_, tx)| tx.clone()).collect()
+}
+
+/// Ends the broadcast window on the given PCs.
+pub async fn send_show_stop(targets: Vec<ClientTx>) {
+    let frame = Frame { kind: FrameKind::ShowStop, header_json: "{}".into(), payload: Vec::new() };
+    for tx in targets {
+        let _ = tx.send_control(frame.clone()).await;
+    }
+}
+
 /// How far a changed blocked-sites list got.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SitesPush {
