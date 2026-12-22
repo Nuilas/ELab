@@ -216,6 +216,11 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
     }
 }
 
+/// How long a command waits for room in one PC's queue (64 frames).
+const CONTROL_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Longest time one frame may take on the wire before the connection counts as dead.
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `(request_id, short action name, results still expected)`.
 type PendingAction = (String, &'static str, usize);
 
@@ -434,7 +439,7 @@ pub async fn remote_start(
         return Err("beklenmeyen uzaktan oturum iletisi".into());
     };
     let sent = match remote_ctl_frame(&msg) {
-        Ok(frame) => tx.control.send(frame).await.is_ok(),
+        Ok(frame) => tx.send_control(frame).await.is_ok(),
         Err(_) => false,
     };
     if !sent {
@@ -462,7 +467,7 @@ pub async fn remote_stop(
     };
     let Some(msg) = msg else { return };
     if let (Some(tx), Ok(frame)) = (tx, remote_ctl_frame(&msg)) {
-        let _ = tx.control.send(frame).await;
+        let _ = tx.send_control(frame).await;
     }
     let mut h = hub.lock().await;
     audit_and_persist(&mut h, store, actor, "remote.stop", host_id, "öğretmen durdurdu");
@@ -486,7 +491,7 @@ pub async fn remote_input(
         header_json: serde_json::to_string(&input).map_err(|e| e.to_string())?,
         payload: Vec::new(),
     };
-    tx.control.send(frame).await.map_err(|_| "istemci bağlantısı kapalı".to_owned())
+    tx.send_control(frame).await
 }
 
 impl ClientTx {
@@ -522,11 +527,26 @@ impl ClientTx {
         }
     }
 
+    /// Queues a control frame. A PC that stopped reading fills its queue; waiting for it would hold
+    /// up the commands for every other PC, so its connection is closed instead (it reconnects).
+    pub async fn send_control(&self, frame: Frame) -> Result<(), String> {
+        if *self.shutdown.borrow() {
+            return Err("istemci bağlantısı kapalı".to_owned());
+        }
+        match tokio::time::timeout(CONTROL_QUEUE_WAIT, self.control.send(frame)).await {
+            Ok(sent) => sent.map_err(|_| "istemci bağlantısı kapalı".to_owned()),
+            Err(_) => {
+                self.shutdown.send_replace(true);
+                Err("istemci yanıt vermiyor; bağlantısı kapatıldı".to_owned())
+            }
+        }
+    }
+
     /// Sends an `FxGet` and expects one `Result`, so a failed collection reaches the teacher.
     /// (Clients before 0.1.1-beta.4 never answer; their entry simply ages out of the ring.)
     pub async fn send_collect(&self, job_id: &str, fx_get: Frame) -> bool {
         self.record_pending_action(job_id.to_owned(), "fx_get", 1);
-        let sent = self.control.send(fx_get).await.is_ok();
+        let sent = self.send_control(fx_get).await.is_ok();
         if !sent {
             let _ = self.remove_pending_action(job_id);
         }
@@ -580,9 +600,9 @@ impl ClientTx {
         };
         // Register before queuing so a fast client Result never races ahead of lookup.
         self.record_pending_action(req_id.clone(), action_name, 1);
-        if self.control.send(frame).await.is_err() {
+        if let Err(e) = self.send_control(frame).await {
             let _ = self.remove_pending_action(&req_id);
-            return Err("istemci bağlantısı kapalı".to_owned());
+            return Err(e);
         }
         Ok(req_id)
     }
@@ -1421,7 +1441,7 @@ where
         audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
-        let _ = session_tx.control.send(show_frame).await;
+        let _ = session_tx.send_control(show_frame).await;
         Some(sid)
     } else {
         None
@@ -1439,7 +1459,12 @@ where
                 Some(bulk) = bulk_rx.recv() => bulk,
                 else => break,
             };
-            if write_frame(&mut wr, &next, MAX_SESSION_FRAME_BYTES).await.is_err() {
+            let written = tokio::time::timeout(
+                FRAME_WRITE_TIMEOUT,
+                write_frame(&mut wr, &next, MAX_SESSION_FRAME_BYTES),
+            )
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
                 let _ = writer_shutdown.send(true);
                 break;
             }
@@ -1540,7 +1565,7 @@ where
                         if ended {
                             let stop = RemoteCtlMsg::Stop { session_id: header.session_id.clone() };
                             if let (Some(tx), Ok(f)) = (tx, remote_ctl_frame(&stop)) {
-                                let _ = tx.control.send(f).await;
+                                let _ = tx.send_control(f).await;
                             }
                             let mut h = hub.lock().await;
                             let reason = sanitize_display_text(&e, 200);
@@ -1923,7 +1948,7 @@ where
                     payload: Vec::new(),
                 };
                 for tx in stop_broadcast_targets {
-                    let _ = tx.control.send(stop_frame.clone()).await;
+                    let _ = tx.send_control(stop_frame.clone()).await;
                 }
             }
         }

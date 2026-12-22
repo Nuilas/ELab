@@ -178,7 +178,7 @@ README.md              kurulum, kullanım, kurtarma prosedürü, KVKK notu
 | `discover` / `discover_ok` | İ→S / S→İ (UDP 7444) | kurulumda: kayıt modu açık lab'lar (lab adı + makine adı); sonrasında: CA özetiyle kendi sunucusunu bulma |
 | `enroll` / `enroll_ok` | İ→S / S→İ | SPAKE2 mesajları (kayıt kodu ağdan gitmez) → doğrulanmış kanalda CA sertifikası + CSR → istemci sertifikası |
 | `hello` | İ→S | hostname, oturumdaki kullanıcı, OS sürüm/baskı/derleme, oda, sürüm, kilit durumu, **MAC + IP + maske**, dondurma durumu, kanarya sonucu, öğrenci klasörü doluluğu |
-| `ping` | İ→S | 15 sn'de bir; RAM/CPU, overlay doluluğu. Sunucu 60 sn okuma zaman aşımı uygular |
+| `ping` | İ→S | 15 sn'de bir; RAM/CPU, overlay doluluğu. Sunucu 60 sn okuma zaman aşımı uygular. Gönderimde: bir PC'nin komut kuyruğu (64) 2 sn boşalmazsa ya da tek çerçeve 30 sn'de yazılamazsa yalnız o PC'nin bağlantısı kapatılır, diğerlerinin komutları beklemez |
 | `restrict_event` (3) | İ→S | USB takıldı ve engellendi (tür + marka/model, seri no yok), USB / internet engeli kurcalandı ve geri uygulandı |
 | `freeze_state` | İ→S | UWF durumu değişince hemen: şimdiki / sonraki açılış, korunan birimler, değişikliği ELab mü yaptı (`izinli`/`izinsiz`), son kanarya sonucu (§13 "Kurcalamaya karşı") |
 | `fg_app` | İ→S | ön plandaki program değişince: exe'nin görünen adı + 32 px simge (ör. "Google Chrome"). Pencere başlığı gönderilmez (belge adı gibi kişisel bilgi içerebilir); geçmiş tutulmaz |

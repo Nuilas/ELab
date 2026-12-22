@@ -223,6 +223,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pc_that_stops_reading_is_disconnected_instead_of_blocking_commands() {
+        let mut sessions = crate::transport::LiveSessions::default();
+        let (_rx, _bulk_rx) = attach_fake_session(&mut sessions, "PC-01");
+        let tx = sessions.senders["PC-01"].clone();
+        let unlock = || elab_proto::messages::ClientAction::Unlock;
+        for _ in 0..16 {
+            tx.send_action(unlock()).await.unwrap();
+        }
+        let mut closing = tx.shutdown.subscribe();
+        assert!(!*closing.borrow_and_update());
+        assert!(tx.send_action(unlock()).await.is_err());
+        assert!(*closing.borrow());
+        // Later commands do not wait for it again.
+        let started = std::time::Instant::now();
+        assert!(tx.send_action(unlock()).await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
     async fn rest_approval_dispatches_once_with_original_params_and_blocks_unknown_or_kvkk_bypass() {
         let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
         for i in 1..=4 {

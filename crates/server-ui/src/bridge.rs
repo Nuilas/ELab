@@ -1021,6 +1021,15 @@ fn report_sites_push_failures(handle: &AppHandle<AppState>, failed: usize) {
     }
 }
 
+/// The PC's sender, without keeping the sessions lock: a `lock().await` inside an `if let` would
+/// hold it for the whole body, so one unresponsive PC would hold up all others.
+async fn sender_of(
+    sessions: &Mutex<LiveSessions>,
+    host_id: &str,
+) -> Option<elab_server_core::transport::ClientTx> {
+    sessions.lock().await.senders.get(host_id).cloned()
+}
+
 async fn apply_ui_command(
     handle: &AppHandle<AppState>,
     store: &Arc<ServerStore>,
@@ -1041,7 +1050,8 @@ async fn apply_ui_command(
                 );
                 persist_hub_and_audit(store, &h);
             }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+            let tx = sender_of(sessions, &host_id).await;
+            if let Some(tx) = tx {
                 let act = if locked {
                     ClientAction::Lock { text: None }
                 } else {
@@ -1107,7 +1117,8 @@ async fn apply_ui_command(
                 h.audit.record("app", act, vec![host_id.clone()], "ok");
                 persist_hub_and_audit(store, &h);
             }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+            let tx = sender_of(sessions, &host_id).await;
+            if let Some(tx) = tx {
                 let _ = tx.send_action(ClientAction::Power { kind }).await;
             }
         }
@@ -1143,7 +1154,8 @@ async fn apply_ui_command(
                 h.audit.record("app", "freeze_setup", vec![host_id.clone()], "C:");
                 persist_hub_and_audit(store, &h);
             }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+            let tx = sender_of(sessions, &host_id).await;
+            if let Some(tx) = tx {
                 let _ = tx
                     .send_action(ClientAction::FreezeSetup {
                         volumes: std::collections::BTreeMap::from([("C:".into(), true)]),
@@ -1159,7 +1171,8 @@ async fn apply_ui_command(
                 h.audit.record("app", act, vec![host_id.clone()], if reboot { "reboot" } else { "next-boot" });
                 persist_hub_and_audit(store, &h);
             }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+            let tx = sender_of(sessions, &host_id).await;
+            if let Some(tx) = tx {
                 let _ = tx.send_action(ClientAction::FreezeSet { enabled, reboot }).await;
             }
         }
@@ -1169,7 +1182,8 @@ async fn apply_ui_command(
                 h.audit.record("app", "folder_clear", vec![host_id.clone()], "ok");
                 persist_hub_and_audit(store, &h);
             }
-            if let Some(tx) = sessions.lock().await.senders.get(&host_id).cloned() {
+            let tx = sender_of(sessions, &host_id).await;
+            if let Some(tx) = tx {
                 let _ = tx.send_action(ClientAction::FolderClear).await;
             }
         }
@@ -1496,7 +1510,7 @@ async fn apply_ui_command(
                 (frame, senders, stopped_src)
             };
             for tx in target_tx {
-                let _ = tx.control.send(frame.clone()).await;
+                let _ = tx.send_control(frame.clone()).await;
             }
             if let Some(old_src) = stopped_src {
                 remote_stop(hub, sessions, Some(store.as_ref()), &old_src, "app").await;
@@ -1768,7 +1782,7 @@ async fn apply_ui_command(
                     payload: Vec::new(),
                 };
                 for tx in senders {
-                    let _ = tx.control.send(stop_frame.clone()).await;
+                    let _ = tx.send_control(stop_frame.clone()).await;
                 }
                 handle.update(|ui, _| {
                     ui.broadcast_active = false;

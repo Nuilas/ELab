@@ -287,7 +287,7 @@ async fn revoke_host(
             payload: Vec::new(),
         };
         for tx in stop_broadcast_targets {
-            let _ = tx.control.send(stop_frame.clone()).await;
+            let _ = tx.send_control(stop_frame.clone()).await;
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -857,7 +857,7 @@ async fn dispatch_live_action(
         };
         offline = targets.len().saturating_sub(senders.len());
         for tx in senders {
-            if tx.control.send(frame.clone()).await.is_ok() {
+            if tx.send_control(frame.clone()).await.is_ok() {
                 dispatched += 1;
             }
         }
