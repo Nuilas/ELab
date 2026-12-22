@@ -191,8 +191,15 @@ mod tests {
         assert_eq!(check(&mut v, &[packets[1], &trailers[0]].concat()), Err(StreamError::SignatureInvalid));
 
         let student = BatchSigner::from_seed(&[8; 32]);
-        let forged = student.sign_batch(&packets);
-        assert_eq!(check(&mut v, &[packets[0], &forged[0]].concat()), Err(StreamError::SignatureInvalid));
+        let fake: [&[u8]; 3] = [b"uno", b"two", b"three"];
+        let forged = student.sign_batch(&fake);
+        for (packet, trailer) in fake.iter().zip(&forged) {
+            assert_eq!(check(&mut v, &[*packet, trailer].concat()), Err(StreamError::SignatureInvalid));
+        }
+        // Even a copy of the teacher's own packets needs the teacher's signature the first time.
+        let copied = student.sign_batch(&packets);
+        let mut fresh = BatchVerifier::new(&teacher.public_key()).unwrap();
+        assert_eq!(check(&mut fresh, &[packets[0], &copied[0]].concat()), Err(StreamError::SignatureInvalid));
 
         assert_eq!(check(&mut v, b""), Err(StreamError::PacketTooShort));
         assert_eq!(check(&mut v, &[0, 0]), Err(StreamError::PacketTooShort));
