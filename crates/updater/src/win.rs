@@ -52,7 +52,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::core::{
     CHECK_INTERVAL_SECS, FIRST_CHECK_DELAY_SECS, LastInstall, MIN_MANUAL_CHECK_GAP_SECS, Plan,
     Settings, ensure_staging_dir, max_download_bytes, plan_after_poll, prune_staging,
-    runner_path, staged_package_path, staged_setup_path, verified_staged_package,
+    runner_path, staged_package_path, staged_setup_path, state_after_failed_check, verified_staged_package,
     verify_server_package, write_atomic,
 };
 
@@ -358,7 +358,7 @@ fn run_check(shared: &Shared) {
         }
         s.last_check_unix = now_unix();
         if let Err(e) = result {
-            s.state = UpdaterState::Error;
+            s.state = state_after_failed_check(s.ready_version.as_deref());
             s.last_error = e;
         }
     });
@@ -411,8 +411,11 @@ fn start_install(shared: &Arc<Shared>) -> Result<String, String> {
 
     let launch: Result<std::process::Child, String> = (|| {
         let pkg_path = staged_package_path(&shared.dir, &ver);
-        let bytes = std::fs::read(&pkg_path).map_err(|_| "indirilen paket okunamadı; yeniden indirilecek".to_owned())?;
-        let (_, setup) = verify_server_package(RUNNING, &bytes)?;
+        // A package that cannot be used is not "ready" any more: the next check downloads it again.
+        let usable = std::fs::read(&pkg_path)
+            .map_err(|_| "indirilen paket okunamadı; yeniden indirilecek".to_owned())
+            .and_then(|bytes| verify_server_package(RUNNING, &bytes));
+        let (_, setup) = usable.inspect_err(|_| shared.set(|s| s.ready_version = None))?;
         let setup_path = staged_setup_path(&shared.dir, &ver);
         write_atomic(&setup_path, &setup)?;
         let runner = runner_path(&shared.dir);

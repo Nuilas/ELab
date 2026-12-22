@@ -1542,8 +1542,9 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             S::Checking => None,
             S::Downloading => None,
             S::Ready => Some(format!(
-                "{} kuruluma hazır",
-                u.ready_version.as_deref().unwrap_or("Yeni sürüm")
+                "{} kuruluma hazır{}",
+                u.ready_version.as_deref().unwrap_or("Yeni sürüm"),
+                if u.last_error.is_empty() { "" } else { " (son denetim başarısız)" }
             )),
             S::Installing => None,
             S::Error => Some(format!("Hata: {}", u.last_error)),

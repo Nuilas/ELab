@@ -252,11 +252,19 @@ fn with_abort(store: &ClientStore, st: &ClientUpdateState, msg: String) -> Strin
     }
 }
 
-/// Failure inside `update-apply` while the OLD exe is still in place: bring the service back,
-/// undo the update phases and, on a frozen PC, reboot so UWF is really on again.
+/// Failure inside `update-apply` while the OLD exe is still in place: undo the update phases,
+/// bring the service back and, on a frozen PC, reboot so UWF is really on again.
+///
+/// The state must be gone BEFORE the service starts: `resume_on_boot` would otherwise still see
+/// `Guncelle`, set the updating shell again and start a second `update-apply`, leaving the PC on
+/// the updating screen once this process clears the state.
 fn fail_and_abort(store: &ClientStore, st: &ClientUpdateState, msg: String) -> String {
-    let _ = run_bin("sc.exe", &["start", SERVICE_NAME]);
     let msg = with_abort(store, st, msg);
+    // A service that is slow to stop cannot be started until it has stopped.
+    if service_state() != Some(SERVICE_RUNNING) {
+        let _ = wait_service(SERVICE_STOPPED, SERVICE_STOP_TIMEOUT);
+    }
+    let _ = run_bin("sc.exe", &["start", SERVICE_NAME]);
     if st.had_uwf_enabled
         && let Err(e) = reboot()
     {
