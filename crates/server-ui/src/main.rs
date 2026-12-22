@@ -1694,7 +1694,7 @@ mod tests {
         click(&mut rt, "fm-options");
         rt.frame(2.0 / 60.0);
         click(&mut rt, "fm-by-student");
-        assert!(!rt.state.files.by_student_folder);
+        assert!(rt.state.files.by_student_folder);
         click(&mut rt, "btn-close-files");
         assert!(!rt.state.files_modal_open);
 

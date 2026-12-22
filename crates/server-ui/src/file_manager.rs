@@ -1039,7 +1039,7 @@ fn options_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             .w_full()
             .center_y()
             .child(text(label).font(k.ty.small).color(k.c.text_base).grow(1.0))
-            .child(Switch::new(on).label(label).on_toggle(move |st: &mut AppState| f(&mut st.files)).build(k).key(key))
+            .child(Switch::new(on).label(label).hide_label().on_toggle(move |st: &mut AppState| f(&mut st.files)).build(k).key(key))
     };
     col()
         .w_full()
