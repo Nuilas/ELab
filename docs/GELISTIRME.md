@@ -56,7 +56,7 @@ git pull
 # ... kod ...
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 git add <dosyalar>
-git commit -m "feat(client): ..."
+git commit -m "feat(client): Kilit ekranına saat eklendi"
 git push
 ```
 
@@ -156,8 +156,25 @@ Birden çok ajan (Claude Code, Codex, OpenCode, Gemini vb.) aynı repoda çalı�
 2. **Dal:** ajanlar yalnız `dev`'de (veya kendi `feature/<ajan>-<konu>` dalında) çalışır. `main`'e push, PR birleştirme, **etiket (tag) atma ve kararlı sürüm (`release-stable`) onayı yalnız insan** (repo sahibi) tarafından yapılır.
 3. **Kişisel PC kuralı:** geliştirme PC'sinde yalnız `cargo check`, `cargo clippy`, `cargo build`, `build.ps1 -SkipTests`. `cargo test`, kurulum, servis, UWF/ağ denemesi, ELab ikililerini çalıştırma yok. Test sonucu CI'dan okunur (`gh run view --log-failed`).
 4. **Doğrulama kapısı:** her teslimden önce `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` → 0 hata, 0 uyarı. Kanıtı (komut + çıktı özeti) raporla.
-5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma.
+5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma. Başlık ve gövde aşağıdaki "Commit mesajı" kuralına uyar.
 6. **Gizli bilgi:** repo herkese açık. Kod, belge veya commit mesajına parola, token, imza anahtarı, okul adı, öğretmen/öğrenci kişisel bilgisi, iç IP adresi yazılmaz.
 7. **Güncelleme yoluna dokunurken:** imza doğrulaması, sürüm geri düşürme reddi, sabit komut kümesi (pipe) ve "sahte başarı yok" kuralları zayıflatılmaz (AGENTS.md §4). Yeni bir güncelleme özelliği okulda Test kanalıyla denenmeden kararlıya alınmaz.
 8. **Ortak çalışma:** aynı dosyada iki ajan aynı anda yazmaz. İşe başlamadan `git status` ve `git log -5` ile durumu gör; başkasının değiştirdiği dosyayı yeniden oku.
 9. **Bitince:** ne değişti, nasıl doğrulandı, okulda neyin test edilmesi gerektiği kısa bir notla rapor edilir. İnsan beta etiketini atar ve okulda dener.
+
+### Commit mesajı
+
+Biçim: `<tür>(<kapsam>): <Başlık>`
+
+1. **Emir kipi yok.** Başlık `yap`, `ekle`, `düzelt`, `gider`, `kapat` gibi bir emirle bitmez. Yapılan iş geçmiş zamanla yazılır: `eklendi`, `düzeltildi`, `kaldırıldı`, `güncellendi`.
+2. **Sürüm commit'i** yalnız sürümü yazar: `chore(release): Sürüm 0.1.1-beta.6`.
+3. Başlık tek başına anlaşılır: hangi özellikte neyin değiştiğini söyler. "Hatalar düzeltildi", "güncellemeler" gibi belirsiz başlık yazılmaz.
+4. Başlık en çok 72 karakterdir, büyük harfle başlar, sonunda nokta olmaz, Türkçe karakterler tam yazılır.
+5. Neden gerekiyorsa boş satırdan sonra 1–3 tam cümleyle gövdeye yazılır. Güvenlik düzeltmesinde saldırı ayrıntısı verilmez (repo herkese açık).
+
+| Yanlış | Doğru |
+|---|---|
+| `chore(release): Sürümü 0.1.1-beta.5 yap` | `chore(release): Sürüm 0.1.1-beta.5` |
+| `fix(files): Toplama sınırlarını uygula` | `fix(files): Dosya toplamaya PC ve boyut sınırı eklendi` |
+| `fix(update): Başarısız güncelleme ve denetimden temiz çık` | `fix(update): Başarısız güncellemede ekranın takılı kalması düzeltildi` |
+| `docs: Yayın menüsünü belgele` | `docs: Yayın menüsü belgelere eklendi` |

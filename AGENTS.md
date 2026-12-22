@@ -45,6 +45,10 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 - Ajanlar yalnız `dev` (veya `feature/<ajan>-<konu>`) dalında çalışır. `main`'e push, PR birleştirme,
   etiket (`v*`) atma ve kararlı sürüm onayı (`release-stable` ortamı) **yalnız insan** yapar.
 - Commit: tek amaçlı, Conventional Commits; yalnız kendi dosyalarını `git add <yol>` ile ekle.
+- Commit başlığı **emir kipiyle bitmez** (`yap`, `ekle`, `düzelt`, `gider`, `kapat` yok). Yapılan değişiklik
+  geçmiş zamanla yazılır: `eklendi`, `düzeltildi`, `kaldırıldı`. Sürüm commit'i yalnız `chore(release): Sürüm X.Y.Z`
+  olur. Bu kural genel commit skill'indeki emir kipi kuralının yerine geçer. Ayrıntı ve örnekler:
+  `docs/GELISTIRME.md` "Commit mesajı".
 - Kod/belge/commit'e parola, token, imza anahtarı, okul/kişi bilgisi, iç IP yazılmaz.
 - Testler CI'da koşar; sonucu `gh run view --log-failed` ile oku, yerelde `cargo test` çalıştırma.
 - Güncelleme yolunda (imza doğrulama, geri düşürme reddi, updater pipe'ının sabit komut kümesi,
