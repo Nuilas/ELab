@@ -127,7 +127,6 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut overlays = Vec::new();
     overlays.extend(monitor::marquee(s, &theme));
     tools::tool_dialog(s, &theme, &mut overlays);
-    tools::confirm_dialog(s, &theme, &mut overlays);
 
     if s.files_modal_open {
         let panel = k.elevate(
@@ -169,6 +168,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     source_picker_dialog(s, k, &mut overlays);
     release_notes::dialog(s, k, &mut overlays);
+    // Over the settings window too: the freeze page asks from there.
+    tools::confirm_dialog(s, &theme, &mut overlays);
     overlays.extend(palette::layer(s, win, &theme).into_iter().flatten());
     if let Some((backdrop, menu)) = shell::menu_layers(s, win, &theme) {
         overlays.push(backdrop);
@@ -376,6 +377,10 @@ fn is_demo() -> bool {
 type Scene = (&'static str, fn(&mut AppState));
 const SCENES: &[Scene] = &[
     ("freeze", |s: &mut AppState| s.open_settings_tab(SettingsTab::Freeze)),
+    ("clear-folder", |s: &mut AppState| {
+        s.open_settings_tab(SettingsTab::Freeze);
+        s.ask_for_pc(model::PowerConfirmAction::ClearFolder, "PC-01".into());
+    }),
     ("restrictions", |s: &mut AppState| s.open_settings_tab(SettingsTab::Restrictions)),
     ("files", |s: &mut AppState| s.open_files_modal()),
     ("enroll", |s: &mut AppState| s.open_settings_tab(SettingsTab::Enroll)),
@@ -595,6 +600,36 @@ mod tests {
         let mut state = AppState::sample_lab();
         state.sources_loaded(SourceKind::Monitor, vec![monitor_choice(1)]);
         assert!(!state.broadcast_active);
+    }
+
+    #[test]
+    fn refreezing_asks_first_because_the_pcs_restart() {
+        let mut rt = headless_rt();
+        click(&mut rt, "act-refreeze-all");
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.alarm_ids(), ["PC-04", "PC-13"]);
+        click(&mut rt, "btn-power-confirm");
+        assert!(rt.state.alarm_ids().is_empty());
+    }
+
+    #[test]
+    fn homework_is_not_deleted_and_no_pc_restarts_without_asking() {
+        let mut rt = headless_rt();
+        rt.state.open_settings_tab(SettingsTab::Freeze);
+        rt.invalidate();
+        rt.frame(1.0);
+        for (key, action) in [("frz-clr-PC-01", "folder_clear"), ("frz-off-PC-01", "freeze_off")] {
+            let done = |s: &AppState| s.audit.recent(50).iter().filter(|e| e.action == action).count();
+            let before = done(&rt.state);
+            rt.click(key);
+            assert_eq!(done(&rt.state), before, "{key} asks first");
+            rt.click("btn-power-cancel");
+            assert_eq!(done(&rt.state), before);
+            rt.click(key);
+            rt.click("btn-power-confirm");
+            assert_eq!(done(&rt.state), before + 1);
+            assert!(rt.state.settings_open);
+        }
     }
 
     #[test]

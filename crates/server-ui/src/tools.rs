@@ -374,13 +374,39 @@ pub(crate) fn confirm_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<
                 format!("{who} üzerindeki pencereler kapatılacak. Kaydedilmemiş iş varsa program öğrenciye sorar."),
                 "Programları kapat",
             ),
+            PowerConfirmAction::Refreeze => (
+                "Yeniden dondurulsun mu?",
+                format!("{who} hemen yeniden başlayacak ve donuk açılacak. Kaydedilmemiş çalışmalar kaybolur."),
+                "Yeniden dondur",
+            ),
+            PowerConfirmAction::Freeze => (
+                "Dondurulsun mu?",
+                format!("{who} hemen yeniden başlayacak ve donuk açılacak. Kaydedilmemiş çalışmalar kaybolur."),
+                "Dondur",
+            ),
+            PowerConfirmAction::Thaw => (
+                "Dondurma çözülsün mü?",
+                format!(
+                    "{who} hemen yeniden başlayacak. Yeniden dondurana kadar yapılan değişiklikler kalıcı olur. \
+                     Kaydedilmemiş çalışmalar kaybolur."
+                ),
+                "Çöz",
+            ),
+            PowerConfirmAction::ClearFolder => (
+                "Ödev klasörü silinsin mi?",
+                format!("{who} üzerindeki O: sürücüsünde bulunan öğrenci dosyalarının tümü silinecek. Geri alınamaz."),
+                "Dosyaları sil",
+            ),
             PowerConfirmAction::Forget => (
                 "Kayıt silinsin mi?",
                 format!("{who} listeden kalkar ve artık bağlanamaz. Yeniden kullanmak için kayıt kodu gerekir."),
                 "Kaydı sil",
             ),
         };
-        if matches!(p.action, PowerConfirmAction::Shutdown | PowerConfirmAction::Forget) {
+        if matches!(
+            p.action,
+            PowerConfirmAction::Shutdown | PowerConfirmAction::ClearFolder | PowerConfirmAction::Forget
+        ) {
             variant = ButtonVariant::Danger;
         }
     }

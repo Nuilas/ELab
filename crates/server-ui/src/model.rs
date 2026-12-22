@@ -251,6 +251,13 @@ pub enum PowerConfirmAction {
     Reboot,
     Shutdown,
     CloseApps,
+    /// All PCs whose freeze was switched off without the teacher; they restart at once.
+    Refreeze,
+    /// Freeze and thaw restart the PC at once.
+    Freeze,
+    Thaw,
+    /// Deletes the homework folder of the PC.
+    ClearFolder,
     /// Removes the PC from the class; it has to be enrolled again.
     Forget,
 }
@@ -664,7 +671,7 @@ impl AppState {
         let cnt = ids.len();
         if let Some(b) = &self.bridge {
             b.send(UiCommand::RefreezeAllAlarms);
-            self.status_banner = Some(format!("{cnt} PC'ye yeniden dondurma komutu gönderildi."));
+            self.status_banner = Some(format!("{cnt} bilgisayara yeniden dondurma komutu gönderildi."));
             return;
         }
         for pc in &mut self.pcs {
@@ -675,7 +682,7 @@ impl AppState {
             }
         }
         self.audit.record("app", "freeze.refreeze", ids, "ok");
-        self.status_banner = Some(format!("{cnt} PC yeniden donduruldu (kanarya doğrulandı)."));
+        self.status_banner = Some(format!("{cnt} bilgisayar yeniden donduruldu."));
     }
 
     pub fn request_power_confirm(&mut self, action: PowerConfirmAction) {
@@ -683,6 +690,9 @@ impl AppState {
         let targets = self.target_ids();
         let effective_targets = match action {
             PowerConfirmAction::Forget => self.selected_ids.iter().cloned().collect(),
+            // Asked for one PC of the freeze page, see `ask_for_pc`.
+            PowerConfirmAction::Freeze | PowerConfirmAction::Thaw | PowerConfirmAction::ClearFolder => return,
+            PowerConfirmAction::Refreeze => self.alarm_ids().into_iter().map(str::to_owned).collect(),
             PowerConfirmAction::Wake => {
                 let offline: Vec<String> = self
                     .pcs
@@ -724,6 +734,15 @@ impl AppState {
         });
     }
 
+    /// The same question for one PC, whatever is chosen on the main screen.
+    pub fn ask_for_pc(&mut self, action: PowerConfirmAction, host_id: String) {
+        if self.pcs.iter().any(|p| p.id == host_id && p.status == PcStatus::Offline) {
+            self.status_banner = Some(format!("{} kapalı; komut gönderilmedi.", self.name_of(&host_id)));
+            return;
+        }
+        self.pending_power_confirm = Some(PendingPowerConfirm { action, targets: vec![host_id] });
+    }
+
     pub fn cancel_power_confirm(&mut self) {
         self.pending_power_confirm = None;
     }
@@ -737,6 +756,10 @@ impl AppState {
             PowerConfirmAction::Reboot => self.power_hosts(pending.targets, PowerKind::Reboot),
             PowerConfirmAction::Shutdown => self.power_hosts(pending.targets, PowerKind::Shutdown),
             PowerConfirmAction::CloseApps => self.close_apps(pending.targets),
+            PowerConfirmAction::Refreeze => self.refreeze_all_alarms(),
+            PowerConfirmAction::Freeze => pending.targets.into_iter().for_each(|id| self.freeze_host(id, true, true)),
+            PowerConfirmAction::Thaw => pending.targets.into_iter().for_each(|id| self.freeze_host(id, false, true)),
+            PowerConfirmAction::ClearFolder => pending.targets.into_iter().for_each(|id| self.folder_clear(id)),
             PowerConfirmAction::Forget => self.forget_hosts(pending.targets),
         }
     }
@@ -900,9 +923,10 @@ impl AppState {
         let act = if enabled { "freeze_on" } else { "freeze_off" };
         self.audit.record("app", act, vec![host_id.clone()], if reboot { "reboot" } else { "next-boot" });
         self.status_banner = Some(format!(
-            "{host_id}: dondurma {} komutu gönderildi{}.",
-            if enabled { "aç" } else { "kapat (bakım)" },
-            if reboot { " (yeniden başlatılıyor)" } else { " (sonraki açılışta)" }
+            "{}: {} komutu gönderildi; {}.",
+            self.name_of(&host_id),
+            if enabled { "dondurma" } else { "çözme" },
+            if reboot { "bilgisayar yeniden başlıyor" } else { "sonraki açılışta geçerli olur" }
         ));
     }
 
@@ -915,7 +939,7 @@ impl AppState {
             b.send(UiCommand::FolderClear { host_id: host_id.clone() });
         }
         self.audit.record("app", "folder_clear", vec![host_id.clone()], "ok");
-        self.status_banner = Some(format!("{host_id}: O: Ödevlerim klasörü temizleme komutu gönderildi."));
+        self.status_banner = Some(format!("{}: ödev klasörünü temizleme komutu gönderildi.", self.name_of(&host_id)));
     }
 
     pub fn issue_uninstall_code(&mut self, id: String) {

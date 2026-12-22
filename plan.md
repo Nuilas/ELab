@@ -351,7 +351,7 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
 2. **Önce hedef.** Sol üstteki kutu komutun kime gideceğini yazar. Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
 3. **Durum görünür kalır.** Süren her şey (yayın, süre, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
-4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, UWF gibi terimler yer almaz.
+4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, hosts gibi terimler yer almaz.
 
 **Ana ekran:**
 - **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Süre · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
@@ -384,7 +384,7 @@ Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalı
 - **İlk kullanım:** kayıtlı PC yokken ana ekran yapılacak ilk adımları gösterir. Kayıt açıkken kod büyük puntoyla görünür (§10).
 - **Küçük resim akışı:** pencere görünürken 3 saniyede bir, simge durumunda ya da tepsideyken 15 saniyede bir. ("Yayın" kelimesi planda yalnız 1b'deki ekran yayını için kullanılır.)
 - **MCP onayları:** MCP'den gelen yüksek etkili istekler ana ekranda Onayla / Reddet ile bekler; 60 sn içinde onaylanmazsa reddedilir.
-- **Onay isteyen işlemler:** kapatma, yeniden başlatma, oturum kapatma, programları kapatma ve kayıt silme; pencere kaç PC'nin etkileneceğini adlarıyla yazar.
+- **Onay isteyen işlemler:** kapatma, yeniden başlatma, dondurma ve çözme (PC'ler hemen yeniden başlar), ödev klasörünü temizleme, programları kapatma ve kayıt silme; pencere kaç PC'nin etkileneceğini adlarıyla yazar.
 - **Görünüm:** açık ve koyu tema (varsayılan: Windows'un seçimi). En küçük pencere 1080×600.
 - **Deneme kipi (yalnız geliştirme derlemesi):** `ELAB_DEMO=1` örnek bir sınıf açar; ağ, kayıt ve ayar dosyası kullanmaz.
 - **Ayarlar → Güvenlik, acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7), "bağlantı kopunca kilidi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider.

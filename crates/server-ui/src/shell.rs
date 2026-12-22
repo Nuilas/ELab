@@ -472,7 +472,9 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
             Mood::Danger,
             &icons::WARNING,
             format!("Dondurma izinsiz kapatılmış: {}", some_names(s, &alarms)),
-            vec![text_btn("act-refreeze-all", "Yeniden dondur", Tone::Danger, theme, AppState::refreeze_all_alarms)],
+            vec![text_btn("act-refreeze-all", "Yeniden dondur", Tone::Danger, theme, |st| {
+                st.request_power_confirm(PowerConfirmAction::Refreeze);
+            })],
             theme,
         );
         items.push(item.role("alert"));

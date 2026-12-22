@@ -12,7 +12,7 @@ use rune_kit_core::{
 };
 
 use crate::icons;
-use crate::model::{AppState, FreezeStatus, SettingsTab, UpdateJobSummary};
+use crate::model::{AppState, FreezeStatus, PowerConfirmAction, SettingsTab, UpdateJobSummary};
 use crate::theme::SettingsPalette;
 
 pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
@@ -89,7 +89,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         Button::new("Çöz")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .on_press(move |st: &mut AppState| st.freeze_host(id_off.clone(), false, true))
+                            .on_press(move |st: &mut AppState| st.ask_for_pc(PowerConfirmAction::Thaw, id_off.clone()))
                             .build(k)
                             .key(format!("frz-off-{}", pc.id)),
                     );
@@ -98,7 +98,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         Button::new("Dondur")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .on_press(move |st: &mut AppState| st.freeze_host(id_on.clone(), true, true))
+                            .on_press(move |st: &mut AppState| st.ask_for_pc(PowerConfirmAction::Freeze, id_on.clone()))
                             .build(k)
                             .key(format!("frz-on-{}", pc.id)),
                     );
@@ -107,7 +107,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                     Button::new("O: Temizle")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(move |st: &mut AppState| st.folder_clear(id_clr.clone()))
+                        .on_press(move |st: &mut AppState| st.ask_for_pc(PowerConfirmAction::ClearFolder, id_clr.clone()))
                         .build(k)
                         .key(format!("frz-clr-{}", pc.id)),
                 );
@@ -123,7 +123,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(pc.id.clone())
+                            text(pc.name().to_owned())
                                 .font(k.ty.small_medium)
                                 .color(if is_alarm { c.danger.fg } else { c.text_base })
                                 .truncate(),
@@ -172,7 +172,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .child(settings_group_title("Bilgisayarlar", k))
         .child(list_card)
         .child(
-            text("Kurulum sırası: önce hiberfil/VSS/sayfa dosyası temizlenir, sonra LabVeri açılır. O: VHDX yalnız freeze setup sırasında boyutlanır.")
+            text("Ödev klasörünün (O:) boyutu yalnız kurulum sırasında belirlenir.")
                 .font(k.ty.small)
                 .color(c.text_faint)
                 .wrap(),
