@@ -163,7 +163,7 @@ fn dispatch_mcp_tool(api: &str, token: &str, name: &str, args: &Value) -> Result
     if (200..300).contains(&resp.status) {
         resp.json()
     } else {
-        Err(format!("sunucu HTTP {} döndü", resp.status))
+        Err(format!("sunucu reddetti: {}", resp.error_text()))
     }
 }
 
