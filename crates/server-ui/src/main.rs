@@ -8,6 +8,7 @@
 mod bridge;
 #[allow(unsafe_code)]
 mod capture;
+mod file_manager;
 #[allow(unsafe_code)]
 mod h264_enc;
 mod icons;
@@ -32,7 +33,7 @@ use rune_kit_core::{
 use source_capture::SourceKind;
 use theme::AppTheme;
 use views::{
-    files_modal_view, section_label, settings_view, update_status_badge,
+    section_label, settings_view, update_status_badge,
 };
 
 fn top_menu_divider(theme: &AppTheme) -> El {
@@ -1201,7 +1202,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if s.files_modal_open {
         let panel = k.elevate(
-            files_modal_view(s, dark, k).token_motion(k.motion.overlay),
+            file_manager::files_view(s, dark, k).token_motion(k.motion.overlay),
             &k.elevation.overlay,
         );
         rune_kit_core::headless::Dialog::new("files-modal")
@@ -1533,7 +1534,7 @@ fn main() {
         scenes: &[
             ("freeze", |s: &mut AppState| s.open_settings_tab(SettingsTab::Freeze)),
             ("restrictions", |s: &mut AppState| s.open_settings_tab(SettingsTab::Restrictions)),
-            ("files", |s: &mut AppState| s.open_files_tab(model::FileSubTab::Send)),
+            ("files", |s: &mut AppState| s.open_files_modal()),
             ("enroll", |s: &mut AppState| s.open_settings_tab(SettingsTab::Enroll)),
             ("settings", |s: &mut AppState| s.settings_open = true),
         ],
@@ -1688,9 +1689,12 @@ mod tests {
         click(&mut rt, "act-files");
         assert!(rt.state.files_modal_open);
         assert!(rt.find("files-modal-dialog").is_some());
-        click(&mut rt, "ft-Collect");
-        click(&mut rt, "sw-collect-naming");
-        assert!(!rt.state.collect_by_student_folder);
+        click(&mut rt, "fm-pc-PC-02");
+        assert!(!rt.state.files_targets().contains(&"PC-02".to_owned()));
+        click(&mut rt, "fm-options");
+        rt.frame(2.0 / 60.0);
+        click(&mut rt, "fm-by-student");
+        assert!(!rt.state.files.by_student_folder);
         click(&mut rt, "btn-close-files");
         assert!(!rt.state.files_modal_open);
 

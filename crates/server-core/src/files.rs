@@ -4,10 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use elab_proto::messages::FxFileMeta;
+use elab_proto::messages::{FX_PUT_SKIPPED, FxFileMeta, OverwritePolicy};
 use elab_proto::validate::validate_relative_path;
 use sha2::{Digest, Sha256};
 
@@ -32,6 +34,249 @@ pub enum FileJobError {
     HashMismatch,
     #[error("unsafe relative path from client")]
     UnsafePath,
+}
+
+/// A PC that got every file but reports nothing for this long counts as failed.
+const SEND_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// A class collection without any news for this long no longer blocks a new one.
+/// One big file over a slow network gives no news until it is complete.
+const COLLECT_STALE: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TransferPhase {
+    Waiting,
+    /// Percent sent; `None` = unknown.
+    Running(Option<u8>),
+    Done,
+    Failed,
+}
+
+/// One PC's line in the teacher's file window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TransferRow {
+    pub phase: TransferPhase,
+    pub text: String,
+}
+
+/// Progress of one PC in a [`SendJob`].
+#[derive(Debug)]
+pub struct PcSend {
+    files: HashSet<String>,
+    bytes: u64,
+    /// Bytes handed to the connection.
+    pub queued: Arc<AtomicU64>,
+    /// Files the PC has (written, or kept because the name was taken).
+    ok: HashSet<String>,
+    skipped: usize,
+    failed: BTreeMap<String, String>,
+    /// Why nothing more will arrive.
+    stopped: Option<String>,
+    /// Last news after everything was sent.
+    waiting_since: Option<Instant>,
+}
+
+impl PcSend {
+    fn answered(&self) -> bool {
+        self.ok.len() + self.failed.len() >= self.files.len()
+    }
+
+    fn silent(&self) -> bool {
+        self.waiting_since.is_some_and(|t| t.elapsed() > SEND_ANSWER_TIMEOUT)
+    }
+
+    fn active(&self) -> bool {
+        !self.answered() && self.stopped.is_none() && !self.silent()
+    }
+
+    fn missing(&self) -> HashSet<String> {
+        self.files.difference(&self.ok).cloned().collect()
+    }
+
+    fn row(&self) -> TransferRow {
+        let problem = if self.answered() {
+            self.failed.iter().next().map(|(rel, why)| format!("{rel}: {why}"))
+        } else if let Some(why) = &self.stopped {
+            Some(why.clone())
+        } else {
+            self.silent().then(|| "yanıt gelmedi".to_owned())
+        };
+        if let Some(why) = problem {
+            let text = if self.ok.is_empty() { why } else { format!("{}/{} dosya; {why}", self.ok.len(), self.files.len()) };
+            return TransferRow { phase: TransferPhase::Failed, text };
+        }
+        if self.answered() {
+            let mut text = format!("{} dosya", self.ok.len() - self.skipped);
+            if self.skipped > 0 {
+                text.push_str(&format!(", {} atlandı", self.skipped));
+            }
+            return TransferRow { phase: TransferPhase::Done, text };
+        }
+        let queued = self.queued.load(Ordering::Relaxed);
+        if queued == 0 && self.ok.is_empty() && self.waiting_since.is_none() {
+            return TransferRow { phase: TransferPhase::Waiting, text: "sırada".into() };
+        }
+        // 100 % is reserved for "the PC confirmed every file".
+        let percent = (queued.saturating_mul(100) / self.bytes.max(1)).min(99) as u8;
+        TransferRow { phase: TransferPhase::Running(Some(percent)), text: format!("%{percent}") }
+    }
+}
+
+/// The teacher's current (or last) file distribution, PC by PC.
+#[derive(Debug)]
+pub struct SendJob {
+    pub job_id: String,
+    pub to: String,
+    pub paths: Vec<String>,
+    pub policy: OverwritePolicy,
+    pub pcs: BTreeMap<String, PcSend>,
+}
+
+impl SendJob {
+    /// `files`: per PC the relative paths and sizes it will be sent.
+    pub fn new(job_id: String, to: String, paths: Vec<String>, policy: OverwritePolicy) -> Self {
+        Self { job_id, to, paths, policy, pcs: BTreeMap::new() }
+    }
+
+    pub fn add_pc(&mut self, pc_id: &str, files: &[(String, u64)]) {
+        let pc = PcSend {
+            files: files.iter().map(|(rel, _)| rel.clone()).collect(),
+            bytes: files.iter().map(|(_, size)| size).sum(),
+            queued: Arc::default(),
+            ok: HashSet::new(),
+            skipped: 0,
+            failed: BTreeMap::new(),
+            stopped: None,
+            waiting_since: None,
+        };
+        self.pcs.insert(pc_id.to_owned(), pc);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.pcs.values().any(PcSend::active)
+    }
+
+    /// Everything was handed to the connection of this PC.
+    pub fn uploaded(&mut self, pc_id: &str) {
+        if let Some(pc) = self.pcs.get_mut(pc_id) {
+            pc.waiting_since = Some(Instant::now());
+        }
+    }
+
+    pub fn stop_pc(&mut self, pc_id: &str, reason: &str) {
+        if let Some(pc) = self.pcs.get_mut(pc_id)
+            && !pc.answered()
+            && pc.stopped.is_none()
+        {
+            pc.stopped = Some(reason.to_owned());
+        }
+    }
+
+    /// `fx_put:<file>[: detail]` for one file, `fx_put: <reason>` for the whole job.
+    pub fn on_result(&mut self, pc_id: &str, ok: bool, message: &str) {
+        let Some(pc) = self.pcs.get_mut(pc_id) else { return };
+        let rest = message.strip_prefix("fx_put:").unwrap_or(message);
+        // Relative paths never contain a colon (`validate_relative_path`).
+        let (rel, detail) = rest.split_once(':').unwrap_or((rest, ""));
+        if !pc.files.contains(rel) {
+            if !ok {
+                let why = elab_proto::sanitize_display_text(rest.trim(), 200);
+                self.stop_pc(pc_id, &why);
+            }
+            return;
+        }
+        if pc.waiting_since.is_some() {
+            pc.waiting_since = Some(Instant::now());
+        }
+        if ok {
+            pc.failed.remove(rel);
+            if pc.ok.insert(rel.to_owned()) && rest.ends_with(FX_PUT_SKIPPED) {
+                pc.skipped += 1;
+            }
+        } else if !pc.ok.contains(rel) {
+            pc.failed.insert(rel.to_owned(), elab_proto::sanitize_display_text(detail.trim(), 200));
+        }
+    }
+
+    pub fn rows(&self) -> BTreeMap<String, TransferRow> {
+        self.pcs.iter().map(|(id, pc)| (id.clone(), pc.row())).collect()
+    }
+
+    /// PCs that did not get everything, with the files they still miss.
+    pub fn failed_pcs(&self) -> Vec<(String, HashSet<String>)> {
+        self.pcs
+            .iter()
+            .filter(|(_, pc)| pc.row().phase == TransferPhase::Failed)
+            .map(|(id, pc)| (id.clone(), pc.missing()))
+            .collect()
+    }
+}
+
+/// PC states of the current collection, for the teacher's file window.
+#[derive(Debug, Default)]
+pub struct CollectProgress {
+    pcs: BTreeMap<String, TransferRow>,
+    /// Files stored on the teacher PC, and the first one that could not be.
+    stored: HashMap<String, (usize, Option<String>)>,
+    last_news: Option<Instant>,
+}
+
+impl CollectProgress {
+    pub fn set(&mut self, pc_id: &str, phase: TransferPhase, text: impl Into<String>) {
+        self.last_news = Some(Instant::now());
+        self.pcs.insert(pc_id.to_owned(), TransferRow { phase, text: text.into() });
+    }
+
+    /// One received file was written (or not).
+    pub fn note_file(&mut self, pc_id: &str, rel_path: &str, error: Option<&str>) {
+        self.last_news = Some(Instant::now());
+        let (stored, problem) = self.stored.entry(pc_id.to_owned()).or_default();
+        match error {
+            None => *stored += 1,
+            Some(e) if problem.is_none() => {
+                *problem = Some(elab_proto::sanitize_display_text(&format!("{rel_path}: {e}"), 200));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The PC reported the end of its files. What counts is what was stored here, not what it sent.
+    pub fn finish(&mut self, pc_id: &str, ok: bool, message: &str) {
+        let (stored, problem) = self.stored.get(pc_id).cloned().unwrap_or_default();
+        let detail = message.strip_prefix("fx_get: ").unwrap_or(message);
+        if !ok {
+            self.set(pc_id, TransferPhase::Failed, detail);
+        } else if let Some(why) = problem {
+            self.set(pc_id, TransferPhase::Failed, format!("{stored} dosya alındı; {why}"));
+        } else {
+            let skipped = detail.split_once(", ").map(|(_, rest)| format!(", {rest}")).unwrap_or_default();
+            self.set(pc_id, TransferPhase::Done, format!("{stored} dosya{skipped}"));
+        }
+    }
+
+    fn open(row: &TransferRow) -> bool {
+        matches!(row.phase, TransferPhase::Waiting | TransferPhase::Running(_))
+    }
+
+    /// Fails the PC unless it is already done.
+    pub fn stop_pc(&mut self, pc_id: &str, reason: &str) {
+        if self.pcs.get(pc_id).is_some_and(Self::open) {
+            self.set(pc_id, TransferPhase::Failed, reason);
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.pcs.values().any(Self::open) && self.last_news.is_some_and(|t| t.elapsed() < COLLECT_STALE)
+    }
+
+    pub fn rows(&self) -> BTreeMap<String, TransferRow> {
+        let mut rows = self.pcs.clone();
+        if !self.is_active() {
+            for row in rows.values_mut().filter(|r| Self::open(r)) {
+                *row = TransferRow { phase: TransferPhase::Failed, text: "yanıt gelmedi".into() };
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +304,8 @@ pub struct ActiveCollectJob {
     /// Announced files of a blocked type. Older clients still send some of them; their data is
     /// dropped instead of losing the whole PC.
     ignored: HashSet<(String, String)>,
+    /// Picked entries (lower case): a PC may only send files that are or lie below one of them.
+    only: Option<HashSet<String>>,
 }
 
 impl ActiveCollectJob {
@@ -75,7 +322,14 @@ impl ActiveCollectJob {
             started: None,
             running: HashMap::new(),
             ignored: HashSet::new(),
+            only: None,
         }
+    }
+
+    /// Refuses files outside the entries the teacher picked.
+    pub fn restrict_to(mut self, names: &[String]) -> Self {
+        self.only = Some(names.iter().map(|n| n.to_lowercase()).collect());
+        self
     }
 
     /// Job whose PCs are let in one by one with [`Self::start_pc`].
@@ -173,7 +427,12 @@ impl ActiveCollectJob {
             .map(|(_, rel)| rel.replace('/', "\\").to_ascii_lowercase())
             .collect();
         for f in files {
-            validate_relative_path(&f.rel_path).map_err(|_| FileJobError::UnsafePath)?;
+            let parts = validate_relative_path(&f.rel_path).map_err(|_| FileJobError::UnsafePath)?;
+            if let Some(only) = &self.only
+                && !parts.first().is_some_and(|top| only.contains(&top.to_lowercase()))
+            {
+                return Err(FileJobError::UnsolicitedJob);
+            }
             if !self.allow_executables && elab_proto::validate::is_blocked_collect_extension(&f.rel_path) {
                 blocked.push(f.rel_path);
                 continue;
@@ -304,6 +563,64 @@ mod tests {
         assert_eq!(job.next_slot(|_| true), CollectSlot::Busy);
         // A PC that went offline frees its slot.
         assert_eq!(job.next_slot(|pc| pc != "PC-05"), CollectSlot::Free);
+    }
+
+    #[test]
+    fn send_job_reports_every_pc_on_its_own() {
+        let files = [("a.txt".to_owned(), 60), (r"Ek\b.txt".to_owned(), 40)];
+        let mut job = SendJob::new("j".into(), "Masaüstü".into(), Vec::new(), OverwritePolicy::Rename);
+        for pc in ["PC-01", "PC-02", "PC-03", "PC-04"] {
+            job.add_pc(pc, &files);
+        }
+        assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Waiting);
+        job.pcs["PC-01"].queued.store(100, Ordering::Relaxed);
+        assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Running(Some(99)));
+
+        job.on_result("PC-01", true, "fx_put:a.txt: yeni ad a (2).txt");
+        job.on_result("PC-01", true, &format!(r"fx_put:Ek\b.txt{FX_PUT_SKIPPED}"));
+        assert_eq!(job.rows()["PC-01"], TransferRow { phase: TransferPhase::Done, text: "1 dosya, 1 atlandı".into() });
+        job.stop_pc("PC-01", "bağlantı koptu");
+        assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Done);
+
+        job.on_result("PC-02", true, "fx_put:a.txt");
+        job.on_result("PC-02", false, r"fx_put:Ek\b.txt: disk dolu");
+        job.on_result("PC-03", false, "fx_put: hedef dizin reddedildi: korumalı");
+        job.on_result("PC-04", true, "fx_put:baska.txt");
+        assert!(job.is_active());
+        job.stop_pc("PC-04", "çevrimdışı");
+        assert!(!job.is_active());
+        assert!(job.rows()["PC-03"].text.contains("hedef dizin"));
+        let failed = job.failed_pcs();
+        assert_eq!(failed.iter().map(|(pc, _)| pc.as_str()).collect::<Vec<_>>(), ["PC-02", "PC-03", "PC-04"]);
+        assert_eq!(failed[0].1, HashSet::from([r"Ek\b.txt".to_owned()]));
+        assert_eq!(failed[1].1.len(), 2);
+    }
+
+    #[test]
+    fn picked_files_job_refuses_everything_else() {
+        let mut job = ActiveCollectJob::new("job-p", 1024).restrict_to(&["Ödev".into(), "a.txt".into()]);
+        assert!(job.register_manifest("PC-01", vec![file(r"ödev\b.txt", 1), file("A.txt", 1)]).is_ok());
+        assert_eq!(job.register_manifest("PC-01", vec![file("c.txt", 1)]), Err(FileJobError::UnsolicitedJob));
+    }
+
+    #[test]
+    fn collection_progress_keeps_finished_pcs() {
+        let mut p = CollectProgress::default();
+        p.set("PC-01", TransferPhase::Done, "2 dosya");
+        p.set("PC-02", TransferPhase::Running(None), "alınıyor");
+        assert!(p.is_active());
+        p.note_file("PC-03", "a.txt", None);
+        p.note_file("PC-03", "b.txt", Some("disk dolu"));
+        p.finish("PC-03", true, "fx_get: 2 dosya gönderildi");
+        assert_eq!(p.rows()["PC-03"].phase, TransferPhase::Failed);
+        p.note_file("PC-04", "a.txt", None);
+        p.finish("PC-04", true, "fx_get: 1 dosya gönderildi, 2 alınamadı (tür)");
+        assert_eq!(p.rows()["PC-04"].text, "1 dosya, 2 alınamadı (tür)");
+        p.stop_pc("PC-01", "bağlantı koptu");
+        p.stop_pc("PC-02", "bağlantı koptu");
+        assert!(!p.is_active());
+        assert_eq!(p.rows()["PC-01"].phase, TransferPhase::Done);
+        assert_eq!(p.rows()["PC-02"].phase, TransferPhase::Failed);
     }
 
     #[test]

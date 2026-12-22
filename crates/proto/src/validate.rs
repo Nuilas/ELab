@@ -165,6 +165,14 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, ValidationError>
     Ok(parts)
 }
 
+/// A single file or folder name (no separators), as used by rename, new folder and listings.
+pub fn validate_file_name(name: &str) -> Result<(), ValidationError> {
+    match validate_relative_path(name)?.len() {
+        1 => Ok(()),
+        _ => Err(ValidationError::UnsafePath(name.to_owned())),
+    }
+}
+
 /// Rejects writes targeting protected Windows system directories or ELab's client folder
 /// (plan.md §13). The path is normalized first: a plain string-prefix check was bypassable with
 /// `..` traversal, 8.3 short names (`PROGRA~1`), trailing dots/spaces (`C:\Windows.`) or device
@@ -408,6 +416,9 @@ mod tests {
         assert!(validate_relative_path("NUL .txt").is_err());
         assert!(validate_relative_path("odev/cevap.docx.").is_err());
         assert!(validate_relative_path("klasor /a.txt").is_err());
+        assert!(validate_file_name("Ödev 1").is_ok());
+        assert!(validate_file_name(r"a\b").is_err());
+        assert!(validate_file_name("..").is_err());
         assert!(is_blocked_collect_extension("payload.exe."));
         assert!(is_blocked_collect_extension("payload.EXE "));
         assert!(is_blocked_collect_extension("a.ps1 . "));

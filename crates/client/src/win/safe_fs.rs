@@ -12,13 +12,20 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO,
-    FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo, FileRenameInfoEx,
+    DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
     GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 
-use crate::files::verify_final_path;
+use elab_proto::messages::{FxEntry, OverwritePolicy};
+use elab_proto::validate::{ValidationError, ensure_not_system_folder};
+
+use crate::files::{WriteOutcome, numbered_name, verify_final_path};
 
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
@@ -55,8 +62,15 @@ fn reject_reparse(file: &File) -> Result<std::fs::Metadata, String> {
 
 /// Opens a directory without following a link and returns its real path.
 pub fn real_directory(path: &Path) -> Result<PathBuf, String> {
+    hold_directory(path).map(|(_, real)| real)
+}
+
+/// Like [`real_directory`] but keeps the folder open: without delete sharing neither it nor a
+/// folder above it can be renamed, so it cannot be swapped for a link while the handle lives.
+fn hold_directory(path: &Path) -> Result<(File, PathBuf), String> {
     let dir = OpenOptions::new()
         .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)
         .map_err(|e| format!("klasör açılamadı: {e}"))?;
@@ -66,7 +80,105 @@ pub fn real_directory(path: &Path) -> Result<PathBuf, String> {
     let real = final_path(&dir)?;
     let text = real.to_string_lossy();
     verify_final_path(None, &text, &text).map_err(|e| e.to_string())?;
-    Ok(real)
+    Ok((dir, real))
+}
+
+/// `\\?\C:\a` → `C:\a`
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+/// Visible files and folders of `path` (no links, hidden or system entries), its real path and
+/// whether the list was cut at `max`.
+pub fn list_directory(path: &Path, max: usize) -> Result<(String, Vec<FxEntry>, bool), String> {
+    let (_held, real) = hold_directory(path)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&real).map_err(|e| format!("klasör okunamadı: {e}"))?.flatten() {
+        let (Ok(meta), Ok(name)) = (entry.metadata(), entry.file_name().into_string()) else { continue };
+        let skip = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        let protected = matches!(
+            ensure_not_system_folder(&plain_path(&entry.path())),
+            Err(ValidationError::ProtectedSystemFolder)
+        );
+        if meta.file_attributes() & skip != 0 || protected {
+            continue;
+        }
+        if entries.len() >= max {
+            return Ok((plain_path(&real), entries, true));
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        entries.push(FxEntry {
+            name,
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
+        });
+    }
+    Ok((plain_path(&real), entries, false))
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<(), String> {
+    let (_held, real) = hold_directory(parent)?;
+    std::fs::create_dir(real.join(name)).map_err(|e| format!("klasör oluşturulamadı: {e}"))
+}
+
+fn open_for_delete(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .access_mode((FILE_GENERIC_READ | DELETE).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .map_err(|e| format!("açılamadı (başka bir programda açık olabilir): {e}"))
+}
+
+/// Opens an entry for rename or delete and proves that it is exactly the one the teacher sees:
+/// a link anywhere on the way would make the real path differ.
+fn open_exact(path: &Path) -> Result<(File, PathBuf), String> {
+    let file = open_for_delete(path)?;
+    if reject_reparse(&file)?.file_attributes() & FILE_ATTRIBUTE_SYSTEM.0 != 0 {
+        return Err("sistem öğesi değiştirilemez".into());
+    }
+    let real = final_path(&file)?;
+    if plain_path(&real).to_lowercase() != plain_path(path).to_lowercase() {
+        return Err("yol başka bir yere yönleniyor".into());
+    }
+    Ok((file, real))
+}
+
+pub fn rename_entry(path: &Path, new_name: &str) -> Result<(), String> {
+    let (file, real) = open_exact(path)?;
+    let target = real.parent().ok_or("üst klasör yok")?.join(new_name);
+    rename_by_handle(&file, &target, false).map_err(|e| format!("yeniden adlandırılamadı: {e}"))
+}
+
+/// Permanently deletes a file, or a folder with everything in it.
+pub fn delete_entry(path: &Path) -> Result<(), String> {
+    let (file, real) = open_exact(path)?;
+    delete_tree(&file, &real, &real, 0)
+}
+
+fn delete_tree(file: &File, path: &Path, root: &Path, depth: u32) -> Result<(), String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    // A link is removed itself; what it points to is never touched.
+    if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        if depth > 64 {
+            return Err("klasör çok derin".into());
+        }
+        for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+            let child_path = entry.map_err(|e| e.to_string())?.path();
+            let name = child_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let child = open_for_delete(&child_path).map_err(|e| format!("{name}: {e}"))?;
+            verify_final_path(None, &final_path(&child)?.to_string_lossy(), &root.to_string_lossy())
+                .map_err(|e| e.to_string())?;
+            delete_tree(&child, &child_path, root, depth + 1)?;
+        }
+    }
+    delete_by_handle(file).map_err(|e| format!("silinemedi: {e}"))
 }
 
 /// Opens a regular file for reading and proves that the opened file lies under `root`.
@@ -90,12 +202,23 @@ fn set_info(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, data: *const u8, len:
         .map_err(|e| e.to_string())
 }
 
-fn delete_by_handle(file: &File) {
+fn delete_by_handle(file: &File) -> Result<(), String> {
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    let len = size_of::<FILE_DISPOSITION_INFO_EX>();
+    if set_info(file, FileDispositionInfoEx, (&raw const posix).cast(), len).is_ok() {
+        return Ok(());
+    }
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let _ = set_info(file, FileDispositionInfo, (&raw const info).cast(), size_of::<FILE_DISPOSITION_INFO>());
+    set_info(file, FileDispositionInfo, (&raw const info).cast(), size_of::<FILE_DISPOSITION_INFO>())
 }
 
-fn rename_by_handle(file: &File, target: &Path) -> Result<(), String> {
+fn rename_by_handle(file: &File, target: &Path, replace: bool) -> Result<(), String> {
     let name: Vec<u16> = target.as_os_str().encode_wide().collect();
     let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let len = (name_at + (name.len() + 1) * 2).max(size_of::<FILE_RENAME_INFO>());
@@ -104,7 +227,8 @@ fn rename_by_handle(file: &File, target: &Path) -> Result<(), String> {
     let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: `buf` is zeroed, aligned and large enough for the header plus the name and its NUL.
     unsafe {
-        (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_POSIX_SEMANTICS | if replace { FILE_RENAME_FLAG_REPLACE_IF_EXISTS } else { 0 };
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), info.cast::<u8>().add(name_at).cast::<u16>(), name.len());
     }
@@ -115,7 +239,7 @@ fn rename_by_handle(file: &File, target: &Path) -> Result<(), String> {
     // SAFETY: same buffer as above; only the flag union is rewritten.
     unsafe {
         (*info).Anonymous.Flags = 0;
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = replace;
     }
     set_info(file, FileRenameInfo, info.cast(), len)
 }
@@ -124,7 +248,13 @@ fn rename_by_handle(file: &File, target: &Path) -> Result<(), String> {
 /// lies under `root`. The temp file is opened without delete sharing: while it is open its folder
 /// is not empty and cannot be renamed, so it can no longer be turned into a junction before the
 /// final rename.
-pub fn write_under_root(parent: &Path, file_name: &std::ffi::OsStr, root: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_under_root(
+    parent: &Path,
+    file_name: &str,
+    root: &Path,
+    bytes: &[u8],
+    policy: OverwritePolicy,
+) -> Result<WriteOutcome, String> {
     use std::io::Write;
 
     let rand_hex = hex::encode(&uuid::Uuid::new_v4().as_bytes()[..8]);
@@ -140,17 +270,38 @@ pub fn write_under_root(parent: &Path, file_name: &std::ffi::OsStr, root: &Path,
     let result = (|| {
         let real = final_path(&tmp)?;
         verify_final_path(None, &real.to_string_lossy(), &root.to_string_lossy()).map_err(|e| e.to_string())?;
-        let target = real.parent().ok_or("hedef klasör yok")?.join(file_name);
-        if std::fs::symlink_metadata(&target)
-            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+        let dir = real.parent().ok_or("hedef klasör yok")?;
+        let target = dir.join(file_name);
+        let existing = std::fs::symlink_metadata(&target).ok();
+        if policy == OverwritePolicy::Skip && existing.is_some() {
+            return Ok(WriteOutcome::Skipped);
+        }
+        if policy == OverwritePolicy::Overwrite
+            && existing.is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
         {
             return Err("hedef dosya reparse noktası".into());
         }
         tmp.write_all(bytes).and_then(|()| tmp.sync_all()).map_err(|e| e.to_string())?;
-        rename_by_handle(&tmp, &target)
+        if policy == OverwritePolicy::Overwrite {
+            return rename_by_handle(&tmp, &target, true).map(|()| WriteOutcome::Written);
+        }
+        // Without replace the rename itself fails when the name is taken, also by a file that
+        // appeared just now.
+        let mut candidate = file_name.to_owned();
+        for n in 2..=1000 {
+            let target = dir.join(&candidate);
+            match rename_by_handle(&tmp, &target, false) {
+                Ok(()) if n == 2 => return Ok(WriteOutcome::Written),
+                Ok(()) => return Ok(WriteOutcome::Renamed(candidate)),
+                Err(e) if std::fs::symlink_metadata(&target).is_err() => return Err(e),
+                Err(_) if policy == OverwritePolicy::Skip => return Ok(WriteOutcome::Skipped),
+                Err(_) => candidate = numbered_name(file_name, n),
+            }
+        }
+        Err("boş bir dosya adı bulunamadı".into())
     })();
-    if result.is_err() {
-        delete_by_handle(&tmp);
+    if matches!(result, Err(_) | Ok(WriteOutcome::Skipped)) {
+        let _ = delete_by_handle(&tmp);
     }
     result
 }
@@ -167,18 +318,48 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let root = real_directory(&inside).unwrap();
 
-        let name = std::ffi::OsStr::new("ödev.txt");
-        write_under_root(&inside, name, &root, b"bir").unwrap();
-        write_under_root(&inside, name, &root, b"iki").unwrap();
+        let name = "ödev.txt";
+        let put = |bytes: &[u8], policy| write_under_root(&inside, name, &root, bytes, policy).unwrap();
+        assert_eq!(put(b"bir", OverwritePolicy::Rename), WriteOutcome::Written);
+        assert_eq!(put(b"iki", OverwritePolicy::Overwrite), WriteOutcome::Written);
+        assert_eq!(put(b"x", OverwritePolicy::Skip), WriteOutcome::Skipped);
         assert_eq!(std::fs::read(inside.join(name)).unwrap(), b"iki");
+        assert_eq!(put(b"3", OverwritePolicy::Rename), WriteOutcome::Renamed("ödev (2).txt".into()));
+        assert_eq!(put(b"4", OverwritePolicy::Rename), WriteOutcome::Renamed("ödev (3).txt".into()));
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 3);
         assert!(open_under_root(&inside.join(name), &root).is_ok());
 
         // Same call with a folder that resolves elsewhere: refused, and nothing is left behind.
-        assert!(write_under_root(&outside, name, &root, b"x").is_err());
+        assert!(write_under_root(&outside, name, &root, b"x", OverwritePolicy::Overwrite).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::write(outside.join("a.txt"), b"x").unwrap();
         assert!(open_under_root(&outside.join("a.txt"), &root).is_err());
         assert!(real_directory(&inside.join(name)).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folders_can_be_listed_created_renamed_and_deleted() {
+        let base = std::env::temp_dir().join(format!("elab-browse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        // The temp path may contain a short name (`RUNNER~1`), which is refused on purpose.
+        let base = PathBuf::from(plain_path(&std::fs::canonicalize(&base).unwrap()));
+        create_folder(&base, "Sınav").unwrap();
+        assert!(create_folder(&base, "Sınav").is_err());
+        std::fs::write(base.join(r"Sınav\a.txt"), b"abc").unwrap();
+        std::fs::write(base.join("b.txt"), b"abc").unwrap();
+
+        let (path, entries, cut) = list_directory(&base, 10).unwrap();
+        assert_eq!(path.to_lowercase(), base.to_string_lossy().to_lowercase());
+        assert_eq!((entries.len(), cut), (2, false));
+        assert!(entries.iter().any(|e| e.name == "b.txt" && !e.is_dir && e.size == 3));
+        assert!(list_directory(&base, 1).unwrap().2);
+
+        assert!(rename_entry(&base.join("b.txt"), "Sınav").is_err());
+        rename_entry(&base.join("Sınav"), "Yazılı").unwrap();
+        delete_entry(&base.join("Yazılı")).unwrap();
+        delete_entry(&base.join("b.txt")).unwrap();
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

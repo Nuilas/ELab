@@ -422,69 +422,30 @@ pub fn capture_primary_screen_bgra(_out: &mut CapturedFrame) -> bool {
     false
 }
 
-/// Opens the native Windows multi-file picker (`GetOpenFileNameW`) and returns selected file paths.
-/// Call from a background thread so the UI thread never blocks.
+/// Real path of the teacher's desktop, documents or downloads folder (it may be redirected).
 #[cfg(windows)]
-pub fn pick_files_dialog() -> Vec<String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
-
-    use windows::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-        OPENFILENAMEW,
-    };
-    use windows::core::{PCWSTR, PWSTR};
-
-    // 64 KiB wide-char buffer holds hundreds of selected file paths safely.
-    let mut buf = vec![0u16; 32_768];
-    let filter: Vec<u16> = "Tüm Dosyalar (*.*)\0*.*\0\0".encode_utf16().collect();
-    let title: Vec<u16> = "Gönderilecek Dosyaları Seçin\0".encode_utf16().collect();
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
+pub fn known_folder(kind: elab_proto::validate::ProfileShortcut) -> Option<String> {
+    use elab_proto::validate::ProfileShortcut;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
 
-    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-    if !ok {
-        return Vec::new();
-    }
-
-    // Parse double-NUL-terminated buffer:
-    // Single file:  "C:\path\file.docx\0\0"
-    // Multi-file:   "C:\path\0file1.docx\0file2.pdf\0\0"
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < buf.len() {
-        let len = buf[start..].iter().position(|&c| c == 0).unwrap_or(0);
-        if len == 0 {
-            break;
-        }
-        let s = OsString::from_wide(&buf[start..start + len])
-            .to_string_lossy()
-            .into_owned();
-        parts.push(s);
-        start += len + 1;
-    }
-    match parts.len() {
-        0 => Vec::new(),
-        1 => parts,
-        _ => {
-            let dir = PathBuf::from(&parts[0]);
-            parts[1..]
-                .iter()
-                .map(|name| dir.join(name).to_string_lossy().into_owned())
-                .collect()
-        }
+    let id = match kind {
+        ProfileShortcut::Desktop => FOLDERID_Desktop,
+        ProfileShortcut::Documents => FOLDERID_Documents,
+        ProfileShortcut::Downloads => FOLDERID_Downloads,
+    };
+    // SAFETY: `id` outlives the call; the returned string is copied and then freed exactly once.
+    unsafe {
+        let path = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast()));
+        text
     }
 }
 
 #[cfg(not(windows))]
-pub fn pick_files_dialog() -> Vec<String> {
-    Vec::new()
+pub fn known_folder(_kind: elab_proto::validate::ProfileShortcut) -> Option<String> {
+    None
 }

@@ -112,3 +112,33 @@ pub static CLEAR: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
+
+pub static FILE: Icon = Icon {
+    name: "lk-file",
+    view: 16.0,
+    body: r#"<path d="M4 2.5H9L12 5.5V13.5H4V2.5ZM9 2.5V5.5H12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static DRIVE: Icon = Icon {
+    name: "lk-drive",
+    view: 16.0,
+    body: r#"<rect x="2" y="5" width="12" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M11 8.5H11.1M4.5 8.5H8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static BACK: Icon = Icon {
+    name: "lk-back",
+    view: 16.0,
+    body: r#"<path d="M13 8H3.5M7 4.5L3.5 8L7 11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static FORWARD: Icon = Icon {
+    name: "lk-forward",
+    view: 16.0,
+    body: r#"<path d="M3 8H12.5M9 4.5L12.5 8L9 11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static UP: Icon = Icon {
+    name: "lk-up",
+    view: 16.0,
+    body: r#"<path d="M8 13V3.5M4.5 7L8 3.5L11.5 7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

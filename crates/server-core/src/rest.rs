@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use elab_pki::constant_time_eq;
 use elab_proto::messages::{
-    ClientAction, CollectNaming, FxGetHeader, PowerKind,
+    ClientAction, CollectNaming, FxGetHeader, OverwritePolicy, PowerKind,
 };
 use elab_proto::validate::ensure_not_system_folder;
 use elab_proto::{Frame, FrameKind};
@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
-use crate::files::{ActiveCollectJob, CollectSlot};
+use crate::files::{ActiveCollectJob, CollectSlot, TransferPhase};
 use crate::hub::{LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
 use crate::transport::{LiveSessions, send_wol_packet};
@@ -96,7 +96,7 @@ impl SharedHub {
         Self { hub, sessions, store: Some(store) }
     }
 
-    fn persist(&self, hub: &ServerHub) {
+    pub(crate) fn persist(&self, hub: &ServerHub) {
         if let Some(store) = &self.store {
             let _ = store.save_state(hub);
             if let Some(last) = hub.audit.recent(1).last() {
@@ -1161,55 +1161,11 @@ async fn post_files_send(
     }
 
     let paths_for_io = req.paths.clone();
-    let (payload_files, mut errors) = tokio::task::spawn_blocking(move || {
-        let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut errors: Vec<serde_json::Value> = Vec::new();
-        let mut total_bytes: u64 = 0;
-
-        for p in &paths_for_io {
-            let path = std::path::Path::new(p);
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                errors.push(serde_json::json!({ "path": p, "reason": "geçersiz dosya adı" }));
-                continue;
-            };
-            if !seen_names.insert(name.to_ascii_lowercase()) {
-                errors.push(serde_json::json!({ "path": p, "reason": "aynı adlı mükerrer dosya atlandı" }));
-                continue;
-            }
-            let meta = match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": "normal dosya değil" }));
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": format!("okunamadı: {e}") }));
-                    continue;
-                }
-            };
-            if meta.len() > MAX_SEND_FILE_BYTES {
-                errors.push(serde_json::json!({ "path": p, "reason": "dosya 64 MB sınırını aşıyor" }));
-                continue;
-            }
-            if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-                errors.push(serde_json::json!({ "path": p, "reason": "toplam 200 MB gönderim sınırı aşıldı" }));
-                continue;
-            }
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    payload_files.push((name.to_owned(), bytes));
-                }
-                Err(e) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": format!("okunamadı: {e}") }));
-                }
-            }
-        }
-        (payload_files, errors)
-    })
-    .await
-    .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
+    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+        .await
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
+    let mut errors: Vec<serde_json::Value> =
+        read_errors.into_iter().map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason })).collect();
 
     if payload_files.is_empty() {
         return Err((
@@ -1236,7 +1192,15 @@ async fn post_files_send(
     }
 
     let sent =
-        crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &req.to, payload_files).await;
+        crate::transport::send_files_to_targets(
+            &st.sessions,
+            &targets,
+            &job_id,
+            &req.to,
+            OverwritePolicy::Overwrite,
+            payload_files,
+        )
+        .await;
     if sent.outdated > 0 {
         errors.push(serde_json::json!({ "reason": format!("{} {OUTDATED_CLIENT_MSG}", sent.outdated) }));
     }
@@ -1358,6 +1322,7 @@ async fn post_files_collect(
         max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
         max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
         allow_executables: false,
+        names: Vec::new(),
     };
     let dispatched = start_collect_queue(&st, header, &targets).await;
     Ok(Json(serde_json::json!({
@@ -1382,7 +1347,14 @@ fn fx_get_frame(header: &FxGetHeader) -> Frame {
 /// ones that do not start right away follow in the background.
 async fn start_collect_queue(st: &SharedHub, mut header: FxGetHeader, targets: &[String]) -> usize {
     let (mut queue, senders) = {
-        let s = st.sessions.lock().await;
+        let mut s = st.sessions.lock().await;
+        for id in targets {
+            if s.senders.contains_key(id) {
+                s.collect_progress.set(id, TransferPhase::Waiting, "sırada");
+            } else {
+                s.collect_progress.set(id, TransferPhase::Failed, "çevrimdışı");
+            }
+        }
         let queue: VecDeque<String> = targets.iter().filter(|id| s.senders.contains_key(*id)).cloned().collect();
         let senders: Vec<_> = queue.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
         (queue, senders)
@@ -1416,7 +1388,7 @@ async fn start_collect_queue(st: &SharedHub, mut header: FxGetHeader, targets: &
 /// Starts queued PCs while slots are free. Returns `false` when the job is over.
 async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque<String>) -> bool {
     loop {
-        let tx = {
+        let (pc_id, tx) = {
             let mut hub = st.hub.lock().await;
             let mut s = st.sessions.lock().await;
             if s.collect_job_id.as_deref() != Some(header.job_id.as_str()) {
@@ -1448,115 +1420,244 @@ async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque
                 continue;
             };
             job.start_pc(&pc);
-            tx
+            s.collect_progress.set(&pc, TransferPhase::Running(None), "alınıyor");
+            (pc, tx)
         };
-        let _ = tx.send_collect(&header.job_id, fx_get_frame(header)).await;
+        if !tx.send_collect(&header.job_id, fx_get_frame(header)).await {
+            let mut s = st.sessions.lock().await;
+            if s.collect_job_id.as_deref() == Some(header.job_id.as_str()) {
+                s.collect_progress.stop_pc(&pc_id, "istek gönderilemedi");
+            }
+        }
     }
 }
 
-/// UI-facing file distribution helper sharing the exact same validation, 64 MB / 200 MB limits,
-/// `spawn_blocking` disk I/O, and audit trail as `POST /api/files/send`.
+/// `(relative path, content)` of what can be sent, and `(path, reason)` of what cannot.
+type SendFiles = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+
+/// Reads the files to send: relative name + content, and per refused path the reason. Folders are
+/// walked and keep their structure; links and Explorer's own files are left out.
+fn read_send_files(paths: &[String]) -> SendFiles {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
+    for p in paths.iter().rev() {
+        let path = std::path::PathBuf::from(p);
+        match path.file_name().and_then(|n| n.to_str()).map(str::to_owned) {
+            Some(name) => stack.push((path, name, true)),
+            None => errors.push((p.clone(), "geçersiz dosya adı".into())),
+        }
+    }
+    while let Some((path, rel, picked)) = stack.pop() {
+        let mut fail = |reason: String| errors.push((path.to_string_lossy().into_owned(), reason));
+        // Below a picked folder links are not followed: they may lead anywhere, even in circles.
+        let meta = if picked { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(e) => {
+                fail(format!("okunamadı: {e}"));
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !["desktop.ini", "thumbs.db"].contains(&name.to_lowercase().as_str()) {
+                            stack.push((entry.path(), format!("{rel}\\{name}"), false));
+                        }
+                    }
+                }
+                Err(e) => fail(format!("klasör okunamadı: {e}")),
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            if picked {
+                fail("normal dosya değil".into());
+            }
+            continue;
+        }
+        if elab_proto::validate::validate_relative_path(&rel).is_err() {
+            fail("adı ya da yolu gönderilemez".into());
+        } else if !seen.insert(rel.to_lowercase()) {
+            fail("aynı adlı mükerrer dosya atlandı".into());
+        } else if files.len() >= MAX_SEND_FILES {
+            fail(format!("tek seferde en fazla {MAX_SEND_FILES} dosya gönderilebilir"));
+            break;
+        } else if meta.len() > MAX_SEND_FILE_BYTES {
+            fail("dosya 64 MB sınırını aşıyor".into());
+        } else if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
+            fail("toplam 200 MB gönderim sınırı aşıldı".into());
+        } else {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    files.push((rel, bytes));
+                }
+                Err(e) => fail(format!("okunamadı: {e}")),
+            }
+        }
+    }
+    (files, errors)
+}
+
+/// Sends files and folders to PCs for the file window. The result per PC is in
+/// `LiveSessions::send_job`; returned are the local files that could not be sent.
 pub async fn send_files_from_ui(
     st: &SharedHub,
     to: String,
     paths: Vec<String>,
-    selector: &TargetSelector,
-) -> Result<(usize, usize, Vec<String>), String> {
-    elab_proto::validate::validate_collect_source(&to)
-        .map_err(|e| format!("geçersiz hedef klasör: {e}"))?;
+    policy: OverwritePolicy,
+    targets: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let targets = targets.into_iter().map(|id| (id, None)).collect();
+    start_send(st, to, paths, policy, targets).await
+}
+
+/// Sends again, only to the PCs that failed and only the files each of them misses.
+pub async fn retry_failed_send(st: &SharedHub) -> Result<Vec<String>, String> {
+    let (to, paths, policy, targets) = {
+        let s = st.sessions.lock().await;
+        let job = s.send_job.as_ref().ok_or("yeniden gönderilecek bir iş yok")?;
+        let targets: Vec<_> = job.failed_pcs().into_iter().map(|(id, missing)| (id, Some(missing))).collect();
+        (job.to.clone(), job.paths.clone(), job.policy, targets)
+    };
+    start_send(st, to, paths, policy, targets).await
+}
+
+async fn start_send(
+    st: &SharedHub,
+    to: String,
+    paths: Vec<String>,
+    policy: OverwritePolicy,
+    targets: Vec<(String, Option<HashSet<String>>)>,
+) -> Result<Vec<String>, String> {
+    elab_proto::validate::validate_collect_source(&to).map_err(|e| format!("geçersiz hedef klasör: {e}"))?;
     if paths.is_empty() {
         return Err("gönderilecek en az bir dosya seçin".into());
     }
-    if paths.len() > MAX_SEND_FILES {
-        return Err("tek seferde en fazla 500 dosya gönderilebilir".into());
+    if targets.is_empty() {
+        return Err("hedef bilgisayar seçin".into());
     }
-    let targets = {
-        let hub = st.hub.lock().await;
-        hub.resolve_targets(selector).map_err(|e| e.to_string())?
-    };
+    const BUSY: &str = "önceki gönderim sürüyor; bitmesini bekleyin";
+    if st.sessions.lock().await.send_job.as_ref().is_some_and(|j| j.is_active()) {
+        return Err(BUSY.into());
+    }
     let paths_for_io = paths.clone();
-    let (payload_files, mut errors) = tokio::task::spawn_blocking(move || {
-        let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut errors: Vec<String> = Vec::new();
-        let mut total_bytes: u64 = 0;
-
-        for p in &paths_for_io {
-            let path = std::path::Path::new(p);
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                errors.push(format!("{p}: geçersiz dosya adı"));
-                continue;
-            };
-            if !seen_names.insert(name.to_ascii_lowercase()) {
-                errors.push(format!("{name}: aynı adlı mükerrer dosya atlandı"));
-                continue;
-            }
-            let meta = match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => {
-                    errors.push(format!("{name}: normal dosya değil"));
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(format!("{name}: okunamadı ({e})"));
-                    continue;
-                }
-            };
-            if meta.len() > MAX_SEND_FILE_BYTES {
-                errors.push(format!("{name}: 64 MB sınırını aşıyor"));
-                continue;
-            }
-            if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-                errors.push(format!("{name}: toplam 200 MB sınırı aşıldı"));
-                continue;
-            }
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    payload_files.push((name.to_owned(), bytes));
-                }
-                Err(e) => errors.push(format!("{name}: okunamadı ({e})")),
-            }
-        }
-        (payload_files, errors)
-    })
-    .await
-    .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
-
-    if payload_files.is_empty() {
-        let detail = if errors.is_empty() {
-            "hiçbir dosya okunamadı".to_owned()
-        } else {
-            errors.join("; ")
-        };
-        return Err(detail);
+    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+        .await
+        .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
+    let errors: Vec<String> = errors
+        .into_iter()
+        .map(|(path, reason)| {
+            let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned());
+            format!("{}: {reason}", name.unwrap_or(path))
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(if errors.is_empty() { "gönderilecek dosya yok (klasör boş)".into() } else { errors.join("; ") });
     }
 
-    let sent_count = payload_files.len();
+    // PCs that miss the same files are served together.
+    let mut groups: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
     let job_id = Uuid::new_v4().to_string();
+    let mut job = crate::files::SendJob::new(job_id.clone(), to.clone(), paths, policy);
+    for (id, missing) in targets {
+        let wanted: Vec<usize> = (0..files.len())
+            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].0)))
+            .collect();
+        if wanted.is_empty() {
+            return Err(format!("{id} için eksik dosyalar artık bu bilgisayarda yok"));
+        }
+        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].0.clone(), files[i].1.len() as u64)).collect();
+        job.add_pc(&id, &sizes);
+        match groups.iter_mut().find(|(w, _)| *w == wanted) {
+            Some((_, pcs)) => pcs.push(id),
+            None => groups.push((wanted, vec![id])),
+        }
+    }
     {
         let mut hub = st.hub.lock().await;
-        hub.audit.record(
-            "app",
-            "files.send",
-            targets.clone(),
-            format!("{to} ({sent_count}/{} dosya)", paths.len()),
-        );
-        st.persist(&hub);
-    }
-    let sent =
-        crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &to, payload_files).await;
-    if sent.outdated > 0 {
-        errors.push(format!("{} {OUTDATED_CLIENT_MSG}", sent.outdated));
-    }
-    if sent.dispatched == 0 {
-        // Never report "0 PC'ye gönderildi" as a success (AGENTS §4.6).
-        if errors.is_empty() {
-            errors.push("seçili bilgisayarlardan hiçbirine ulaşılamadı".into());
+        let mut s = st.sessions.lock().await;
+        if s.send_job.as_ref().is_some_and(|j| j.is_active()) {
+            return Err(BUSY.into());
         }
-        return Err(errors.join("; "));
+        hub.audit.record("app", "files.send", job.pcs.keys().cloned().collect(), format!("{to} ({} dosya)", files.len()));
+        st.persist(&hub);
+        s.send_job = Some(job);
     }
-    Ok((sent_count, sent.dispatched, errors))
+    let last = groups.len() - 1;
+    let mut files = files;
+    for (n, (wanted, pcs)) in groups.into_iter().enumerate() {
+        let part = if n == last && wanted.len() == files.len() {
+            std::mem::take(&mut files)
+        } else {
+            wanted.iter().map(|&i| files[i].clone()).collect()
+        };
+        let _ = crate::transport::send_files_to_targets(&st.sessions, &pcs, &job_id, &to, policy, part).await;
+    }
+    Ok(errors)
+}
+
+/// Takes the picked files and folders of one PC straight into `out_dir` (file window).
+pub async fn fetch_from_pc(
+    st: &SharedHub,
+    host_id: String,
+    source_dir: String,
+    names: Vec<String>,
+    out_dir: String,
+) -> Result<(), String> {
+    ensure_not_system_folder(&out_dir).map_err(|e| format!("geçersiz kayıt klasörü: {e}"))?;
+    elab_proto::validate::validate_collect_source(&source_dir).map_err(|e| format!("geçersiz kaynak klasör: {e}"))?;
+    if names.is_empty() || names.iter().any(|n| elab_proto::validate::validate_file_name(n).is_err()) {
+        return Err("alınacak dosyaları seçin".into());
+    }
+    let job_id = Uuid::new_v4().to_string();
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: source_dir.clone(),
+        pattern: "*.*".into(),
+        naming: CollectNaming::ByPc,
+        save_warning_s: 0,
+        lock_after: false,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
+        names,
+    };
+    if header_too_long(&header) {
+        return Err("bu kadar çok öğe tek tek seçilemez; klasörü seçin".into());
+    }
+    {
+        let mut hub = st.hub.lock().await;
+        let mut s = st.sessions.lock().await;
+        ensure_can_collect(&s)?;
+        crate::browse::browsable(&s, &host_id)?;
+        hub.active_collect = Some(ActiveCollectJob::queued(job_id.clone()).restrict_to(&header.names));
+        let detail = format!("{source_dir} ({}) -> {out_dir}", header.names.join(", "));
+        hub.audit.record("app", "files.fetch", vec![host_id.clone()], elab_proto::sanitize_display_text(&detail, 400));
+        st.persist(&hub);
+        s.begin_collect_job_with_naming(job_id, Some(out_dir.into()), CollectNaming::ByPc);
+        s.collect_direct = true;
+    }
+    start_collect_queue(st, header, &[host_id]).await;
+    Ok(())
+}
+
+fn header_too_long(header: &FxGetHeader) -> bool {
+    serde_json::to_string(header).map_or(true, |j| j.len() > elab_proto::MAX_HEADER_BYTES)
+}
+
+fn ensure_can_collect(s: &LiveSessions) -> Result<(), String> {
+    if s.collect_progress.is_active() {
+        return Err("önceki toplama sürüyor; bitmesini bekleyin".into());
+    }
+    Ok(())
 }
 
 /// UI-facing file collection helper sharing the exact same validation, atomic `hub -> sessions`
@@ -1590,6 +1691,8 @@ pub async fn collect_files_from_ui(
 
     let (job_id, targets, run_folder) = {
         let mut hub = st.hub.lock().await;
+        let mut s = st.sessions.lock().await;
+        ensure_can_collect(&s)?;
         let targets = hub.resolve_targets(selector).map_err(|e| e.to_string())?;
         let job_id = Uuid::new_v4().to_string();
         hub.active_collect = Some(ActiveCollectJob::queued(job_id.clone()));
@@ -1600,7 +1703,6 @@ pub async fn collect_files_from_ui(
             format!("{from} -> {out_dir_str}"),
         );
         st.persist(&hub);
-        let mut s = st.sessions.lock().await;
         s.begin_collect_job_with_naming(job_id.clone(), Some(out_dir_path), naming);
         let run_folder = s.collect_folder_name.clone().unwrap_or_else(|| job_id.clone());
         (job_id, targets, run_folder)
@@ -1617,6 +1719,7 @@ pub async fn collect_files_from_ui(
         max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
         max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
         allow_executables: false,
+        names: Vec::new(),
     };
     let dispatched = start_collect_queue(st, header, &targets).await;
     let full_out = std::path::Path::new(&out_dir_str)
@@ -1669,6 +1772,9 @@ fn clear_live_sessions_after_restore(s: &mut LiveSessions) {
     s.collect_dir = None;
     s.collect_job_id = None;
     s.collect_saved.clear();
+    s.collect_progress = Default::default();
+    s.send_job = None;
+    s.fx_waiters.clear();
     s.client_update = None;
     s.broadcast = None;
     s.remote.clear_sessions();

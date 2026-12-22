@@ -1501,22 +1501,27 @@ fn create_dir_all_checked(dir: &Path) -> Result<(), String> {
 /// Validates and writes a received file atomically. `create_dir_all_checked` refuses links on the
 /// way; `win::safe_fs` then proves on the opened temp file, before one byte is written, that it
 /// really lies under `target_dir` even if a folder was swapped in the meantime.
-pub fn write_received_file(target_dir: &str, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+pub fn write_received_file(
+    target_dir: &str,
+    rel_path: &str,
+    bytes: &[u8],
+    policy: elab_proto::messages::OverwritePolicy,
+) -> Result<crate::files::WriteOutcome, String> {
     ensure_not_system_folder(target_dir).map_err(|e| e.to_string())?;
     elab_proto::validate::validate_relative_path(rel_path).map_err(|e| e.to_string())?;
     // `components()` normalizes repeated and trailing separators for the comparison below.
     let root: std::path::PathBuf = Path::new(target_dir).components().collect();
     let dest = root.join(rel_path);
     let parent = dest.parent().ok_or_else(|| "hedef klasör yok".to_string())?;
-    let file_name = dest.file_name().ok_or_else(|| "hedef dosya adı yok".to_string())?;
+    let file_name = dest.file_name().and_then(|n| n.to_str()).ok_or_else(|| "hedef dosya adı yok".to_string())?;
     create_dir_all_checked(parent)?;
     #[cfg(windows)]
     {
-        crate::win::safe_fs::write_under_root(parent, file_name, &root, bytes)
+        crate::win::safe_fs::write_under_root(parent, file_name, &root, bytes, policy)
     }
     #[cfg(not(windows))]
     {
-        let _ = (file_name, bytes);
+        let _ = (file_name, bytes, policy);
         Err("yalnız Windows'ta desteklenir".into())
     }
 }

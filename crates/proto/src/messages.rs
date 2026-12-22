@@ -54,6 +54,10 @@ pub struct HelloMsg {
     /// misread signed packets, so they are not invited to a broadcast.
     #[serde(default)]
     pub signed_stream: bool,
+    /// The client answers `FxList`/`FxOp`, honours `FxPutHeader::overwrite` and
+    /// `FxGetHeader::names`. Older clients ignore all of them (and always overwrite).
+    #[serde(default)]
+    pub file_browser: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -260,6 +264,59 @@ pub struct FxGetHeader {
     pub max_bytes: u64,
     pub max_files: u32,
     pub allow_executables: bool,
+    /// Only these entries of `source_dir` (files, or folders with everything in them); empty =
+    /// the whole folder. Sent only to clients with `HelloMsg::file_browser`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+/// End of the `Result` text of a file that was left alone because its name was taken.
+pub const FX_PUT_SKIPPED: &str = ": atlandı, aynı adlı dosya var";
+/// Most entries of one folder sent in a single `FxListing`.
+pub const MAX_LISTING_ENTRIES: usize = 2000;
+
+/// Asks for the content of one folder on the student PC; an empty path asks for the shortcuts
+/// (`Masaüstü`, …) and drives.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FxListHeader {
+    pub request_id: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FxEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Unix seconds, 0 = unknown.
+    pub modified: i64,
+}
+
+/// Answer to `FxList`, and (without entries) to `FxOp`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FxListingHeader {
+    pub request_id: String,
+    pub ok: bool,
+    pub error: String,
+    /// Real path of the folder (shortcuts resolved).
+    pub path: String,
+    pub entries: Vec<FxEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FxOp {
+    NewFolder { parent: String, name: String },
+    Rename { path: String, new_name: String },
+    Delete { path: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FxOpHeader {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub op: FxOp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -288,6 +345,13 @@ impl ListHeader for FxManifestHeader {
     type Item = FxFileMeta;
     fn list_mut(&mut self) -> Option<&mut Vec<FxFileMeta>> {
         Some(&mut self.files)
+    }
+}
+
+impl ListHeader for FxListingHeader {
+    type Item = FxEntry;
+    fn list_mut(&mut self) -> Option<&mut Vec<FxEntry>> {
+        Some(&mut self.entries)
     }
 }
 
@@ -363,6 +427,19 @@ mod list_header_tests {
         let (h, p) = encode_list_header(big.clone()).unwrap();
         assert!(h.len() <= MAX_HEADER_BYTES && !p.is_empty());
         assert_eq!(decode_list_header::<FxManifestHeader>(&h, &p).unwrap(), big);
+    }
+
+    #[test]
+    fn older_peers_omit_the_file_browser_fields() {
+        let get = r#"{"job_id":"j","source_dir":"Masaüstü","pattern":"*.*","naming":"by_pc","save_warning_s":0,
+            "lock_after":false,"delete_after_verify":false,"max_bytes":1,"max_files":1,"allow_executables":false}"#;
+        let get: FxGetHeader = serde_json::from_str(get).unwrap();
+        assert!(get.names.is_empty());
+        assert!(!serde_json::to_string(&get).unwrap().contains("names"));
+
+        let op = FxOpHeader { request_id: "r".into(), op: FxOp::Delete { path: r"D:\a".into() } };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<FxOpHeader>(&json).unwrap(), op);
     }
 
     #[test]

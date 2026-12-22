@@ -57,22 +57,6 @@ pub enum FilterKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileSubTab {
-    Send,
-    Collect,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CollectStatusSummary {
-    pub job_id: String,
-    pub out_dir: String,
-    pub saved_count: usize,
-    pub failed_count: usize,
-    pub total_bytes: u64,
-    pub recent_items: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcStatus {
     Online,
     Locked,
@@ -257,17 +241,7 @@ pub struct AppState {
     pub monitor_layout: MonitorLayout,
     pub grid_cols: usize,
     pub filter: FilterKind,
-    pub file_tab: FileSubTab,
-    pub send_file_paths: Vec<String>,
-    pub send_path_edit: rune::TextEdit,
-    pub send_target_dir_edit: rune::TextEdit,
-    pub collect_source_dir_edit: rune::TextEdit,
-    pub collect_pattern_edit: rune::TextEdit,
-    pub collect_out_dir_edit: rune::TextEdit,
-    pub collect_by_student_folder: bool,
-    pub collect_save_warning: bool,
-    pub collect_lock_after: bool,
-    pub collect_status: Option<CollectStatusSummary>,
+    pub files: crate::file_manager::FileManager,
     pub pcs: Vec<PcEntry>,
     /// Teacher's choice per PC for its extra internal volumes (`true` = frozen).
     pub freeze_volume_choices: BTreeMap<String, BTreeMap<String, bool>>,
@@ -332,17 +306,7 @@ impl AppState {
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
-            file_tab: FileSubTab::Send,
-            send_file_paths: Vec::new(),
-            send_path_edit: rune::TextEdit::default(),
-            send_target_dir_edit: rune::TextEdit::new(r"Masaüstü\Sınav"),
-            collect_source_dir_edit: rune::TextEdit::new(r"Masaüstü\Sınav"),
-            collect_pattern_edit: rune::TextEdit::new("*.*"),
-            collect_out_dir_edit: rune::TextEdit::default(),
-            collect_by_student_folder: true,
-            collect_save_warning: false,
-            collect_lock_after: false,
-            collect_status: None,
+            files: Default::default(),
             pcs: Vec::new(),
             freeze_volume_choices: BTreeMap::new(),
             selected_id: String::new(),
@@ -476,17 +440,7 @@ impl AppState {
             monitor_layout: MonitorLayout::Grid,
             grid_cols: 5,
             filter: FilterKind::Online,
-            file_tab: FileSubTab::Send,
-            send_file_paths: Vec::new(),
-            send_path_edit: rune::TextEdit::default(),
-            send_target_dir_edit: rune::TextEdit::new(r"Masaüstü\Sınav"),
-            collect_source_dir_edit: rune::TextEdit::new(r"Masaüstü\Sınav"),
-            collect_pattern_edit: rune::TextEdit::new("*.*"),
-            collect_out_dir_edit: rune::TextEdit::default(),
-            collect_by_student_folder: true,
-            collect_save_warning: false,
-            collect_lock_after: false,
-            collect_status: None,
+            files: Default::default(),
             pcs,
             freeze_volume_choices: BTreeMap::new(),
             selected_id: "PC-04".into(),
@@ -564,18 +518,18 @@ impl AppState {
     }
 
     pub fn toggle_files_modal(&mut self) {
-        self.files_modal_open = !self.files_modal_open;
         if self.files_modal_open {
-            self.settings_open = false;
-            self.marquee = None;
+            self.files_modal_open = false;
+        } else {
+            self.open_files_modal();
         }
     }
 
-    pub fn open_files_tab(&mut self, tab: FileSubTab) {
-        self.file_tab = tab;
+    pub fn open_files_modal(&mut self) {
         self.files_modal_open = true;
         self.settings_open = false;
         self.marquee = None;
+        self.files_opened();
     }
 
     pub fn open_message_modal(&mut self) {
@@ -1063,152 +1017,6 @@ impl AppState {
         }
         self.audit.record("app", "folder_clear", vec![host_id.clone()], "ok");
         self.status_banner = Some(format!("{host_id}: O: Ödevlerim klasörü temizleme komutu gönderildi."));
-    }
-
-    pub fn pick_send_files(&mut self) {
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::PickSendFiles);
-        } else {
-            self.status_banner = Some("Önizleme kipinde yerel dosya seçici açılmaz.".into());
-        }
-    }
-
-    pub fn add_send_file_from_input(&mut self) {
-        let raw = std::mem::take(&mut self.send_path_edit.text);
-        self.send_path_edit.anchor = 0;
-        self.send_path_edit.focus = 0;
-        let mut added = 0usize;
-        for part in raw.split([';', '\n', '\r']) {
-            let p = part.trim().trim_matches('"');
-            if !p.is_empty() && !self.send_file_paths.iter().any(|x| x.eq_ignore_ascii_case(p)) {
-                self.send_file_paths.push(p.to_owned());
-                added += 1;
-            }
-        }
-        if added == 0 && !raw.trim().is_empty() {
-            self.status_banner = Some("Dosya yolu zaten listede.".into());
-        }
-    }
-
-    pub fn remove_send_file(&mut self, idx: usize) {
-        if idx < self.send_file_paths.len() {
-            self.send_file_paths.remove(idx);
-        }
-    }
-
-    pub fn clear_send_files(&mut self) {
-        self.send_file_paths.clear();
-    }
-
-    pub fn set_send_target_dir(&mut self, dir: &str) {
-        self.send_target_dir_edit.text = dir.to_owned();
-        self.send_target_dir_edit.anchor = 0;
-        self.send_target_dir_edit.focus = 0;
-    }
-
-    pub fn set_collect_source_dir(&mut self, dir: &str) {
-        self.collect_source_dir_edit.text = dir.to_owned();
-        self.collect_source_dir_edit.anchor = 0;
-        self.collect_source_dir_edit.focus = 0;
-    }
-
-    pub fn set_collect_pattern(&mut self, pat: &str) {
-        self.collect_pattern_edit.text = pat.to_owned();
-        self.collect_pattern_edit.anchor = 0;
-        self.collect_pattern_edit.focus = 0;
-    }
-
-    pub fn send_files(&mut self, all_online: bool) {
-        // Also absorb any path currently typed into the input box.
-        if !self.send_path_edit.text.trim().is_empty() {
-            self.add_send_file_from_input();
-        }
-        if self.send_file_paths.is_empty() {
-            self.status_banner = Some("Göndermek için önce en az bir dosya seçin veya ekleyin.".into());
-            return;
-        }
-        let to = self.send_target_dir_edit.text.trim().to_owned();
-        if to.is_empty() {
-            self.status_banner = Some("Öğrenci bilgisayarındaki hedef klasörü belirtin (ör. Masaüstü\\Sınav).".into());
-            return;
-        }
-        let targets: Vec<String> = if all_online {
-            self.pcs
-                .iter()
-                .filter(|p| p.status != PcStatus::Offline)
-                .map(|p| p.id.clone())
-                .collect()
-        } else {
-            let sel = self.target_ids();
-            self.pcs
-                .iter()
-                .filter(|p| sel.contains(&p.id) && p.status != PcStatus::Offline)
-                .map(|p| p.id.clone())
-                .collect()
-        };
-        if targets.is_empty() {
-            self.status_banner = Some("Dosya gönderilecek çevrimiçi PC bulunamadı.".into());
-            return;
-        }
-        let count = self.send_file_paths.len();
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::SendFiles {
-                to: to.clone(),
-                paths: self.send_file_paths.clone(),
-                target_host_ids: targets.clone(),
-            });
-            self.status_banner = Some(format!("{count} dosya {} PC'ye ({to}) gönderiliyor...", targets.len()));
-        } else {
-            self.status_banner = Some(format!("Önizleme: {count} dosya {} PC'ye ({to}) gönderildi.", targets.len()));
-        }
-    }
-
-    pub fn collect_files(&mut self, all_online: bool) {
-        let from = self.collect_source_dir_edit.text.trim().to_owned();
-        if from.is_empty() {
-            self.status_banner = Some("Toplanacak öğrenci klasörünü belirtin (ör. Masaüstü\\Sınav).".into());
-            return;
-        }
-        let pattern = {
-            let p = self.collect_pattern_edit.text.trim();
-            if p.is_empty() { "*.*".to_owned() } else { p.to_owned() }
-        };
-        let out_dir = {
-            let d = self.collect_out_dir_edit.text.trim();
-            if d.is_empty() { None } else { Some(d.to_owned()) }
-        };
-        let targets: Vec<String> = if all_online {
-            self.pcs
-                .iter()
-                .filter(|p| p.status != PcStatus::Offline)
-                .map(|p| p.id.clone())
-                .collect()
-        } else {
-            let sel = self.target_ids();
-            self.pcs
-                .iter()
-                .filter(|p| sel.contains(&p.id) && p.status != PcStatus::Offline)
-                .map(|p| p.id.clone())
-                .collect()
-        };
-        if targets.is_empty() {
-            self.status_banner = Some("Dosya toplanacak çevrimiçi PC bulunamadı.".into());
-            return;
-        }
-        if let Some(b) = &self.bridge {
-            b.send(UiCommand::CollectFiles {
-                from: from.clone(),
-                pattern,
-                out_dir,
-                by_student_folder: self.collect_by_student_folder,
-                save_warning: self.collect_save_warning,
-                lock_after: self.collect_lock_after,
-                target_host_ids: targets.clone(),
-            });
-            self.status_banner = Some(format!("{} PC'den ({from}) dosya toplama başlatıldı...", targets.len()));
-        } else {
-            self.status_banner = Some(format!("Önizleme: {} PC'den ({from}) toplama başlatıldı.", targets.len()));
-        }
     }
 
     pub fn issue_uninstall_code_selected(&mut self) {

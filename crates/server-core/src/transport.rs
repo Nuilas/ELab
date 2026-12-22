@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use elab_pki::tls::{build_server_tls_config, cert_channel_binding_sha256};
 use elab_pki::{LabCa, SpakeSide};
 use elab_proto::messages::{
     ClientAction, CollectNaming, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply,
-    FgAppMsg, FreezeStateEvent, FxFileMeta, FxManifestHeader, FxPutHeader, HelloMsg,
+    FgAppMsg, FreezeStateEvent, FxFileMeta, FxListingHeader, FxManifestHeader, FxPutHeader, HelloMsg,
     OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg, decode_list_header,
     encode_list_header,
 };
@@ -131,6 +132,16 @@ pub struct LiveSessions {
     pub collect_naming: Option<CollectNaming>,
     pub collect_job_id: Option<String>,
     pub collect_saved: Vec<CollectedFileRecord>,
+    /// Files go straight into `collect_dir` under free names: no run folder, no CSV
+    /// (picked in the file window of one PC).
+    pub collect_direct: bool,
+    pub collect_progress: crate::files::CollectProgress,
+    /// File distribution started in the teacher UI (kept after it ends for its result list).
+    pub send_job: Option<crate::files::SendJob>,
+    /// Open `FxList`/`FxOp` requests: `request_id -> (PC, waiter)`.
+    pub fx_waiters: HashMap<String, (String, tokio::sync::oneshot::Sender<FxListingHeader>)>,
+    /// When looking around on a PC was last audited.
+    pub browse_audited: HashMap<String, std::time::Instant>,
     /// Open client update job (runtime only; the package is not persisted).
     pub client_update: Option<crate::update_job::ClientUpdateJob>,
     /// Signed client package bundled with this ELab version; older PCs get it on connect.
@@ -168,6 +179,8 @@ impl LiveSessions {
         self.collected_files.clear();
         self.collect_total_bytes = 0;
         self.collect_saved.clear();
+        self.collect_direct = false;
+        self.collect_progress = Default::default();
         self.collect_job_id = Some(job_id);
         self.collect_dir = collect_dir;
         self.collect_folder_name = Some(chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
@@ -176,6 +189,7 @@ impl LiveSessions {
 
     /// Shows the teacher that a PC of the active collect job was not collected.
     pub fn push_collect_failure(&mut self, host_id: &str, reason: &str) {
+        self.collect_progress.set(host_id, crate::files::TransferPhase::Failed, reason);
         if self.collect_saved.len() < MAX_COLLECT_SAVED_RECORDS {
             self.collect_saved.push(CollectedFileRecord {
                 host_id: host_id.to_owned(),
@@ -186,6 +200,16 @@ impl LiveSessions {
                 motw_warning: None,
             });
         }
+    }
+
+    /// The connection of this PC is gone: nothing it was doing will be answered.
+    fn fail_file_work(&mut self, host_id: &str) {
+        const LOST: &str = "bağlantı koptu";
+        if let Some(job) = &mut self.send_job {
+            job.stop_pc(host_id, LOST);
+        }
+        self.collect_progress.stop_pc(host_id, LOST);
+        self.fx_waiters.retain(|_, (pc, _)| pc != host_id);
     }
 
     /// Consumes the tracked short action name for `(host_id, request_id)` on the active session.
@@ -254,6 +278,8 @@ pub struct ClientTx {
     pub list_payload: bool,
     /// `Hello.signed_stream`: the client can check broadcast packets and may be sent `ShowStart`.
     pub signed_stream: bool,
+    /// `Hello.file_browser`: the client answers `FxList`/`FxOp` and honours the overwrite policy.
+    pub file_browser: bool,
     /// Bounded `request_id -> (short action name, expected results)` ring for this session
     /// (dropped on disconnect). A file job answers once per file under one id.
     pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
@@ -590,6 +616,7 @@ impl ClientTx {
             peer_ip,
             list_payload: false,
             signed_stream: false,
+            file_browser: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
@@ -1001,6 +1028,20 @@ fn collect_dest_path(
     }
 }
 
+/// `path`, or the first free `name (2).ext` next to it.
+fn free_path(path: &std::path::Path) -> std::path::PathBuf {
+    let taken = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+    if !taken(path) {
+        return path.to_owned();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|p| !taken(p))
+        .unwrap_or_else(|| path.to_owned())
+}
+
 /// Appends one CSV-injection-safe row to `<run_dir>/_liste.csv` (creating it with UTF-8 BOM on first row).
 fn append_collect_csv_row(
     run_dir: &std::path::Path,
@@ -1039,6 +1080,7 @@ pub async fn send_files_to_targets(
     targets: &[String],
     job_id: &str,
     target_dir: &str,
+    policy: OverwritePolicy,
     files: Vec<(String, Vec<u8>)>,
 ) -> FilesDispatch {
     let job_id_owned = job_id.to_owned();
@@ -1063,63 +1105,69 @@ pub async fn send_files_to_targets(
     let Ok((header_json, payload)) = encode_list_header(FxPutHeader {
         job_id: job_id.to_owned(),
         target_dir: target_dir.to_owned(),
-        overwrite: OverwritePolicy::Overwrite,
+        overwrite: policy,
         files: metas,
     }) else {
+        if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
+            for id in targets {
+                job.stop_pc(id, "dosya listesi gönderilemeyecek kadar uzun");
+            }
+        }
         return FilesDispatch::default();
     };
     let needs_list_payload = !payload.is_empty();
     let put_frame = Frame { kind: FrameKind::FxPut, header_json, payload };
 
-    let mut senders: Vec<ClientTx> = {
-        let s = sessions.lock().await;
-        targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+    // Older clients always overwrite, so any other choice would be silently ignored there.
+    let supported = |tx: &ClientTx| {
+        (tx.list_payload || !needs_list_payload) && (tx.file_browser || policy == OverwritePolicy::Overwrite)
     };
-    let online = senders.len();
-    senders.retain(|tx| tx.list_payload || !needs_list_payload);
-    let outdated = online - senders.len();
+    let mut senders: Vec<(String, ClientTx, Arc<AtomicU64>)> = Vec::new();
+    let mut outdated = 0usize;
+    {
+        let mut guard = sessions.lock().await;
+        let s = &mut *guard;
+        let mut job = s.send_job.as_mut().filter(|j| j.job_id == job_id);
+        for id in targets {
+            let refused = match s.senders.get(id) {
+                None => "çevrimdışı",
+                Some(tx) if !supported(tx) => {
+                    outdated += 1;
+                    "istemci sürümü eski; önce güncelleyin"
+                }
+                Some(tx) => {
+                    let queued = job.as_ref().and_then(|j| j.pcs.get(id)).map(|pc| pc.queued.clone());
+                    senders.push((id.clone(), tx.clone(), queued.unwrap_or_default()));
+                    continue;
+                }
+            };
+            if let Some(job) = job.as_mut() {
+                job.stop_pc(id, refused);
+            }
+        }
+    }
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let shared_files = Arc::new(prepared_files);
     let shared_put = Arc::new(put_frame);
     let mut handles = Vec::with_capacity(senders.len());
-    for tx in senders {
+    for (pc_id, tx, queued) in senders {
         tx.record_pending_action(job_id.to_owned(), "fx_put", shared_files.len());
         let permit = sem.clone().acquire_owned().await.ok();
         let files_ref = shared_files.clone();
         let put_ref = shared_put.clone();
+        let job_id = job_id.to_owned();
+        let sessions = sessions.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let chunk_timeout = Duration::from_secs(15);
-            if !matches!(
-                tokio::time::timeout(chunk_timeout, tx.bulk.send((*put_ref).clone())).await,
-                Ok(Ok(()))
-            ) {
-                return false;
-            }
-            for (hdr_json, bytes) in files_ref.iter() {
-                if bytes.is_empty() {
-                    let f = Frame {
-                        kind: FrameKind::FxData,
-                        header_json: hdr_json.clone(),
-                        payload: Vec::new(),
-                    };
-                    if !matches!(tokio::time::timeout(chunk_timeout, tx.bulk.send(f)).await, Ok(Ok(()))) {
-                        return false;
-                    }
+            let done = upload_to_pc(&tx, &put_ref, &files_ref, &queued).await;
+            if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
+                if done {
+                    job.uploaded(&pc_id);
                 } else {
-                    for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
-                        let f = Frame {
-                            kind: FrameKind::FxData,
-                            header_json: hdr_json.clone(),
-                            payload: chunk.to_vec(),
-                        };
-                        if !matches!(tokio::time::timeout(chunk_timeout, tx.bulk.send(f)).await, Ok(Ok(()))) {
-                            return false;
-                        }
-                    }
+                    job.stop_pc(&pc_id, "gönderim yarıda kaldı (bağlantı yavaş ya da koptu)");
                 }
             }
-            true
+            done
         }));
     }
     let mut dispatched = 0usize;
@@ -1129,6 +1177,32 @@ pub async fn send_files_to_targets(
         }
     }
     FilesDispatch { dispatched, outdated }
+}
+
+/// Queues the manifest and all file chunks for one PC; `false` when its connection stalls.
+async fn upload_to_pc(tx: &ClientTx, put: &Frame, files: &[(String, Vec<u8>)], queued: &AtomicU64) -> bool {
+    const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+    let send = |f: Frame| async move { matches!(tokio::time::timeout(CHUNK_TIMEOUT, tx.bulk.send(f)).await, Ok(Ok(()))) };
+    if !send(put.clone()).await {
+        return false;
+    }
+    for (header_json, bytes) in files {
+        let data = |payload: &[u8]| Frame {
+            kind: FrameKind::FxData,
+            header_json: header_json.clone(),
+            payload: payload.to_vec(),
+        };
+        if bytes.is_empty() && !send(data(&[])).await {
+            return false;
+        }
+        for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
+            if !send(data(chunk)).await {
+                return false;
+            }
+            queued.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+    }
+    true
 }
 
 /// Handles a single TLS 1.3 connection (works on both live `TcpStream` and in-memory `DuplexStream`).
@@ -1466,10 +1540,12 @@ where
         let mut tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
         tx.list_payload = hello.list_payload;
         tx.signed_stream = hello.signed_stream;
+        tx.file_browser = hello.file_browser;
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
             let _ = prev.shutdown.send(true);
+            s.fail_file_work(&host_id);
         }
         // Keep active broadcast's unicast peer list in sync when students connect/reconnect.
         if let Some(active) = s.broadcast.as_ref()
@@ -1680,6 +1756,17 @@ where
                             .as_mut()
                             .is_some_and(|j| j.on_result(&host_id, &r.request_id, r.ok, &clean_msg, now));
                         let action = s.take_pending_action(&host_id, &r.request_id);
+                        match action {
+                            Some("fx_put") => {
+                                if let Some(job) = s.send_job.as_mut().filter(|j| j.job_id == r.request_id) {
+                                    job.on_result(&host_id, r.ok, &r.message);
+                                }
+                            }
+                            Some("fx_get") if s.collect_job_id.as_deref() == Some(r.request_id.as_str()) => {
+                                s.collect_progress.finish(&host_id, r.ok, &clean_msg);
+                            }
+                            _ => {}
+                        }
                         (matched, action)
                     };
                     if matched_update {
@@ -1811,6 +1898,17 @@ where
                     }
                 }
             }
+            FrameKind::FxListing => {
+                if let Ok(listing) = decode_list_header::<FxListingHeader>(&frame.header_json, &frame.payload) {
+                    let mut s = sessions.lock().await;
+                    // Only the PC that was asked may answer.
+                    if s.fx_waiters.get(&listing.request_id).is_some_and(|(pc, _)| pc == &host_id)
+                        && let Some((_, waiter)) = s.fx_waiters.remove(&listing.request_id)
+                    {
+                        let _ = waiter.send(listing);
+                    }
+                }
+            }
             FrameKind::FxManifest => {
                 let Ok(manifest) = decode_list_header::<FxManifestHeader>(&frame.header_json, &frame.payload) else {
                     let mut h = hub.lock().await;
@@ -1886,19 +1984,24 @@ where
                         let mut h = hub.lock().await;
                         let path = sanitize_display_text(rel_path, 200);
                         audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.hash_mismatch", &host_id, &path);
+                        let mut s = sessions.lock().await;
+                        if s.collect_job_id.as_deref() == Some(job_id.as_str()) {
+                            s.collect_progress.note_file(&host_id, rel_path, Some("bozuk geldi"));
+                        }
                     }
                     if verified {
                         let byte_len = completed.len();
                         let mut write_err: Option<String> = None;
                         let mut motw_warn: Option<String> = None;
                         let mut disk_path: Option<String> = None;
-                        let (collect_dir, run_folder, naming) = {
+                        let (collect_dir, run_folder, naming, direct) = {
                             let s = sessions.lock().await;
                             if s.collect_job_id.as_deref() == Some(job_id.as_str()) {
                                 (
                                     s.collect_dir.clone(),
                                     s.collect_folder_name.clone().unwrap_or_else(|| job_id.clone()),
                                     s.collect_naming.unwrap_or(CollectNaming::ByPc),
+                                    s.collect_direct,
                                 )
                             } else {
                                 continue;
@@ -1911,19 +2014,24 @@ where
                             let rel_c = rel_path.to_owned();
                             let bytes_for_disk = std::mem::take(&mut completed);
                             let (dp, we, mw) = tokio::task::spawn_blocking(move || {
-                                let dest = collect_dest_path(&dir_c, &run_folder_c, naming, &host_c, &rel_c);
+                                let dest = if direct {
+                                    free_path(&dir_c.join(&rel_c))
+                                } else {
+                                    collect_dest_path(&dir_c, &run_folder_c, naming, &host_c, &rel_c)
+                                };
                                 let run_dir = dir_c.join(&run_folder_c);
+                                let csv_row = |disk_path: &str, status: &str| {
+                                    if !direct {
+                                        append_collect_csv_row(&run_dir, &host_c, &rel_c, bytes_for_disk.len(), disk_path, status);
+                                    }
+                                };
                                 match crate::store::write_atomic(&dest, &bytes_for_disk) {
                                     Ok(()) => {
                                         let dest_str = dest.to_string_lossy().into_owned();
                                         let motw = write_zone_identifier_ads(&dest_str).err().map(|e| {
                                             format!("dosya kaydedildi ancak Zone.Identifier (MOTW) yazılamadı: {e}")
                                         });
-                                        append_collect_csv_row(
-                                            &run_dir,
-                                            &host_c,
-                                            &rel_c,
-                                            bytes_for_disk.len(),
+                                        csv_row(
                                             &dest_str,
                                             if motw.is_some() { "kaydedildi (MOTW uyarısı)" } else { "kaydedildi" },
                                         );
@@ -1931,14 +2039,7 @@ where
                                     }
                                     Err(e) => {
                                         let err_s = e.to_string();
-                                        append_collect_csv_row(
-                                            &run_dir,
-                                            &host_c,
-                                            &rel_c,
-                                            bytes_for_disk.len(),
-                                            "",
-                                            &format!("hata: {err_s}"),
-                                        );
+                                        csv_row("", &format!("hata: {err_s}"));
                                         (None, Some(err_s), None)
                                     }
                                 }
@@ -1982,6 +2083,7 @@ where
                         if s.collect_job_id.as_deref() != Some(job_id.as_str()) {
                             continue;
                         }
+                        s.collect_progress.note_file(&host_id, rel_path, write_err.as_deref());
                         if s.collect_saved.len() < MAX_COLLECT_SAVED_RECORDS {
                             s.collect_saved.push(CollectedFileRecord {
                                 host_id: host_id.clone(),
@@ -2016,6 +2118,7 @@ where
         let still_current = s.senders.get(&host_id).is_some_and(|t| t.generation == generation);
         if still_current {
             s.senders.remove(&host_id);
+            s.fail_file_work(&host_id);
             if let Some(active) = s.broadcast.as_ref()
                 && let Some(sender) = active.sender.as_ref()
             {
@@ -2309,6 +2412,7 @@ mod tests {
             folder_total_mb: 1024,
             list_payload: true,
             signed_stream: true,
+            file_browser: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2393,6 +2497,7 @@ mod tests {
             folder_total_mb: 1024,
             list_payload: true,
             signed_stream: true,
+            file_browser: true,
         };
         write_frame(
             &mut cli,
@@ -2503,6 +2608,7 @@ mod tests {
             folder_total_mb: 1024,
             list_payload: true,
             signed_stream: true,
+            file_browser: true,
         };
         write_frame(
             &mut cli,
@@ -2654,6 +2760,7 @@ mod tests {
             folder_total_mb: 1024,
             list_payload: true,
             signed_stream: true,
+            file_browser: true,
         };
         write_frame(
             &mut cli,

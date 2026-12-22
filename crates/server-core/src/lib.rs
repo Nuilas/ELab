@@ -6,6 +6,7 @@
 pub mod approval;
 pub mod audit;
 pub mod broadcast;
+pub mod browse;
 pub mod files;
 pub mod hub;
 pub mod remote;

@@ -21,7 +21,9 @@ use elab_pki::tls::{
 use elab_pki::{SpakeSide, generate_client_csr, pem_cert_sha256_hex};
 use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
-    FreezeStateEvent, FxFileMeta, FxGetHeader, FxManifestHeader, FxPutHeader, HelloMsg, PingMsg,
+    FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
+    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
+    MAX_LISTING_ENTRIES, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
 use elab_proto::validate::ensure_not_system_folder;
@@ -43,6 +45,7 @@ use crate::win::ScreenDelivery;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
+use crate::files::WriteOutcome;
 use crate::os_exec;
 use crate::reconnect_backoff_secs;
 use crate::state::{ClientConfig, ClientStore, PipeCommand};
@@ -1102,6 +1105,7 @@ async fn run_session<IO>(
         folder_total_mb: mb(inv.o_total),
         list_payload: true,
         signed_stream: true,
+        file_browser: true,
     };
     if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
         return;
@@ -1215,6 +1219,8 @@ async fn run_session<IO>(
     remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stop_tick = tokio::time::interval(Duration::from_millis(250));
     stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // "Öğretmen dosyalarına erişiyor" stays visible for a while after the last request.
+    let mut browsing_until: Option<std::time::Instant> = None;
 
     loop {
         if crate::win::is_service_stopping() {
@@ -1224,6 +1230,10 @@ async fn run_session<IO>(
             _ = stop_tick.tick() => {
                 if crate::win::is_service_stopping() {
                     break;
+                }
+                if browsing_until.is_some_and(|t| t <= std::time::Instant::now()) {
+                    browsing_until = None;
+                    ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                 }
             }
             Some(f) = out_rx.recv() => {
@@ -1450,12 +1460,13 @@ async fn run_session<IO>(
                                 let tdir = target_dir.clone();
                                 let rel_owned = rel.to_owned();
                                 let job_id_owned = put.job_id.clone();
+                                let policy = put.overwrite;
                                 let written = tokio::task::spawn_blocking(move || {
                                     let actual = hex::encode(Sha256::digest(&done));
                                     if done.len() as u64 != exp_size || !actual.eq_ignore_ascii_case(&exp_sha) {
                                         return Err("içerik doğrulanamadı".to_string());
                                     }
-                                    os_exec::write_received_file(&tdir, &rel_owned, &done)
+                                    os_exec::write_received_file(&tdir, &rel_owned, &done, policy)
                                 })
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -1463,7 +1474,9 @@ async fn run_session<IO>(
                                     request_id: job_id_owned,
                                     ok: written.is_ok(),
                                     message: match written {
-                                        Ok(()) => format!("fx_put:{rel}"),
+                                        Ok(WriteOutcome::Written) => format!("fx_put:{rel}"),
+                                        Ok(WriteOutcome::Skipped) => format!("fx_put:{rel}{FX_PUT_SKIPPED}"),
+                                        Ok(WriteOutcome::Renamed(n)) => format!("fx_put:{rel}: yeni ad {n}"),
                                         Err(e) => format!("fx_put:{rel}: {e}"),
                                     },
                                 };
@@ -1498,16 +1511,38 @@ async fn run_session<IO>(
                                     request_id: req.job_id.clone(),
                                     ok: sent.is_ok(),
                                     message: match &sent {
-                                        Ok(n) => format!("fx_get: {n} dosya gönderildi"),
+                                        Ok(FxGetSummary { sent, skipped: 0 }) => format!("fx_get: {sent} dosya gönderildi"),
+                                        Ok(FxGetSummary { sent, skipped }) => {
+                                            format!("fx_get: {sent} dosya gönderildi, {skipped} alınamadı (tür, boyut, sayı sınırı ya da açık dosya)")
+                                        }
                                         Err(e) => format!("fx_get: {e}"),
                                     },
                                 };
-                                let _ = tx_c.send(frame_of(FrameKind::Result, &res)).await;
+                                // The answer to a mere save countdown carries the id of the real request and
+                                // would be taken for its result.
+                                if req.max_files > 0 {
+                                    let _ = tx_c.send(frame_of(FrameKind::Result, &res)).await;
+                                }
                                 if sent.is_ok() && req.lock_after {
                                     ui_pipe_c.send(&PipeCommand::Lock { text: Some("Dosyalar toplandı.".into()) });
                                 }
                             }));
                         }
+                    }
+                    FrameKind::FxList | FrameKind::FxOp => {
+                        fx_tasks.retain(|h| !h.is_finished());
+                        // Sent every time: the end of a broadcast clears the indicator.
+                        ui_pipe.send(&PipeCommand::SetKvkkOverlay {
+                            text: Some("Öğretmen dosyalarına erişiyor".into()),
+                        });
+                        browsing_until = Some(std::time::Instant::now() + Duration::from_secs(15));
+                        let tx_c = fx_out_tx.clone();
+                        fx_tasks.push(tokio::spawn(async move {
+                            let answer = tokio::task::spawn_blocking(move || answer_browse(&f)).await;
+                            if let Ok(Some(frame)) = answer {
+                                let _ = tx_c.send(frame).await;
+                            }
+                        }));
                     }
                     FrameKind::RemoteCtl => {
                         if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
@@ -1535,6 +1570,9 @@ async fn run_session<IO>(
         h.abort();
     }
     remote_state.on_disconnect(ui_pipe);
+    if browsing_until.is_some() {
+        ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
+    }
     if let Some(prev) = active_update.take() {
         prev.cleanup();
     }
@@ -1597,16 +1635,91 @@ fn resolve_active_profile_root() -> String {
     std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())
 }
 
-/// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
-/// dropping each file's buffer immediately after chunking so peak RAM stays 1× instead of 2×.
-/// Returns the number of files sent, or the reason shown to the teacher.
+/// Answers one `FxList` or `FxOp` of the teacher's file window.
+fn answer_browse(f: &Frame) -> Option<Frame> {
+    let (request_id, result) = if f.kind == FrameKind::FxList {
+        let req: FxListHeader = serde_json::from_str(&f.header_json).ok()?;
+        (req.request_id, list_for_teacher(&req.path))
+    } else {
+        let req: FxOpHeader = serde_json::from_str(&f.header_json).ok()?;
+        (req.request_id, change_for_teacher(&req.op).map(|()| FxListingHeader::default()))
+    };
+    let answer = match result {
+        Ok(listing) => FxListingHeader { request_id, ok: true, ..listing },
+        Err(error) => FxListingHeader { request_id, error, ..Default::default() },
+    };
+    let (header_json, payload) = encode_list_header(answer).ok()?;
+    Some(Frame { kind: FrameKind::FxListing, header_json, payload })
+}
+
 #[cfg(not(windows))]
-fn stream_fx_get_frames(_req: &FxGetHeader, _tx: &mpsc::Sender<Frame>) -> Result<usize, String> {
+fn list_for_teacher(_path: &str) -> Result<FxListingHeader, String> {
     Err("yalnız Windows'ta desteklenir".into())
 }
 
 #[cfg(windows)]
-fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<usize, String> {
+fn list_for_teacher(path: &str) -> Result<FxListingHeader, String> {
+    if path.is_empty() {
+        let drives = ('C'..='Z').map(|d| format!("{d}:\\")).filter(|d| std::path::Path::new(d).is_dir());
+        let entries = ["Masaüstü", "Belgeler", "İndirilenler"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(drives)
+            .map(|name| FxEntry { name, is_dir: true, size: 0, modified: 0 })
+            .collect();
+        return Ok(FxListingHeader { entries, ..Default::default() });
+    }
+    let resolved = crate::files::resolve_local_profile_path(&resolve_active_profile_root(), path)
+        .map_err(|e| format!("klasör reddedildi: {e}"))?;
+    let (path, entries, truncated) =
+        crate::win::safe_fs::list_directory(std::path::Path::new(&resolved), MAX_LISTING_ENTRIES)?;
+    Ok(FxListingHeader { path, entries, truncated, ..Default::default() })
+}
+
+#[cfg(not(windows))]
+fn change_for_teacher(_op: &FxOp) -> Result<(), String> {
+    Err("yalnız Windows'ta desteklenir".into())
+}
+
+#[cfg(windows)]
+fn change_for_teacher(op: &FxOp) -> Result<(), String> {
+    use crate::win::safe_fs;
+    use elab_proto::validate::validate_file_name;
+
+    let modifiable = |path: &str| {
+        crate::files::ensure_modifiable(&resolve_active_profile_root(), path)
+            .map(|()| std::path::PathBuf::from(path))
+            .map_err(|e| e.to_string())
+    };
+    match op {
+        FxOp::NewFolder { parent, name } => {
+            ensure_not_system_folder(parent).and_then(|()| validate_file_name(name)).map_err(|e| e.to_string())?;
+            safe_fs::create_folder(std::path::Path::new(parent), name)
+        }
+        FxOp::Rename { path, new_name } => {
+            validate_file_name(new_name).map_err(|e| e.to_string())?;
+            safe_fs::rename_entry(&modifiable(path)?, new_name)
+        }
+        FxOp::Delete { path } => safe_fs::delete_entry(&modifiable(path)?),
+    }
+}
+
+/// Outcome of one `FxGet`: `skipped` files matched but were not sent.
+struct FxGetSummary {
+    sent: usize,
+    skipped: usize,
+}
+
+/// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
+/// dropping each file's buffer immediately after chunking so peak RAM stays 1× instead of 2×.
+/// Returns what was sent, or the reason shown to the teacher.
+#[cfg(not(windows))]
+fn stream_fx_get_frames(_req: &FxGetHeader, _tx: &mpsc::Sender<Frame>) -> Result<FxGetSummary, String> {
+    Err("yalnız Windows'ta desteklenir".into())
+}
+
+#[cfg(windows)]
+fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<FxGetSummary, String> {
     use std::io::Read as _;
 
     const DISCONNECTED: &str = "bağlantı kapandı";
@@ -1622,63 +1735,76 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<u
     let max_bytes = req.max_bytes.min(MAX_GET_TOTAL_BYTES);
     let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
     let mut total_bytes = 0u64;
-    let mut stack = vec![root.clone()];
-
-    'walk: while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            if collected.len() as u32 >= max_files {
-                break 'walk;
-            }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if crate::os_exec::is_reparse_point(&path) {
-                continue;
-            }
-            if meta.is_dir() {
-                // A folder swapped after this point is harmless: every file is checked on its
-                // own open handle before it is read.
-                stack.push(path);
-                continue;
-            }
-            if pattern_applies(&pattern)
-                && !path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| glob_matches(&pattern, name))
-            {
-                continue;
-            }
-            if !req.allow_executables
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(elab_proto::validate::is_blocked_collect_extension)
-            {
-                continue;
-            }
-            let rem = max_bytes.saturating_sub(total_bytes);
-            let Ok(file) = crate::win::safe_fs::open_under_root(&path, &root) else { continue };
-            if file.metadata().map_or(true, |m| m.len() > rem) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            let sz = bytes.len() as u64;
-            if sz > rem || total_bytes.saturating_add(sz) > max_bytes {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(&root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('/', "\\");
-            if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
-                continue;
-            }
-            total_bytes += sz;
-            let sha = hex::encode(Sha256::digest(&bytes));
-            collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
+    let mut skipped = 0usize;
+    let children = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+    };
+    let mut stack = if max_files == 0 {
+        Vec::new() // Only the save countdown was asked for.
+    } else if req.names.is_empty() {
+        children(&root)
+    } else {
+        for name in &req.names {
+            elab_proto::validate::validate_file_name(name).map_err(|e| e.to_string())?;
         }
+        req.names.iter().map(|n| root.join(n)).collect()
+    };
+
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if crate::os_exec::is_reparse_point(&path) {
+            continue;
+        }
+        if meta.is_dir() {
+            // A folder swapped after this point is harmless: every file is checked on its
+            // own open handle before it is read.
+            stack.extend(children(&path));
+            continue;
+        }
+        if pattern_applies(&pattern)
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| glob_matches(&pattern, name))
+        {
+            continue;
+        }
+        if !req.allow_executables
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(elab_proto::validate::is_blocked_collect_extension)
+        {
+            skipped += 1;
+            continue;
+        }
+        // Cleared at the end once the file is really taken.
+        skipped += 1;
+        if collected.len() as u32 >= max_files {
+            continue;
+        }
+        let rem = max_bytes.saturating_sub(total_bytes);
+        let Ok(file) = crate::win::safe_fs::open_under_root(&path, &root) else { continue };
+        if file.metadata().map_or(true, |m| m.len() > rem) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let sz = bytes.len() as u64;
+        if sz > rem || total_bytes.saturating_add(sz) > max_bytes {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(&root) else { continue };
+        let rel_str = rel.to_string_lossy().replace('/', "\\");
+        if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
+            continue;
+        }
+        skipped -= 1;
+        total_bytes += sz;
+        let sha = hex::encode(Sha256::digest(&bytes));
+        collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
     }
 
     let manifest = FxManifestHeader {
@@ -1686,7 +1812,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<u
         files: collected.iter().map(|(m, _)| m.clone()).collect(),
         total_bytes,
     };
-    let sent_files = collected.len();
+    let summary = FxGetSummary { sent: collected.len(), skipped };
     let (header_json, payload) = encode_list_header(manifest)?;
     tx.blocking_send(Frame { kind: FrameKind::FxManifest, header_json, payload })
         .map_err(|_| DISCONNECTED)?;
@@ -1710,7 +1836,7 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<u
             }
         }
     }
-    Ok(sent_files)
+    Ok(summary)
 }
 
 /// Phase 1b UDP `7445` multicast receiver decrypting AES-256-GCM + replay-checked stream packets

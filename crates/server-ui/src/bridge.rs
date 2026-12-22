@@ -8,7 +8,7 @@
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use elab_proto::messages::{CanaryStatus, ClientAction, PowerKind, RemoteInputMsg};
+use elab_proto::messages::{CanaryStatus, ClientAction, OverwritePolicy, PowerKind, RemoteInputMsg};
 use elab_proto::{Frame, FrameKind};
 use elab_server_core::hub::{HostRecord, ServerHub, TargetSelector};
 use elab_server_core::store::{ServerStore, default_data_dir};
@@ -22,9 +22,10 @@ use rune::{AppHandle, Image, ImageCache};
 use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 
 use crate::model::{
-    AppState, CollectStatusSummary, FreezeStatus, PcEntry, PcStatus, RemoteSessionSummary,
+    AppState, FreezeStatus, PcEntry, PcStatus, RemoteSessionSummary,
     SourceChoice, UpdateHostItem, UpdateJobSummary,
 };
+use crate::file_manager::{self, TransferSnapshot};
 use crate::source_capture::{self, CaptureTarget, SourceKind, TargetState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +86,14 @@ pub enum UiCommand {
     RemoteStart { host_id: String, control: bool, max_fps: u8 },
     RemoteStop { host_id: String },
     RemoteInput { host_id: String, event: RemoteInputMsg },
-    PickSendFiles,
-    SendFiles { to: String, paths: Vec<String>, target_host_ids: Vec<String> },
+    /// Folder content for the file window; `host_id: None` = this PC. `token` marks the request.
+    ListFolder { host_id: Option<String>, path: String, token: u64 },
+    /// New folder, rename or delete on one student PC.
+    ChangeFiles { host_id: String, op: elab_proto::messages::FxOp },
+    SendFiles { to: String, paths: Vec<String>, policy: OverwritePolicy, target_host_ids: Vec<String> },
+    RetrySend,
+    FetchFiles { host_id: String, source_dir: String, names: Vec<String>, out_dir: String },
+    OpenLocalFolder { path: String },
     CollectFiles {
         from: String,
         pattern: String,
@@ -705,7 +712,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
                 let now_unix = chrono::Utc::now().timestamp();
                 let mut hasher = DefaultHasher::new();
-                let (update_view, mut remote_summaries, collect_status, broadcast_source_host, broadcast_source_label, broadcast_frozen) = {
+                let (update_view, mut remote_summaries, transfers, broadcast_source_host, broadcast_source_label, broadcast_frozen) = {
                     let s = sessions.lock().await;
                     let bcast_src = s.broadcast.as_ref().and_then(|b| b.source_host_id.clone());
                     bcast_src.hash(&mut hasher);
@@ -725,43 +732,18 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                             });
                         }
                     }
-                    let collect_summary = s.collect_job_id.as_ref().map(|jid| {
-                        let saved_count = s.collect_saved.iter().filter(|r| r.write_error.is_none()).count();
-                        let failed_count = s.collect_saved.iter().filter(|r| r.write_error.is_some()).count();
-                        let total_bytes: u64 = s.collect_saved.iter().map(|r| r.bytes as u64).sum();
-                        let out_dir = match (&s.collect_dir, &s.collect_folder_name) {
-                            (Some(d), Some(f)) => d.join(f).to_string_lossy().into_owned(),
-                            (Some(d), None) => d.to_string_lossy().into_owned(),
+                    let transfers = TransferSnapshot {
+                        send_id: s.send_job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default(),
+                        sends: s.send_job.as_ref().map(|j| j.rows()).unwrap_or_default(),
+                        collect_id: s.collect_job_id.clone().unwrap_or_default(),
+                        collects: s.collect_progress.rows(),
+                        collect_dir: match (&s.collect_dir, &s.collect_folder_name) {
+                            (Some(d), Some(f)) if !s.collect_direct => d.join(f).to_string_lossy().into_owned(),
+                            (Some(d), _) => d.to_string_lossy().into_owned(),
                             _ => String::new(),
-                        };
-                        let recent_items: Vec<String> = s
-                            .collect_saved
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .map(|r| {
-                                if let Some(err) = &r.write_error {
-                                    format!("{} · {} (HATA: {err})", r.host_id, r.rel_path)
-                                } else {
-                                    format!("{} · {} ({} KB)", r.host_id, r.rel_path, (r.bytes as u64).div_ceil(1024))
-                                }
-                            })
-                            .collect();
-                        CollectStatusSummary {
-                            job_id: jid.clone(),
-                            out_dir,
-                            saved_count,
-                            failed_count,
-                            total_bytes,
-                            recent_items,
-                        }
-                    });
-                    if let Some(cs) = &collect_summary {
-                        cs.job_id.hash(&mut hasher);
-                        cs.saved_count.hash(&mut hasher);
-                        cs.failed_count.hash(&mut hasher);
-                        cs.total_bytes.hash(&mut hasher);
-                    }
+                        },
+                    };
+                    transfers.hash(&mut hasher);
                     // Order-independent XOR/sum over per-host thumbnail hashes.
                     let mut thumb_fold: u64 = s.thumbs.len() as u64;
                     for (hid, bytes) in &s.thumbs {
@@ -771,7 +753,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         thumb_fold ^= th.finish();
                     }
                     thumb_fold.hash(&mut hasher);
-                    (view, remotes, collect_summary, bcast_src, bcast_label, bcast_frozen)
+                    (view, remotes, transfers, bcast_src, bcast_label, bcast_frozen)
                 };
                 remote_summaries.sort_by(|a, b| a.host_id.cmp(&b.host_id));
                 for r in &remote_summaries {
@@ -958,7 +940,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         ui.sites_version = sites_ver;
                         ui.enroll_open = enroll_open;
                         ui.enroll_code = formatted_code;
-                        ui.collect_status = collect_status;
+                        ui.transfers_updated(transfers);
                         if broadcast && !ui.broadcast_active {
                             ui.dismissed_banners.remove("broadcast-banner");
                         }
@@ -1801,61 +1783,63 @@ async fn apply_ui_command(
         UiCommand::RemoteInput { host_id, event } => {
             let _ = remote_input(sessions, &host_id, event).await;
         }
-        UiCommand::PickSendFiles => {
-            let handle_c = handle.clone();
+        UiCommand::OpenLocalFolder { path } => {
+            let handle = handle.clone();
             tokio::task::spawn_blocking(move || {
-                let picked = crate::capture::pick_files_dialog();
-                if !picked.is_empty() {
-                    handle_c.update(move |ui, _| {
-                        for p in picked {
-                            if !ui.send_file_paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                                ui.send_file_paths.push(p);
-                            }
-                        }
-                    });
+                if let Err(e) = file_manager::open_in_explorer(&path) {
+                    handle.update(move |ui, _| ui.files_notice(false, e));
                 }
             });
         }
-        UiCommand::SendFiles { to, paths, target_host_ids } => {
-            let shared = elab_server_core::rest::SharedHub::live(
-                hub.clone(),
-                sessions.clone(),
-                store.clone(),
-            );
-            let selector = TargetSelector {
-                ids: target_host_ids,
-                ..Default::default()
-            };
-            let banner = match elab_server_core::rest::send_files_from_ui(&shared, to.clone(), paths, &selector).await {
-                Ok((sent_count, dispatched, errs)) if errs.is_empty() => {
-                    format!("{sent_count} dosya {dispatched} PC'ye ({to}) gönderildi.")
-                }
-                Ok((sent_count, dispatched, errs)) => {
-                    format!("{sent_count} dosya {dispatched} PC'ye gönderildi; atlanan: {}", errs.join(", "))
-                }
-                Err(e) => format!("Dosya gönderilemedi: {e}"),
-            };
-            handle.update(move |ui, _| ui.status_banner = Some(banner));
+        // The file window's work runs beside this loop: a big transfer or a slow PC must not hold
+        // up the other commands.
+        UiCommand::ListFolder { .. }
+        | UiCommand::ChangeFiles { .. }
+        | UiCommand::SendFiles { .. }
+        | UiCommand::RetrySend
+        | UiCommand::FetchFiles { .. }
+        | UiCommand::CollectFiles { .. } => {
+            let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+            let handle = handle.clone();
+            tokio::spawn(async move { run_file_command(handle, shared, cmd).await });
         }
-        UiCommand::CollectFiles {
-            from,
-            pattern,
-            out_dir,
-            by_student_folder,
-            save_warning,
-            lock_after,
-            target_host_ids,
-        } => {
-            let shared = elab_server_core::rest::SharedHub::live(
-                hub.clone(),
-                sessions.clone(),
-                store.clone(),
-            );
-            let selector = TargetSelector {
-                ids: target_host_ids,
-                ..Default::default()
-            };
-            let banner = match elab_server_core::rest::collect_files_from_ui(
+    }
+}
+
+async fn run_file_command(handle: AppHandle<AppState>, shared: elab_server_core::rest::SharedHub, cmd: UiCommand) {
+    use elab_server_core::{browse, rest};
+    match cmd {
+        UiCommand::ListFolder { host_id: None, path, token } => {
+            let listing = tokio::task::spawn_blocking(move || file_manager::list_local(&path))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            handle.update(move |ui, _| ui.folder_loaded(false, token, listing));
+        }
+        UiCommand::ListFolder { host_id: Some(host), path, token } => {
+            let listing = browse::list_folder(&shared, &host, &path)
+                .await
+                .map(|l| file_manager::Listing { path: l.path, entries: l.entries, truncated: l.truncated });
+            handle.update(move |ui, _| ui.folder_loaded(true, token, listing));
+        }
+        UiCommand::ChangeFiles { host_id, op } => {
+            let result = browse::change(&shared, &host_id, op).await;
+            handle.update(move |ui, _| ui.remote_changed(&host_id, result));
+        }
+        UiCommand::SendFiles { to, paths, policy, target_host_ids } => {
+            let result = rest::send_files_from_ui(&shared, to, paths, policy, target_host_ids).await;
+            handle.update(move |ui, _| ui.transfer_dispatched(result));
+        }
+        UiCommand::RetrySend => {
+            let result = rest::retry_failed_send(&shared).await;
+            handle.update(move |ui, _| ui.transfer_dispatched(result));
+        }
+        UiCommand::FetchFiles { host_id, source_dir, names, out_dir } => {
+            let result = rest::fetch_from_pc(&shared, host_id, source_dir, names, out_dir).await;
+            handle.update(move |ui, _| ui.transfer_dispatched(result.map(|()| Vec::new())));
+        }
+        UiCommand::CollectFiles { from, pattern, out_dir, by_student_folder, save_warning, lock_after, target_host_ids } => {
+            let selector = TargetSelector { ids: target_host_ids, ..Default::default() };
+            let result = rest::collect_files_from_ui(
                 &shared,
                 from,
                 pattern,
@@ -1865,15 +1849,10 @@ async fn apply_ui_command(
                 lock_after,
                 &selector,
             )
-            .await
-            {
-                Ok((_job_id, dispatched, full_out)) => {
-                    format!("{dispatched} PC'den dosya toplama başlatıldı → {full_out}")
-                }
-                Err(e) => format!("Dosya toplama başlatılamadı: {e}"),
-            };
-            handle.update(move |ui, _| ui.status_banner = Some(banner));
+            .await;
+            handle.update(move |ui, _| ui.transfer_dispatched(result.map(|_| Vec::new())));
         }
+        _ => {}
     }
 }
 
