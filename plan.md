@@ -70,7 +70,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 - **İstemci:** Windows servisi (SYSTEM) + öğrenci oturumunda yardımcı süreç; tek `ELab-Setup.exe` → "Öğrenci bilgisayarı" → lab + kayıt kodu ile kurulur (§10)
 - Kurulumda PC hazırlığı: mevcut öğrenci hesabını bulma + gerekirse otomatik oturum (yeni hesap açılmaz, hesap türü ve parolalar değişmez), WoL denetimi. **Disk ve UWF'ye dokunulmaz** (Aşama 2'de sunucudan uzaktan yapılır)
 - Kayıt (lab adı + 6 haneli kayıt kodu, SPAKE2) ve bağlantı (mTLS); sunucu yedeği / geri yükleme
-- Ekran ızgarası (15 PC, değişen ekranlar için 1–2 fps küçük resim)
+- Ekran ızgarası (15 PC, değişen ekranlar için 3 sn'de bir küçük resim)
 - Tek ekranı tam boyut görme (anlık görüntü)
 - Sınıf yönetimi kolaylıkları (§13 tablo): oda düzeni, kartta ön plandaki uygulama simgesi, kilit ekranında kilit işareti, süreli/bağlantılı mesaj
 - Kilitle / kilidi aç (klavye kısayolları engelli), mesaj gönder
@@ -102,7 +102,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Yönetim API | REST (`axum`), `127.0.0.1:7080`, Bearer token | `elabctl` ve MCP için. Arayüz HTTP kullanmaz, `server-core`'u doğrudan çağırır |
 | İstemci yapısı | Servis (Session 0, SYSTEM; `windows-service`) + yardımcı (öğrenci oturumu, **oturum kullanıcısı jetonuyla** `WTSQueryUserToken`) (2026-12-16) | Session 0 ekrana erişemez. Yardımcı SYSTEM yetkisiyle GUI çizmez (standart kullanıcı okullarında LPE riskini kaldırır). Tüm ayrıcalıklı işler serviste; öğrenci yardımcıyı kapatırsa servis süreç tutamacından anında fark edip 2 sn'de yeniden başlatır ve öğretmene bildirir (§5 A01) |
 | Ekran yakalama | MVP: GDI `StretchBlt` ile **doğrudan 480 px'e küçülterek**; 1b: DXGI Desktop Duplication | 1080p tam kare (~8 MB) yerine ~0,9 MB tampon |
-| JPEG | **Windows WIC** (kodla/çöz), q55; küçük resim 320–480 px | Ek kütüphane yok |
+| JPEG | **Windows WIC** (kodla/çöz), q80; küçük resim 960 px (2026-12-22) | Ek kütüphane yok |
 | Ekran aktarımı (1b) | **Karma:** az değişen bölge kayıpsız karo (zstd), çok değişen bölge donanımsal H.264 (Media Foundation); çok noktaya yayın `7445/udp` + AES-GCM + RaptorQ FEC, yedek tek tek TLS (2026-12-15) | Yazı keskin, bant öğrenci sayısından bağımsız, CPU yükü düşük. Ayrıntı §13 "Ekran aktarımı" |
 | Wake-on-LAN | Sihirli paket UDP 9 ve 7: alt ağ yayını + 255.255.255.255, öğretmen PC'den | WoL bu ağda çalışıyor. Öğrenci istemcisi üzerinden aktarma yalnız yedek |
 | Dondurma | **Yalnız UWF** (Education / Enterprise / IoT Enterprise); yedek yöntem yok (2026-12-15) | UWF olmayan PC'de dondurma komutları "bu PC'de dondurma yok" döner; diğer özellikler etkilenmez |
@@ -179,13 +179,13 @@ README.md              kurulum, kullanım, kurtarma prosedürü, KVKK notu
 | `enroll` / `enroll_ok` | İ→S / S→İ | SPAKE2 mesajları (kayıt kodu ağdan gitmez) → doğrulanmış kanalda CA sertifikası + CSR → istemci sertifikası |
 | `hello` | İ→S | hostname, oturumdaki kullanıcı, OS sürüm/baskı/derleme, oda, sürüm, kilit durumu, **MAC + IP + maske**, dondurma durumu, kanarya sonucu, öğrenci klasörü doluluğu |
 | `ping` | İ→S | 15 sn'de bir; RAM/CPU, overlay doluluğu. Sunucu 60 sn okuma zaman aşımı uygular. Gönderimde: bir PC'nin komut kuyruğu (64) 2 sn boşalmazsa ya da tek çerçeve 30 sn'de yazılamazsa yalnız o PC'nin bağlantısı kapatılır, diğerlerinin komutları beklemez |
-| `restrict_event` (3) | İ→S | USB takıldı ve engellendi (tür + marka/model, seri no yok), USB / internet engeli kurcalandı ve geri uygulandı |
+| `restrict_event` (3) | İ→S | USB / internet engeli kurcalandı ve geri uygulandı. "USB takıldı" bildirimi **yapılmadı** |
 | `freeze_state` | İ→S | UWF durumu değişince hemen: şimdiki / sonraki açılış, korunan birimler, değişikliği ELab mü yaptı (`izinli`/`izinsiz`), son kanarya sonucu (§13 "Kurcalamaya karşı") |
 | `fg_app` | İ→S | ön plandaki program değişince: exe'nin görünen adı + 32 px simge (ör. "Google Chrome"). Pencere başlığı gönderilmez (belge adı gibi kişisel bilgi içerebilir); geçmiş tutulmaz |
 | `thumb` | İ→S | küçük resim akışı açıkken ve ekran değiştiyse küçük resim |
 | `chunk` | İ→S | parçalanmış büyük görüntü (tam ekran) |
 | `session` | İ→S | oturum açıldı/kapandı (WTS bildirimi) |
-| `cmd` / `result` | S→İ / İ→S | `lock`, `unlock`, `message`, `screenshot`, `stream`, `power`, `wol_relay`, `freeze`, `folder`, `restrict` (3: USB, internet ve site engeli ayarı), `update`, `uninstall`, `config` (her bağlantıda sunucudaki ayarlar; istemci yerel değeri ezer) (istek kimliğiyle) |
+| `cmd` / `result` | S→İ / İ→S | `lock`, `unlock`, `message`, `screenshot`, `power`, `freeze`, `folder`, `restrict` (3: USB, internet ve site engeli ayarı), `update`, `uninstall`, `config` (her bağlantıda sunucudaki ayarlar; istemci yerel değeri ezer) (istek kimliğiyle) |
 | `update_data` | S→İ | imzalı istemci paketi, 16 KB parçalar halinde toplu veri kuyruğunda |
 | `show_start` / `show_stop` (1b) | S→İ | ekran yayını: grup adresi, akış çözünürlüğü, oturum anahtarı (yalnız bu TLS kanalında) |
 | `show_report` (1b) | İ→S | 2 sn'de bir kayıp oranı, eksik karo listesi, yenileme isteği |
@@ -214,7 +214,7 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
   Hangisi çalışırsa IP önbelleğe yazılır. Aynı ağda iki laboratuvar (iki öğretmen sunucusu) varsa her istemci yalnız kendi CA özetine bağlanır; başka laboratuvarın sunucusuna yanlışlıkla bağlanamaz. Sunucu kimliği her durumda mTLS ile doğrulandığı için yanlış adrese bağlanmak güvenlik açığı oluşturmaz.
 - **Wake-on-LAN:** istemci her `hello`'da MAC/IP/maske bildirir, sunucu `clients.json`'da saklar. Uyandırma sırası:
   1. Öğretmen PC'den alt ağ yayınına (ör. `10.x.x.255`) ve `255.255.255.255`'e, UDP 9 ve 7 portlarına sihirli paket
-  2. Yedek: 30 sn içinde istemci bağlanmazsa çevrimiçi bir öğrenci istemcisinden `wol_relay` ile yerel yayın
+  2. Yedek (**yapılmadı**): 30 sn içinde istemci bağlanmazsa çevrimiçi bir öğrenci istemcisinden `wol_relay` ile yerel yayın. MAC adresi bilinmeyen PC'ye paket gönderilemez; arayüz ve audit bunu yazar
 - **Firewall:** yalnız öğretmen PC'de gelen **7443/tcp** ve **7444/udp**; öğrenci PC'de gelen kural yok. Kurallar kurulumda eklenir. **Aşama 1b'de tek istisna:** ekran yayınını almak için öğrenci PC'de `elab-client.exe`'ye bağlı, yalnız yerel alt ağdan `7445/udp` gelen kuralı (§13 "Ekran aktarımı").
 - **Aşama 0 — ağ testi (kodlamadan önce, ~1 saat, okulda):** `netcheck` öğretmen PC'de dinler, 2–3 öğrenci PC'den çalıştırılır ve raporlar:
   1. Öğrenci → öğretmen 7443/tcp erişimi
@@ -255,7 +255,7 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
 - **A06 Bileşenler:** CI'da her push ve PR'da `cargo deny` (RustSec açıkları, lisanslar, kaynaklar); `Cargo.lock` repoda. Rune ön sürüm git bağımlılığı olduğundan tam commit hash'ine (`rev`) sabitlenir; kök `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) uyumu CI'da denetlenir (`ci.yml` içindeki adım), `deny.toml` `allow-git` yalnız `https://github.com/anomalyco/rune` ile sınırlıdır.
 - **A07 Kimlik doğrulama:** kayıt kodu yalnız 6 hanedir; güvenliği SPAKE2'nin çevrimdışı denemeye izin vermemesine ve çevrimiçi deneme sınırına dayanır (5 yanlışta kod değişir). Kod yalnız kayıt modu açıkken (en fazla 2 saat) geçerlidir, diske yazılmaz; kodu ekrandan gören birinin kaydettiği cihaz ızgarada görünür ve `revoke` edilir.
 - **A08 Bütünlük:** ilk sürümler kod imzasız → sahte bir "ELab" exe'si başka sitede dolaşırsa Windows ayırt edemez. Önlem: yalnız GitHub Releases'tan indirme (README'de vurgulu), `SHA256SUMS`, GitHub derleme kanıtı (`gh attestation verify` ile doğrulanabilir), sürümler yalnız Actions'ta derlenir. İlk kayıtta sunucu kayıt koduyla (SPAKE2) doğrulanıp CA özeti sabitlendiği için sahte bir sunucu ne yeni kurulan ne de kayıtlı istemcileri ele geçiremez. Kalan risk: kayıt modu açıkken öğretmen ekranındaki kodu gören biri kendi cihazını kaydedebilir → yeni PC ızgarada hemen görünür, öğretmen "Kaldır" der; kayıt modu kurulum bitince kapatılır ve 2 saatte kendiliğinden kapanır. Uygulama içi güncellemeler Ed25519 imzalı `.epkg` paketleriyle doğrulanır (sunucu ve istemci ayrı ayrı), gömülü açık anahtar dışında hiçbir paket kurulmaz, sürüm geri düşürme reddedilir; öğretmen PC'deki SYSTEM güncelleyici paketi yalnız SYSTEM'e ait klasörden ve kurmadan hemen önce yeniden doğrulayarak çalıştırır (§8.1). Authenticode kod imzalama 1b'de.
-- **A09 Loglama:** her işlem `audit.log`'a JSON satırı: zaman, aktör (`app`/`elabctl`/`mcp`), işlem, hedefler, sonuç. Saklama süresi bir dönem (KVKK: gereğinden uzun tutulmaz).
+- **A09 Loglama:** her işlem `audit.log`'a JSON satırı: zaman, aktör (`app`/`elabctl`/`mcp`), işlem, hedefler, sonuç. Reddedilen (iptal edilmiş, sürümü uymayan) PC 10 dakikada en çok bir kez yazılır; sürekli yeniden denemesi eski kayıtları silemez. Saklama süresi bir dönem (KVKK: gereğinden uzun tutulmaz).
 
 ---
 
@@ -263,10 +263,11 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
 
 - **Servis (`elab-client service`):** ağ bağlantısı, kayıt, komut yönlendirme, güç, dondurma, acil panel doğrulaması ve klasör işlemleri. `WTSRegisterSessionNotification` ile oturum değişimini izler; aktif konsol oturumunda yardımcıyı **oturum kullanıcısının jetonuyla** (`WTSQueryUserToken` + `CreateProcessAsUser`) başlatır ve süreç tutamacını (`WaitForSingleObject`) izler. Yardımcı kapanırsa/öldürülürse servis 2 sn içinde yeniden başlatır ve sunucuya "yardımcı kapatıldı" uyarısı gönderir. Yardımcı SYSTEM yetkisi taşımadığı için standart kullanıcı bulunan okullarda GUI üzerinden yetki yükseltme (LPE) yüzeyi oluşmaz.
 - **Yardımcı (`elab-client ui`):** Win32 pencereleri (kilit, mesaj, gösterge, "Güncelleniyor" ekranı), ekran yakalama; Per-Monitor DPI-aware v2.
-- **Yakalama hattı:** GDI `StretchBlt` → 480 px tampon → karenin özeti bir öncekiyle aynıysa **gönderilmez** → WIC JPEG → yazma kuyruğu. Tamponlar yeniden kullanılır.
-- **Komutlar:** `lock`, `unlock`, `message`, `screenshot`, `stream on/off`, `power`, `wol_relay`, `freeze`, `folder`, `restrict` (3: USB, internet ve site engeli ayarı), `update`, `uninstall`, `config` — hepsi idempotent.
+- **Yakalama hattı:** 3 sn'de bir (2026-12-22, öğretmen isteği; okulda denenmedi) GDI `StretchBlt` → 960 px tampon → karenin özeti bir öncekiyle aynıysa **gönderilmez** → WIC JPEG → yazma kuyruğu. Tamponlar yeniden kullanılır.
+- **Komutlar:** `lock`, `unlock`, `message`, `screenshot`, `power`, `freeze`, `folder`, `restrict` (3: USB, internet ve site engeli ayarı), `update`, `uninstall`, `config` — hepsi idempotent.
 - **Ön plan izleme:** yardımcı `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` ile ön plandaki pencerenin exe'sini bulur; yalnız exe değişince `fg_app` gönderir (görünen ad + simge). Pencere başlığı, URL ve geçmiş gönderilmez/tutulmaz.
 - **Süreli mesaj:** `message` komutu isteğe bağlı `timeout_s` taşır; süre dolunca pencere kendiliğinden kapanır. Bağlantı kuralı §5 madde 5a.
+- **Klavye (2026-12-23, okulda denenmedi):** kilitte ve tam ekran yayında öğrencinin bastığı hiçbir tuş arkadaki programa geçmez; acil panel açıkken yazılabilir. `Ctrl+Shift+F7` ikisinde de çalışır: kanca Ctrl ve Shift'i kendisi izler, çünkü yuttuğu tuşu Windows basılı saymaz. Tuş kaydı tutulmaz.
 - **Kilit:** sanal ekranın tamamını kaplayan en üstte pencere; ortasında büyük **kilit işareti** ve "Bilgisayar öğretmen tarafından kilitlendi" yazısı (öğrenci arıza sanmaz; 2026-12-15 kararı, ayrı "karartma" yok). Fare ve klavye kilitli; düşük seviye klavye kancası (`WH_KEYBOARD_LL`) ile Win, Alt+Tab, Alt+F4, Ctrl+Esc engellenir. Ctrl+Alt+Del engellenemez (bilinçli sınır); kilit oturum yeniden açıldığında tekrar uygulanır.
 - **Güç:** `shutdown` / `reboot` / `logoff` **anında** uygulanır, geri sayım yok (2026-12-15 kararı): `InitiateShutdownW` (açık uygulamalar zorla kapatılır, "kaydedilsin mi?" penceresi beklenmez) / `WTSLogoffSession`. Uyarı yalnız öğretmen tarafındaki onay penceresindedir: "Öğrencilerin kaydedilmemiş çalışmaları kaybolur."
 - **Güvenlik ağı:** sunucu bağlantısı 60 sn'den uzun koparsa kilit kendiliğinden açılır (öğretmen ayarlardan kapatabilir, ör. sınavda; o zaman tek çıkış aşağıdaki acil durum panelidir).
@@ -303,8 +304,8 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
 | Bileşen | Hedef | Nasıl |
 |---|---|---|
 | İstemci servisi | **≤ 8 MB** | `tokio` `current_thread`, GC yok, sabit tamponlar |
-| İstemci yardımcısı (boşta) | **≤ 15 MB** | Arayüz kütüphanesi yok; 480 px'e doğrudan yakalama; tampon yeniden kullanımı |
-| İstemci yardımcısı (1b, yayın / izleme sırasında) | Pilotta ölçülür (başlangıç hedefi ≤ 80 MB) | D3D11 ve Media Foundation yalnız yayın başlayınca yüklenir; yayın bitince kodlayıcı/çözücü ve dokular serbest bırakılır, boşta değer 15 MB'a döner |
+| İstemci yardımcısı (boşta) | **≤ 15 MB** | Arayüz kütüphanesi yok; 960 px'e doğrudan yakalama; tampon yeniden kullanımı |
+| İstemci yardımcısı (1b, yayın / izleme sırasında) | Pilotta ölçülür (başlangıç hedefi ≤ 80 MB) | D3D11 ve Media Foundation yalnız yayın başlayınca yüklenir; yayın bitince kodlayıcı/çözücü ve dokular serbest bırakılır, boşta değer 15 MB'a döner *(Kodda, 2026-12-22, okulda ölçülmedi: izleme bitince kare tamponları da bırakılır; bekleyen yakalama iş parçacığı yoklama yapmaz, oturum başlayınca uyandırılır.)* |
 | Sunucu (15 küçük resimle) | **≤ 150 MB (DX12 GPU)** · **≤ 60 MB** (`CpuPainter` / tepside) *(pilotta ölçülür)* | Rune (`wgpu`/DX12 sürücü payı dahildir; `CpuPainter` yedeği var), WebView yok; küçük resim dokuları (`rune-image` atlas) yeniden kullanılır; pencere tepsideyken küçük resim akışı ve kare çizimi durur; `procwatch` ile canlı izlenir |
 | `elabctl` / `elabctl mcp` | ≤ 10 MB | Yalnız çağrıldığında çalışır |
 
@@ -336,7 +337,7 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 
 ### Ölçüm
 - İstemci her `ping`'te kendi RAM/CPU kullanımını bildirir; sunucuda kart üzerinde ve `elabctl hosts --json`'da görünür.
-- `elabctl bench lock|thumb|screenshot [hedef]` her PC için gecikmeyi p50/p95 olarak ölçer (kilit testinde kilit hemen açılır).
+- `elabctl bench lock|thumb|screenshot [hedef]` komutun gönderilmesinden PC'nin yanıtına (görüntüde resmin gelişine) kadar geçen süreyi PC başına ve p50/p95 olarak ölçer. Kilit testinde kilit ölçümden hemen sonra açılır; zaten kilitli PC atlanır, böylece ölçüm öğretmenin kilidini açamaz. Sonuç audit'e de yazılır.
 - Hedefler okul pilotunda 15 PC ile kabul ölçütü olarak doğrulanır.
 
 ---
@@ -391,7 +392,8 @@ Güncelleme **yalnız GitHub Releases'tan** gelir; "Dosyadan güncelle" yoktur (
 3. **Hazırlık (sorulmadan):** daha yeni sürüm varsa yalnız `ELab-<sürüm>.epkg` (içinde `ELab-Setup.exe`) indirilir, Ed25519 imzası gömülü anahtarla doğrulanır ve `C:\Program Files\ELab\guncelleme\` içinde bekletilir. Bu klasör bilerek Program Files altındadır: standart kullanıcı yazamaz (`%ProgramData%` alt klasörü `Users: dosya oluştur` iznini devralırdı ve doğrulanmış kurulum dosyası SYSTEM çalıştırmadan önce değiştirilebilirdi). İstemci paketi ayrıca indirilmez: Release iş akışı `elab-client-<sürüm>.epkg`'yi kurulumun içine `{app}\elab-client.epkg` olarak gömer. Servis yeniden başlarsa önceden indirilmiş ve hâlâ doğrulanan paket ağsız "hazır" olur.
 4. **Bildirim:** ELab.exe en üst barda yeşil düğme gösterir: `↻ ELab <sürüm> hazır — Yeniden başlat`.
 5. **Yeniden başlat:** ELab.exe `elab-updater.exe`'nin `%TEMP%\elab-relaunch-<pid>.exe` kopyasını kullanıcı haklarıyla `relaunch` kipinde başlatır, servise parametresiz `install` gönderir (named pipe) ve kapanır. Servis paketi **kurmadan hemen önce yeniden** doğrular, `ELab-Setup-<sürüm>.exe`'yi çıkarır ve kendi kopyası `guncelleme\elab-updater-run.exe` ile `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` çalıştırır (kopya, Setup'ın `elab-updater.exe`'yi değiştirebilmesi için). Kurulum servisi durdurur, dosyaları yazar, `elab-updater.exe install` ile servisi yeniden kaydedip başlatır; sonuç `guncelleme\son-kurulum.json`'a yazılır. Yardımcı servis yeni sürümü bildirince (ya da kurulum hatasını görünce, en çok 15 dk) ELab.exe'yi açar. Kesinti 10–20 sn; bilgisayar yeniden başlamaz, öğrenci PC'leri kendiliğinden yeniden bağlanır. `CreateProcessAsUser` gerekmez: oturumda çalışan yardımcıyı ELab kendisi başlatır.
-6. **Sürüm kartı (Ayarlar → Bakım):** kurulu sürüm, protokol sürümü, kanal, GitHub'daki son sürüm ve notları, son kontrol zamanı, güncelleme durumu (yok / indiriliyor / hazır / hata: …), öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et".
+6. **Sürüm notları (2026-12-23, öğretmen isteği; okulda denenmedi):** ELab yeni sürümle ilk açıldığında "ELab güncellendi" penceresi Eklendi / Düzeltildi / Çıkarıldı bölümlerini gösterir; atlanan sürümler varsa hepsi listelenir. Pencere kapatılınca sürüm `config.json`'a (`notes_seen_version`) yazılır ve bir daha açılmaz; kapatılmadan elektrik giderse yeniden açılır. Yeni kurulumda açılmaz. Metin `CHANGELOG.md`'den derlemeye gömülür (internet gerekmez); GitHub Release metni de aynı dosyadan üretilir. Yazım kuralı: `docs/GELISTIRME.md` §13.
+7. **Sürüm kartı (Ayarlar → Bakım):** kurulu sürüm, protokol sürümü, kanal, GitHub'daki son sürüm ve notları, son kontrol zamanı, güncelleme durumu (yok / indiriliyor / hazır / hata: …), öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et".
 
 **Öğrenci PC akışı (yeniden başlatmasız, 2026-12-20):**
 1. ELab.exe yeni sürümle açılınca kurulumla gelen `elab-client.epkg`'yi doğrular (imza + sürüm ELab'ın kendi sürümüne eşit olmalı), bellekte tutar ve **eski sürümdeki her çevrimiçi PC'ye kendiliğinden** gönderir (mevcut mTLS oturumu, 16 KB parçalar, toplu veri kuyruğu). Sonradan bağlanan eski sürümlü PC bağlanınca güncellenir. Öğrenci PC'si internete çıkmaz. Öğrenci PC'leri kanal seçmez: bağlı oldukları ELab'ın sürümünü alırlar.
@@ -444,17 +446,17 @@ elabctl hosts      [--room R] [--json]
 elabctl lock       [--all|--room R|--host id,..] [--text T] [--dry-run] [--json]
 elabctl unlock     [hedef] [--dry-run] [--json]
 elabctl message    --text T [--timeout SN] [hedef] [--dry-run] [--json]   # metindeki http(s) bağlantısı tıklanabilir
-elabctl layout     export|import dosya.json         # oda düzenini yedekle / geri yükle
-elabctl screenshot --host id [-o out.jpg] [--json]
-elabctl power      shutdown|reboot|logoff [hedef] [--dry-run] [--json]   # anında, geri sayım yok
-elabctl wake       [hedef] [--wait] [--json]        # Wake-on-LAN; --wait: bağlanana kadar bekler
+elabctl layout     export|import dosya.json         # (yapılmadı) oda düzenini yedekle / geri yükle
+elabctl screenshot --host id [-o out.jpg] [--json]  # (yapılmadı; REST'te var)
+elabctl power      shutdown|reboot [hedef] [--dry-run] [--json]   # anında, geri sayım yok (logoff yapılmadı)
+elabctl wake       [hedef] [--wait] [--json]        # Wake-on-LAN; --wait: bağlanana kadar bekler (en çok 5 dk)
 elabctl bench      lock|thumb|screenshot [hedef] [--json]
-elabctl revoke     --host id
-elabctl uninstall  --host id [--restore] [--dry-run] # istemciyi uzaktan kaldır (onaylı)
-elabctl uninstall-code --host id                    # PC başında kaldırma için tek kullanımlık kod (10 dk)
+elabctl revoke     --host id                        # (yapılmadı; REST'te var)
+elabctl uninstall  --host id [--restore] [--dry-run] # (yapılmadı) istemciyi uzaktan kaldır (onaylı)
+elabctl uninstall-code --host id                    # (yapılmadı; arayüzde ve REST'te var) PC başında kaldırma için tek kullanımlık kod (10 dk)
 elabctl info       # sürüm, lab adı, CA özeti
 elabctl enroll     on|off [--json]                  # kayıt modu; açıkken 6 haneli kodu gösterir (2 saatte kendiliğinden kapanır)
-elabctl backup     export dosya.lkb | import dosya.lkb   # sunucu yedeği (parola sorar; MCP'ye kapalı)
+elabctl backup     export dosya.lkb | import dosya.lkb   # (yapılmadı; arayüzde ve REST'te var) sunucu yedeği (parola sorar; MCP'ye kapalı)
 elabctl update     status [--json]                  # kurulu / GitHub'daki son sürüm, kanal, hazır paket, öğrenci sürüm dağılımı
 elabctl update     check                            # GitHub'ı şimdi yokla (güncelleyici servisi indirir ve doğrular)
 elabctl update     restart                          # hazır sürümü kur ve ELab'ı yeniden aç (üst bardaki düğmeyle aynı)
@@ -469,23 +471,23 @@ elabctl freeze     volumes [hedef] [--dondur …] [--acik …] [--dry-run]      
 elabctl freeze     status [hedef] [--json]
 elabctl alerts     [--json]                         # açık uyarılar (ör. izinsiz kapatılan dondurma); çözülene kadar listede kalır
 elabctl freeze     on|off [hedef] [--reboot] [--dry-run] [--json]
-elabctl freeze     servicing [hedef]                # bakım modu: Windows Update, sonra otomatik dondurma
+elabctl freeze     servicing [hedef]                # (yapılmadı) bakım modu: Windows Update, sonra otomatik dondurma
 elabctl freeze     commit --path P|--reg K [hedef]  # tek dosyayı / kayıt defteri değerini kalıcı yaz
-elabctl freeze     exclude add|remove --path P [hedef]
+elabctl freeze     exclude --add|--remove --path P [hedef]
 elabctl freeze     teardown [hedef] [--dry-run]     # freeze setup'ı tamamen geri al: LabVeri, VHDX, güç/Windows ayarları, UWF özelliği (onaylı)
 elabctl folder     status [hedef] [--json]          # öğrenci klasörü (O:) doluluğu
 elabctl folder     clear [hedef] [--dry-run]        # içeriği siler (onaylı)
 
 # Aşama 1b (ekran aktarımı, §13 "Ekran aktarımı")
-elabctl show       start [hedef] [--monitor N|--window BAŞLIK] [--low-bandwidth] [--dry-run]   # öğretmen ekranını göster
-elabctl show       student --host id [hedef]          # bir öğrencinin ekranını sınıfa göster
+elabctl show       start [hedef] [--dry-run]          # öğretmenin ana ekranını göster (ekran/pencere seçimi yalnız arayüzde)
+elabctl show       student --host id [hedef]          # (yapılmadı; arayüzde var) bir öğrencinin ekranını sınıfa göster
 elabctl show       stop
-elabctl show       status [--json]                    # yöntem (çok noktaya / tek tek), alıcılar, kayıp oranı, bant
-elabctl view       --host id                          # canlı izleme penceresi (uzaktan kontrol yalnız öğretmen arayüzünden)
+elabctl show       status [--json]                    # yayın açık mı (yöntem, alıcılar, kayıp oranı, bant yapılmadı)
+elabctl view       --host id                          # (yapılmadı) canlı izleme penceresi; izleme ve kontrol yalnız öğretmen arayüzünden
 
 # Aşama 3 (kısıtlamalar, §13 "Aşama 3 — Kısıtlamalar")
 elabctl usb        block|unblock [hedef] [--dry-run]           # USB depolama engeli aç/kapat (kalıcı, her açılışta uygulanır)
-elabctl usb        allow [hedef] --for 30m|ders [--dry-run]     # geçici izin (öğretmenin kendi USB'si)
+elabctl usb        allow [hedef] --for 30m|ders [--dry-run]     # (yapılmadı) geçici izin (öğretmenin kendi USB'si)
 elabctl usb        status [hedef] [--json]
 elabctl internet   off|on [hedef] [--dry-run]                  # off: yalnız dış ağ (WAN) kapanır, yerel ağ açık; on: engeli kaldırır
 elabctl internet   status [hedef] [--json]
@@ -497,12 +499,12 @@ elabctl sites      status [hedef] [--json]                    # PC başına uygu
 elabctl sites      check [hedef]                              # hosts bölümünü listeyle karşılaştır (isteğe bağlı)
 
 # Aşama 4 (dosya gönderme ve toplama, §13 "Aşama 4 — Dosya gönderme ve toplama")
-elabctl files      send DOSYA... --to "Masaüstü\Sınav" [hedef] [--overwrite sor|evet|atla|yeniad] [--dry-run]
+elabctl files      send DOSYA... --to "Masaüstü\Sınav" [hedef] [--dry-run]   # aynı adlı dosyanın üzerine yazar (seçim yalnız arayüzde)
 elabctl files      collect --from "Masaüstü\Sınav" [--pattern "*.docx"] [--name-by pc|klasor] [--out DİZİN] [--save-warning] [--lock-after] [hedef] [--dry-run]
-elabctl files      jobs [--json]                              # süren / bekleyen işler ve PC başına sonuç
-elabctl files      ls --host id YOL [--json]                  # tek PC: klasör içeriği
-elabctl files      get --host id UZAK_YOL YEREL_YOL           # tek PC: öğrenciden al
-elabctl files      put --host id YEREL_YOL UZAK_YOL           # tek PC: öğrenciye gönder
+elabctl files      jobs [--json]                              # audit'teki son dosya işleri; toplamanın sonucu: collect-status İŞ
+elabctl files      ls --host id YOL [--json]                  # (yapılmadı; arayüzde var) tek PC: klasör içeriği
+elabctl files      get --host id UZAK_YOL YEREL_YOL           # (yapılmadı; arayüzde var) tek PC: öğrenciden al
+elabctl files      put --host id YEREL_YOL UZAK_YOL           # (yapılmadı; arayüzde var) tek PC: öğrenciye gönder
 ```
 
 **Ajana hazırlık kuralları:**
@@ -535,7 +537,7 @@ elabctl files      put --host id YEREL_YOL UZAK_YOL           # tek PC: öğrenc
 | GET | `/api/hosts/{id}/thumb` | son küçük resim (yoksa 204) |
 | GET | `/api/hosts/{id}/screenshot` | tam boyut anlık görüntü (audit'li) |
 | POST | `/api/actions` | `{action, text, timeout_s, targets:{all,room,ids}, dry_run}`; `action`: `lock`, `unlock`, `message`, `shutdown`, `reboot`, `logoff`, `wake` |
-| POST | `/api/bench` | gecikme ölçümü |
+| POST | `/api/actions` | `action: "bench"`, `params.op`: `lock` / `thumb` / `screenshot` → gecikme ölçümü (§7 "Ölçüm") |
 | GET | `/api/update` | mevcut / en son sürüm, sürüm notları, eski sürümdeki istemciler |
 | POST | `/api/update/check` | GitHub'ı şimdi yokla |
 | POST | `/api/update/restart` | hazır sürümü kur, ELab'ı yeniden aç |
@@ -723,7 +725,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 **Karar: karma kodlama.** Ekranın az değişen bölgeleri **kayıpsız karo**, çok değişen bölgeleri **donanımsal H.264** ile gider.
 
 #### Gönderen (öğretmen PC'si; öğrenci izlenirken öğrenci PC'si)
-1. **Yakalama:** DXGI Desktop Duplication. Görüntü ekran kartında kalır. Windows değişen (dirty) ve taşınan (move) dikdörtgenleri bildirir; ekran değişmediyse kare üretilmez, kodlanmaz, gönderilmez. `DXGI_ERROR_ACCESS_LOST` (çözünürlük değişimi, UAC ekranı, masaüstü geçişi) yakalanır, yakalama yeniden kurulur.
+1. **Yakalama:** DXGI Desktop Duplication. Görüntü ekran kartında kalır. Windows değişen (dirty) ve taşınan (move) dikdörtgenleri bildirir; ekran değişmediyse kare üretilmez, kodlanmaz, gönderilmez. *(Kodda, 2026-12-22, okulda denenmedi: her kare bir sıra numarası taşır; ekran aynıysa kopyalama ve karşılaştırma yapılmaz. Yalnız fare oynadıysa ya da yayın donuksa görüntü ekran kartında kalır, işlemcide küçültülmez.)* `DXGI_ERROR_ACCESS_LOST` (çözünürlük değişimi, UAC ekranı, masaüstü geçişi) yakalanır, yakalama yeniden kurulur. *(Uzaktan izlemede de aynı, 2026-12-22, okulda denenmedi: öğrenci PC'si durgun ekranda ve yalnız fare oynarken kareyi kopyalamaz ve karşılaştırmaz; öğretmen tarafı kareyi izleme penceresiyle kopyalamadan paylaşır.)*
 2. **Bölge sınıflandırma:** ekran 64×64 karolara bölünür; her karonun son 1 sn'deki değişim sıklığı tutulur.
    - **Az değişen karo** (yazı yazma, menü, pencere açma): yalnız değişen karolar **kayıpsız** gönderilir — önceki haliyle fark + zstd. Yazı tam renk ve piksel piksel keskin.
    - **Çok değişen bölge** (video, animasyon, sürükleme, büyük kaydırma): o bölgeyi kapsayan dikdörtgen H.264 ile kodlanır.
@@ -773,7 +775,7 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenekli menü açar; yayın sü
 - **Geç katılan / yeniden bağlanan öğrenci:** önce tam ekran kayıpsız karolar TCP'den gelir, sonra çok noktaya yayına katılır; kademeli yenileme döngüsüyle ≤ 1 sn'de görüntü oturur.
 - **Yedek yol (tek tek gönderim):** çok noktaya yayın çalışmazsa (Aşama 0 testi veya öğrenci 3 sn'de paket alamazsa) o öğrenciye aynı kodlanmış veri mevcut TLS bağlantısından gönderilir. Kodlama bir kez yapılır; gönderim N kez.
 - **Düşük bant kipi:** öğretmen seçer veya ağ kaybı yüksekse önerilir: 15 fps, 720p, bit hızı yarı.
-- **Küçük resim akışı** yayın sırasında durur; bant yayına kalır.
+- **Küçük resim akışı** yayın sırasında yavaşlar (3 sn yerine 15 sn'de bir); bant yayına kalır. ELab penceresi simge durumunda ya da tepsideyken de aynı yavaş tempo geçerlidir (2026-12-22).
 
 #### Alıcı (öğrenci PC'si; öğrenci izlenirken öğretmen PC'si)
 - H.264 donanımsal çözülür; kayıpsız karolar zstd ile açılıp ekran kartındaki görüntü dokusuna yazılır; ikisi aynı dokuda birleşir.
@@ -788,7 +790,7 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenekli menü açar; yayın sü
 | Öğretmen ekranını sınıfa göster | Öğretmen PC | Çok noktaya yayın (yedek: tek tek) |
 | Bir öğrenciyi izle / kontrol et | Öğrenci PC | O öğrencinin TLS bağlantısından 1:1, 30 fps |
 | Öğrenci ekranını sınıfa göster | Öğrenci PC → öğretmen | Öğrenci 1:1 gönderir, sunucu paketleri **yeniden kodlamadan** çok noktaya yayına aktarır |
-| Izgara küçük resimleri | Tüm öğrenciler | Değişmedi: JPEG 1–2 fps (§2) |
+| Izgara küçük resimleri | Tüm öğrenciler | JPEG, 3 sn'de bir, yalnız değiştiyse; en yoğun yazı ekranında resim başına yaklaşık 165 KB |
 
 #### Firewall değişikliği
 Çok noktaya yayını almak için öğrenci PC'de **tek gelen kural** gerekir: `elab-client.exe` programına bağlı, yalnız `7445/udp`, yalnız yerel alt ağdan. Soket yalnız yayın sürerken açıktır; yayın şifreli ve kimlik doğrulamalı olduğu için yetkisiz paket ayrıştırılmadan atılır. Aşama 1a'daki "öğrencide gelen port yok" ilkesi 1b'de bu tek istisnayla güncellenir.
@@ -897,7 +899,7 @@ Okulda (bu PC'de değil): 15 PC'ye 1080p yayında bant, öğretmen/öğrenci CPU
 | `freeze status` | Şimdiki / sonraki açılış durumu, korunan birimler, overlay doluluğu, kalıcı overlay ayarı, istisnalar, bakım modu, kanarya sonucu |
 | `freeze teardown` | `freeze setup`'ı tamamen geri alır (aşağıda). Onaylı, yüksek etkili |
 
-**Bakım modu (`freeze servicing`) ayrıntısı:**
+**Bakım modu (`freeze servicing`) ayrıntısı (yapılmadı):**
 - Girişte `freeze on`'un kapattığı güncelleme engellerini (`NoAutoUpdate`, Teslim İyileştirme, Store) geçici olarak kaldırır; aksi halde bakım modunda güncelleme inmeyebilir. Bakım bitip filtre geri açılınca engeller yeniden uygulanır. Defender tanımları da bu turda güncellenir.
 - UWF bakım modu güncellemeleri kendi oturumuyla kurar (Microsoft belgesine göre ayrı bir bakım hesabıyla otomatik oturum açar). Öğrenci hesabının otomatik oturumuyla çakışıp çakışmadığı pilotta denenir; çakışıyorsa servis bakım süresince öğrenci otomatik oturumunu askıya alır ve sonunda geri koyar. Bakım sırasında ekranda "Güncelleniyor" kilidi durur.
 - Zaman aşımında (ör. 90 dk) sunucu alarm verir (siyah ekranda kalma riski, aşağıdaki risk tablosu).
@@ -957,7 +959,7 @@ Yedek dondurma yöntemi yoktur (2026-12-15 kararı; profil sıfırlama gibi kıs
 UWF'yi her yönetici kapatabilir (parola koruması yok) ve öğrenci hesabı yönetici kalır (2026-12-15 kararı). Bu yüzden amaç engellemek değil, **öğretmenin mutlaka görmesi ve tek tıkla düzeltmesi** (2026-12-15 kararı).
 
 **Tespit (istemci):**
-- Servis UWF durumunu (`UWF_Filter`: şimdiki ve sonraki açılış) her 15 sn'de bir okur. Değişiklik görür görmez beklemeden `freeze_state` olayı gönderir (ping'i beklemez).
+- Servis UWF durumunu (`UWF_Filter`: şimdiki ve sonraki açılış) her 15 sn'de bir okur. Değişiklik görür görmez beklemeden `freeze_state` olayı gönderir (ping'i beklemez). *(Kodda, 2026-12-22: durum art arda 20 kez, yani yaklaşık 5 dk okunamazsa 5 dk'da bir denenir; okunabildiği ilk anda ve "UWF Kur" / dondurma komutunda 15 sn'ye döner.)*
 - Değişikliği ELab'ün kendisi yapmadıysa (öğretmenin `freeze off`'u, güncelleme akışı, `servicing` dışında) **izinsiz** olarak işaretler.
 - Yakalanan durumlar: "sonraki açılışta kapalı" (`uwfmgr filter disable`, henüz yeniden başlatılmadı), "şu an kapalı" (yeniden başlatılmış, PC korumasız), korunan birimlerden `C:`'nin veya dondurulması seçilmiş bir ek birimin ELab dışında çıkarılması, kalıcı overlay'in açılması, kanarya hatası.
 - Öğrenci servisi de durdurursa: o oturumdaki değişiklik overlay'de olduğu için yeniden başlatmada geri döner, servis açılışta yine çalışır ve "şu an kapalı" durumunu bildirir. Bu arada kart "istemci kapatıldı" uyarısı verir.
@@ -1004,9 +1006,9 @@ UWF'yi her yönetici kapatabilir (parola koruması yok) ve öğrenci hesabı yö
 
 **Kapatınca:** ilke kaldırılır, sürücü başlangıç türleri eski değerine (`3`) döner, devre dışı bırakılan aygıtlar yeniden etkinleştirilir. Önceki değerler `%ProgramData%\ELabIstemci\restrict-state.json`'da tutulur; dosyayı USB engeli **ilk kez açılırken** kısıtlama modülü oluşturur (`freeze setup`'a bağlı değil, Pro'da da çalışır). Takılı bellek görünmezse öğrenci çıkarıp yeniden takar.
 
-**Öğretmenin kendi USB'si:** kartta "Bu PC'de USB'ye izin ver: 30 dk / ders sonuna kadar". Süre dolunca engel kendiliğinden geri gelir; izin audit'e yazılır.
+**Öğretmenin kendi USB'si (yapılmadı):** kartta "Bu PC'de USB'ye izin ver: 30 dk / ders sonuna kadar". Süre dolunca engel kendiliğinden geri gelir; izin audit'e yazılır.
 
-**Bildirim:** öğrenci engelli PC'ye USB takınca istemci `restrict_event` gönderir; kartta 10 dk görünen sarı "USB takıldı (engellendi) 10:42" etiketi çıkar. Aygıtın yalnız türü ve markası/modeli gönderilir (seri numarası gönderilmez); geçmiş tutulmaz, audit'te yalnız sayı.
+**Bildirim (yapılmadı):** öğrenci engelli PC'ye USB takınca istemci `restrict_event` gönderir; kartta 10 dk görünen sarı "USB takıldı (engellendi) 10:42" etiketi çıkar. Aygıtın yalnız türü ve markası/modeli gönderilir (seri numarası gönderilmez); geçmiş tutulmaz, audit'te yalnız sayı.
 
 **Kurcalama:** ilke değeri, `USBSTOR`/`UASPStor` başlangıç türü 15 sn'de bir okunur; değişmişse geri yazılır ve kartta turuncu "USB engeli kurcalandı" uyarısı çıkar (`usb_tamper`, okundu sayılana kadar kalır; dondurmadaki kırmızı uyarıdan hafif, çünkü servis kendiliğinden düzeltir). Bir komut veya acil panel işlemi sürerken USB, internet, site ve dondurma denetimi o turda atlanır; yoksa denetçi yeni kaldırılan engeli geri koyabilirdi.
 
@@ -1110,17 +1112,17 @@ Dosya dağıtımı, toplama ve tek PC dosya aktarımı öğretmenin ders akış�
 - **Hiç erişilemeyen yer:** `C:\ProgramData\ELabIstemci\` (istemci anahtarları, `policy.json`): buradan okunamaz da.
 
 #### Tek pencere (2026-12-22 kararı)
-Gönderme, toplama ve tek PC aktarımı ayrı pencereler değil, iki bölmeli **tek pencerededir** (`server-ui/src/file_manager.rs`):
-- **Sol:** öğretmen PC'sinin diski (geri/ileri/yukarı, yol, arama, sıralama, çoklu seçim).
-- **Sağ, "Tüm sınıf":** hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur) ve PC listesi; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır.
-- **Sağ, tek PC:** o PC'nin diski; klasöre girme, yeni klasör, yeniden adlandırma, silme.
-- Sürükle-bırak iki yönde ve Windows Gezgini'nden sağ bölmeye çalışır. Kaydet uyarısı, kilit, tür ve kayıt yeri "Seçenekler" altındadır.
+Gönderme, toplama ve tek PC aktarımı ayrı pencereler değil, **tek pencerededir** (`server-ui/src/file_manager.rs`):
+- Üstte üç iş ayrıdır: **Sınıfa gönder**, **Sınıftan topla**, **Tek bilgisayar**. Alt satır düğmenin ne yapacağını ya da neyin eksik olduğunu yazar; aktarım sürerken hız, miktar ve (göndermede) kalan süre, bitince sonuç görünür.
+- **Sınıfa gönder:** solda öğretmen PC'sinin klasörleri gezilir (yanda Masaüstü, Belgeler, İndirilenler ve diskler), altında gönderilecekler listesi durur. İşaretlenen dosya ve klasörler bu listeye girer ve klasör değişse de kalır; Windows Gezgini'nden de sürüklenebilir. Sağa sürüklenen hemen gönderilir. Dosya/klasör seçme penceresi kullanılmaz (2026-12-22 kararı: klasörler pencerenin içinde görünür). Aynı adlı ikinci öğe eklenmez, 64 MB'ı aşan dosya kırmızı görünür ve gönderimi durdurur. Sağda hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur, elle yazma yalnız "Başka klasör…" ile açılır) ve PC listesi vardır; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır. Kapalı PC'ler tek satırda toplanır.
+- **Tek bilgisayar:** solda öğretmen PC'sinin diski (Masaüstü'nde açılır; geri/ileri/yukarı, yol, arama, sıralama, çoklu seçim), sağda o PC'nin diski (klasöre girme, yeni klasör, yeniden adlandırma, silme). Sürükle-bırak iki yönde ve Windows Gezgini'nden sağa çalışır.
+- **Sınıftan topla:** solda klasör, kayıt yeri (Windows'un klasör seçme penceresinden), kaydet uyarısı ve kilit seçimi, sağda PC listesi vardır; dosya türü sorulmaz, program ve kısayol dışındaki her dosya alınır (tür süzgeci yalnız `elabctl`'de), atlanan program/kısayol sonuçta not olarak yazar; "İçine bak" bir PC'nin o klasörünü açar.
 - Bir PC'de hata olursa "Başarısızlara yeniden gönder" yalnız o PC'lere, yalnız eksik dosyaları gönderir.
 - Klasör eşitleme ve uzaktan dosya düzenleme yoktur.
 
 #### 1. Dosya gönder
 - Dosya ve/veya klasör seçilir, hedef klasör ve PC'ler belirlenir, "Gönder" denir. Tek seferde en çok 500 dosya, dosya başına 64 MB, toplam 200 MB.
-- **Var olan dosya:** "üzerine yaz / atla / yeni adla kaydet" pencerenin altında bir kez seçilir (varsayılan: yeni adla kaydet), hepsine uygulanır. Eski istemci yalnız üzerine yazabildiği için diğer seçeneklerde güncellenmesi istenir. Hedef klasör gönderimden önce boşaltılmaz (2026-12-15 kararı).
+- **Var olan dosya:** "üzerine yaz / atla / yeni adla kaydet" hedef klasörün altında bir kez seçilir (varsayılan: yeni adla kaydet), hepsine uygulanır. Eski istemci yalnız üzerine yazabildiği için diğer seçeneklerde güncellenmesi istenir. Hedef klasör gönderimden önce boşaltılmaz (2026-12-15 kararı).
 - Sunucu son gönderimi (klasör, dosya adları, PC'ler) hatırlar; "Topla" penceresi bunları hazır getirir.
 - **Taşıma:** 3 veya daha fazla PC'ye giden 5 MB'tan büyük gönderim `crates/stream` içindeki **blok bazlı güvenilir çok noktaya yayın** kipini kullanır (1–4 MB RaptorQ kaynak blokları, AES-256-GCM, blok bazlı bitmap NACK/tamamlama TLS'ten, en yavaş PC'nin disk yazma hızına göre hız sınırı/backpressure — 1b'deki kayıplı gerçek zamanlı video akışından ayrıdır). Örneğin 15 PC'ye 500 MB ağdan tek kez gider. Daha küçük gönderimler ve çok noktaya yayının çalışmadığı ağ, TLS toplu veri kuyruğundan 16 KB parçalarla gider. Kilit, mesaj gibi komutlar aktarım sürerken bekletilmez.
 - **Ekran yayınıyla aynı anda:** öğretmen ekranı yayınlanırken çok noktaya yayınla dosya da gönderilirse yayın önceliklidir; dosya aktarımı kalan banda göre hız sınırıyla (pacing) gider, yayın takılmaz.

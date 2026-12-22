@@ -61,6 +61,7 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken d
 ## Güncelleme (otomatik, GitHub'dan)
 - Öğretmen PC'deki **ELabGuncelleyici** servisi GitHub Releases'ı açılıştan 30 dk sonra ve günde bir yoklar; yeni sürümü indirir, Ed25519 imzasını doğrular ve hazır bekletir.
 - En üst barda **"↻ ELab X hazır — Yeniden başlat"** düğmesi çıkar. Tıklayınca kurulum UAC sormadan yapılır ve ELab yeni sürümle açılır (10–20 sn; bilgisayar yeniden başlamaz).
+- Güncellemeden sonraki ilk açılışta **"ELab güncellendi"** penceresi yeni sürümde eklenenleri, düzeltilenleri ve çıkarılanları bir kez gösterir. Sonradan: **Ayarlar → Bakım → Sürüm notları**.
 - Öğretmen ELab'ı güncellenince öğrenci PC'leri **kendiliğinden ve yeniden başlatmadan** güncellenir: yeni `elab-client.exe` yerine konur, dondurma açıksa `uwfmgr file commit` ile kalıcı yapılır; 2 dk içinde bağlanmazsa eski sürüme dönülür. Öğrencinin açık çalışması etkilenmez.
 - **Ayarlar → Bakım → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**).
 - GitHub'a yalnız sürüm sorgusu gider; okul, PC veya öğrenci bilgisi gönderilmez. Öğrenci PC'leri internete çıkmaz, paketi öğretmen PC'sinden alır.
@@ -69,10 +70,10 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken d
 
 > **İlk kurulum:** GitHub'dan çıkan ilk sürüm her PC'ye bir kez elle kurulur (`ELab-Setup.exe`); sonrası otomatiktir.
 
-Dallar, ön sürümler ve sürüm çıkarma: [docs/GELISTIRME.md](docs/GELISTIRME.md).
+Dallar, ön sürümler ve sürüm çıkarma: [docs/GELISTIRME.md](docs/GELISTIRME.md). Sürüm notları: [CHANGELOG.md](CHANGELOG.md).
 
 ## Acil Durum Paneli
-Öğrenci ekranında kilit açma için yerel panel: **`Ctrl+Shift+F7`** (kilitliyken de çalışır).
+Öğrenci ekranında kilit açma için yerel panel: **`Ctrl+Shift+F7`** (kilitliyken ve tam ekran yayında da çalışır).
 - Parola **en az 10 karakter**, Argon2id (PHC) olarak saklanır; düz metin hiçbir yerde tutulmaz.
 - Parola yalnız sunucudan yayınlanan PHC özetiyle **çevrimdışı** doğrulanır.
 - Ayar: `elabctl emergency-password --password-stdin` (parola süreç listesinde görünmesin diye argüman kabul edilmez) veya arayüzdeki Ayarlar kartı.
@@ -138,19 +139,19 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 4. Eski kayıtlı PC'ler **yeniden kaydedilir** (iş 7): eski kayıtlarda `cert_sha256` ve kaldırma sırrı yoktur.
 
 **B. mTLS ve temel kontroller**
-5. `elabctl info`, `elabctl hosts`, `elabctl bench lock --all` → p50/p95 mantıklı.
-6. `elabctl lock --all` / `unlock`, `message --text "..." --all`, `power reboot --all`.
-7. `Ctrl+Shift+F7` acil panosu: doğru parola açar, yanlış parola reddeder (çevrimdışı Argon2id).
+5. `elabctl info`, `elabctl hosts`, `elabctl bench lock --all` → PC başına süre ve p50/p95 mantıklı; ölçümden sonra ekranlar açık, önceden kilitli PC kilitli kalmalı.
+6. `elabctl lock --all` (kilitliyken yazılanlar arkadaki programa geçmemeli) / `unlock`, `message --text "..." --all`, `power reboot --all`.
+7. `Ctrl+Shift+F7` acil panosu, kilitliyken ve tam ekran yayında da: doğru parola açar, yanlış parola reddeder (çevrimdışı Argon2id).
 8. `elabctl emergency-password --password-stdin` → tüm PC'lere yayılır.
 
 **C. Dondurma ve O:**
 9. `elabctl freeze setup --all --dondur D: --folder-size 1GB` → UWF kurulur, O: oluşur; yeniden başlatma sonrası canary temiz. Arayüzden: `UWF Kur` → `D:` varsa satırda sorulur → yeniden başlatma → `Kurulumu tamamla`.
 10. Dondurulmuş PC'de `C:\`'ye dosya yaz → yeniden başlat → dosya **gitmiş** olmalı (canary).
 11. `elabctl freeze volumes --all --acik D:`, `freeze exclude --add --path C:\Veri`, `freeze commit --path C:\Veri`.
-12. `elabctl freeze servicing --host PC-01` → bakım modu; `elabctl freeze teardown --host PC-01` → WFP/hosts/USB/Winlogon temiz.
+12. `elabctl freeze teardown --host PC-01` → WFP/hosts/USB/Winlogon temiz.
 
 **D. Kısıtlamalar**
-13. `usb block --all`, `usb allow --for 30m --all` → 30 dk sonra USB kendiliğinden yeniden kilitlenir.
+13. `usb block --all` → USB bellek görünmez; `usb unblock --all` geri açar.
 14. `internet off --all` → yalnız öğretmen IP'sine erişim; `internet on --all` geri açar.
 15. `sites add <alan>` + `sites on --all` → hosts engeli; `sites export yedek.json` / `sites import yedek.json`. Engel açıkken `sites add` ile eklenen alan hemen etkili olmalı.
 
@@ -162,8 +163,8 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
     - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
 18. **Dosyalar** penceresi:
-    - Tüm sınıf: soldan dosya ve klasör seçilip gönderilir; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
-    - Tüm sınıf: kaydet uyarısı açıkken ve kapalıyken 5'ten fazla PC'den toplanır; "Klasörü aç" doğru klasörü açar.
+    - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; 64 MB'tan büyük dosya kırmızı görünmeli ve gönderimi durdurmalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
+    - Tüm sınıf: kaydet uyarısı açıkken ve kapalıyken 5'ten fazla PC'den toplanır; "Alınanları aç" doğru klasörü açar.
     - Tek PC: diskinde gezilir, dosya iki yöne sürüklenir, klasör oluşturulur, adı değiştirilir, silinir. Öğrencide "Öğretmen dosyalarına erişiyor" görünür. `C:\Windows` ve `C:\Program Files` listede olmamalı.
     - Windows Gezgini'nden sağ bölmeye dosya bırakılır.
 19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB, toplam 4 GB; aynı anda 4 PC).

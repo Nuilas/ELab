@@ -123,12 +123,13 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [x] Hub, öncelikli yazma kuyruğu (kontrol > 16 KB toplu veri parçaları), `TCP_NODELAY`, 15 sn ping / 60 sn okuma zaman aşımı.
 - [x] Kalıcı depolama: `clients.json`, `layout.json`, `audit.log` (dönemlik saklama, JSON satırları), kalıcı uyarı deposu.
 - [x] Kayıt modu yöneticisi (6 haneli bellek içi kod, 2 saat zaman aşımı, 5 yanlışta yenileme + uyarı).
-- [x] Wake-on-LAN gönderici (UDP 9/7, alt ağ yayını + `255.255.255.255`, 30 sn sonra `wol_relay` yedeği).
+- [x] Wake-on-LAN gönderici (UDP 9/7, alt ağ yayını + `255.255.255.255`).
+- [ ] Wake-on-LAN yedeği: 30 sn içinde bağlanmayan PC için çevrimiçi bir öğrenci PC'sinden `wol_relay`.
 - [x] MCP onay kuyruğu (60 sn zaman aşımı; `power`, `freeze_set`, `show_start`, kısıtlama kaldırma, 10 dakikada >3 PC).
 - [x] REST API (`axum`, `127.0.0.1:7080`): sabit zamanlı Bearer token, `Host` başlığı denetimi, 64 KB gövde sınırı, dar kapsamlı `mcp.token`.
 
 #### 3. İstemci (`crates/client`)
-- [x] **Session 0 Servis (`src/service/`):** bağlantı döngüsü (son IP → UDP keşif CA özetiyle → makine adı; 1–30 sn üstel bekleme), komut yürütme (idempotent), güç (`InitiateShutdownW` anında / `WTSLogoffSession`), `wol_relay`, Olay Günlüğü 7036/7034 kapanma tespiti.
+- [x] **Session 0 Servis (`src/service/`):** bağlantı döngüsü (son IP → UDP keşif CA özetiyle → makine adı; 1–30 sn üstel bekleme), komut yürütme (idempotent), güç (`InitiateShutdownW` anında / `WTSLogoffSession`), Olay Günlüğü 7036/7034 kapanma tespiti.
 - [x] **Kullanıcı Jetonlu Yardımcı (`src/ui/` + `src/ipc/`):**
   - Servis yardımcıyı **oturum kullanıcısının jetonuyla** (`WTSQueryUserToken` + `CreateProcessAsUser`) başlatır; SYSTEM GUI penceresi açılmaz (LPE önlemi).
   - Named pipe `\\.\pipe\elab-ui`: ACL SYSTEM + aktif oturum SID; servis `GetNamedPipeClientProcessId` ile yalnızca kendi başlattığı yardımcı PID'ini kabul eder.
@@ -154,7 +155,8 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - UWF açık PC'lerde (Aşama 2 ile devreye girer) geçici `Winlogon\Shell` (`elab-client.exe ui --updating` → işlem/hata/zaman aşımında `explorer.exe` geri yükleme garantili) + UWF kapat → güncelle → doğrula → UWF aç + WoL ile açılanları sonunda kapat.
 
 #### 5. CLI & MCP (`crates/elabctl`)
-- [x] `clap` alt komutları: `hosts`, `lock`, `unlock`, `message`, `layout`, `screenshot`, `power`, `wake`, `bench`, `revoke`, `uninstall`, `uninstall-code`, `info`, `enroll`, `backup`, `update`, `mcp`.
+- [x] `clap` alt komutları: `hosts`, `lock`, `unlock`, `message`, `power`, `wake`, `bench`, `info`, `enroll`, `update`, `mcp`.
+- [ ] Eksik alt komutlar: `layout`, `screenshot`, `revoke`, `uninstall`, `uninstall-code`, `backup`, `freeze servicing`, `usb allow` (tam liste plan §9.1).
 - [x] `--json`, `--dry-run`, sabit çıkış kodları (`0/1/2/3/4`), `X-Lab-Actor` başlığı.
 - [x] `elabctl mcp` (stdio üzerinde kendi küçük JSON-RPC katmanımız; `rmcp` kullanılmıyor): dar yetkili `mcp.token`, KVKK gereği `screenshot` varsayılan kapalı.
 
@@ -193,7 +195,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
     6. `LabVeri` içinde **yalnız kurulumda** sabit boyutlu VHDX oluştur (`--folder-size`, varsayılan 1 GB; sonradan canlı büyütme yok) → `O:` "Ödevlerim" + NTFS `FILE_EXECUTE` reddi + AppLocker yol reddi.
     7. `%ProgramData%\ELabIstemci\` UWF istisnası + **NTFS `FILE_EXECUTE` reddi + AppLocker yol reddi** + beklenmeyen dosya denetimi (güncelleme `C:\Program Files\ELab\`'dan çalıştığı için etkilenmez).
     8. `Client-UnifiedWriteFilter` etkinleştir → yeniden başlat (filtre kapalı başlar).
-  - `freeze on/off/servicing/commit/exclude/volumes/status/teardown` (8 GB disk overlay, %70/%90 eşik, kalıcı overlay kapalı, `NoAutoUpdate=1`/Store/tarayıcı güncelleyicileri kapalı, Defender tanımları açık).
+  - `freeze on/off/commit/exclude/volumes/status/teardown` (bakım modu `servicing` yapılmadı; 8 GB disk overlay, %70/%90 eşik, kalıcı overlay kapalı, `NoAutoUpdate=1`/Store/tarayıcı güncelleyicileri kapalı, Defender tanımları açık).
   - **Kanarya doğrulaması:** her donuk birime açılışta kanarya dosyası yazılır; sonraki açılışta hâlâ duruyorsa kırmızı `canary=fail` alarmı.
   - **Kurcalama tespiti:** 15 sn'de bir UWF şimdiki/sonraki açılış, birim listesi ve kalıcı overlay kontrolü; izinsiz değişiklikte anında `freeze_state` olayı.
 - [x] `crates/server-ui` **Dondurma & O:** görünümü (Deep Freeze Enterprise tarzı KPI kartları, birim/kanarya/overlay/`O:` tablosu, kapanmayan kırmızı şerit, tek tık `Yeniden dondur → Şimdi / Ders sonunda` `Dialog`, `freeze setup` birim seçici sihirbazı).
@@ -245,7 +247,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
     2. Yüksek (`BLOCK`): Tespit edilen veya elle girilen okul proxy `adres:port`'u.
     3. Orta (`PERMIT`): RFC1918 özel aralıklar, link-local, ULA, DHCP/yayın/multicast.
     4. En düşük (`BLOCK`): Kalan tüm giden IPv4/IPv6.
-    - `freeze servicing` sırasında geçici açılır; 15 sn kurcalama denetimi; kaldırma/`teardown`/acil panel `restrict-state.json` bozuk olsa bile sabit GUID ile WFP katmanını siler.
+    - 15 sn kurcalama denetimi; kaldırma/`teardown`/acil panel `restrict-state.json` bozuk olsa bile sabit GUID ile WFP katmanını siler.
   - **Site engelleme (`hosts.rs`):** İlk açılışta `hosts.orijinal` yedeği; her güncellemede özgün içerik + ELab bölümü (`0.0.0.0` / `::`, alan adı doğrulama + punycode, 5000 satır sınırı) baştan yazılır → UWF açıksa `UWF_Volume.CommitFile` + `DnsFlushResolverCache`. İsteğe bağlı "Kontrol et" komutu; proxy'li ağda uyarı.
   - **Web kamerası kapatma** (tasarımı Aşama 3 başında netleştirilir).
 - [x] `crates/server-ui` **Kısıtlamalar** görünümü (3 durum kartı, canlı doğrulamalı Engelli Siteler tablosu, `.txt` içe/dışa aktar, PC başına sürüm + `Kontrol et`, kart rozetleri).
@@ -279,7 +281,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - Donuk birim uyarısı ve kapat/yeniden başlat öncesi "toplanmamış gönderim" uyarısı.
   - **MCP'ye tamamen kapalı.**
 - [x] `crates/server-ui` **Dosyalar** görünümü:
-  - Tek pencere (`file_manager`): solda öğretmen diski, sağda tüm sınıf (PC başına ilerleme ve sonuç, yalnız başarısızlara yeniden gönderme, 30 sn kaydet geri sayımı) ya da tek PC'nin diski (gezinme, yeni klasör, yeniden adlandırma, kalıcı silme, iki yönlü sürükle-bırak).
+  - Tek pencere (`file_manager`), üç kip: sınıfa gönder, sınıftan topla, tek bilgisayar. Solda öğretmen diski ve gönderilecekler listesi (toplamada ne toplanacağı), sağda sınıf (hız, PC başına ilerleme ve sonuç, yalnız başarısızlara yeniden gönderme, 30 sn kaydet geri sayımı) ya da tek PC'nin diski (gezinme, yeni klasör, yeniden adlandırma, kalıcı silme, iki yönlü sürükle-bırak).
 
 **Aşama 4 Pilot & Kabul Ölçütleri:**
 - 15 PC'ye 500 MB gönderim tek akışta tamamlanır; multicast kapalı ağda TLS'ye düşer.
