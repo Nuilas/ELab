@@ -32,7 +32,7 @@ pub static PLUS: Icon = Icon {
 pub static SETTINGS: Icon = Icon {
     name: "lk-settings",
     view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6.8 2.1H9.2L9.5 3.6C9.9 3.7 10.3 3.9 10.6 4.1L11.9 3.3L13.5 4.9L12.7 6.2C12.9 6.5 13.1 6.9 13.2 7.3L14.7 7.6V10L13.2 10.3C13.1 10.7 12.9 11.1 12.7 11.4L13.5 12.7L11.9 14.3L10.6 13.5C10.3 13.7 9.9 13.9 9.5 14L9.2 15.5H6.8L6.5 14C6.1 13.9 5.7 13.7 5.4 13.5L4.1 14.3L2.5 12.7L3.3 11.4C3.1 11.1 2.9 10.7 2.8 10.3L1.3 10V7.6L2.8 7.3C2.9 6.9 3.1 6.5 3.3 6.2L2.5 4.9L4.1 3.3L5.4 4.1C5.7 3.9 6.1 3.7 6.5 3.6L6.8 2.1Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/>"#,
+    body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6.32 3.4L6.63 1.54H9.37L9.68 3.4A4.9 4.9 0 0 1 11.15 4.25L12.9 3.58L14.28 5.96L12.83 7.15A4.9 4.9 0 0 1 12.83 8.85L14.28 10.04L12.9 12.42L11.15 11.75A4.9 4.9 0 0 1 9.68 12.6L9.37 14.46H6.63L6.32 12.6A4.9 4.9 0 0 1 4.85 11.75L3.1 12.42L1.72 10.04L3.17 8.85A4.9 4.9 0 0 1 3.17 7.15L1.72 5.96L3.1 3.58L4.85 4.25A4.9 4.9 0 0 1 6.32 3.4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/>"#,
 };
 
 pub static LOCK: Icon = Icon {

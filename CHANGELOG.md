@@ -14,6 +14,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 ### Düzeltildi
 
 - Toplanan dosyaların klasör adı seçeneği anlaşılır oldu: bilgisayar adıyla ya da öğrenci adıyla.
+- Ayarlar simgesi yenilendi.
 
 ### Çıkarıldı
 
