@@ -32,7 +32,7 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
 
 ## Ana Ekran
-Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Kime gideceği sol üstte yazar.
+Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Seçilenler kartlarda işaretli durur ve sağ panelde yazar.
 
 | İş | Nasıl |
 |---|---|
@@ -46,7 +46,7 @@ Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince
 | Ders sonu | **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkar |
 | Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
 
-Süren işler (yayın, kilit, internet engeli) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
+Süren işler (yayın, kilit) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
 
 ## Ekran Yayını
 Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.

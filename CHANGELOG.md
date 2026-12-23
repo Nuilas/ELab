@@ -18,6 +18,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 ### Çıkarıldı
 
 - Süre düğmesi ve öğrenci ekranındaki geri sayım.
+- İnternet kapatılınca kartların üstünde çıkan bildirim; durum İnternet düğmesinde yazıyor.
+- Sol üstte komutun kime gideceğini yazan kutu; seçilen bilgisayarlar kartlarda ve sağ panelde görünüyor.
 - Dosya gönderirken dosya başına 64 MB ve toplam 200 MB sınırı.
 
 ## [0.2.0] - 2026-12-23

@@ -529,7 +529,6 @@ mod tests {
         let rt = headless_rt();
         assert!(rt.find("title-bar").is_some());
         assert!(rt.find("ribbon-bar").is_some());
-        assert!(rt.find("target-box").is_some());
         assert!(rt.find("details-panel").is_some());
         assert!(rt.find("settings-modal-dialog").is_none());
         assert!(rt.find("alarm-banner").is_some());
@@ -1029,8 +1028,11 @@ mod tests {
         assert!(rt.state.broadcast_active);
         assert_eq!(rt.state.broadcast_targets, vec!["PC-01".to_owned(), "PC-04".to_owned()]);
 
-        click(&mut rt, "act-select-none");
+        click(&mut rt, "many-none");
         assert!(rt.state.selected_ids.is_empty());
+        click(&mut rt, "pc-PC-01");
+        click(&mut rt, "act-select-none");
+        assert!(rt.state.selected_ids.is_empty(), "one PC can be let go from its panel");
         click(&mut rt, "act-select-all");
         assert_eq!(rt.state.selected_ids.len(), 14);
         assert!(!rt.state.is_selected("PC-09"), "only those shown");
@@ -1044,8 +1046,7 @@ mod tests {
         click(&mut rt, "pc-PC-03");
         click(&mut rt, "act-wan");
         assert!(rt.state.pcs.iter().all(|p| p.wan_blocked == (p.id == "PC-03")));
-        assert!(rt.find("internet-banner").is_some());
-        click(&mut rt, "now-internet");
+        click(&mut rt, "act-wan");
         assert!(rt.state.pcs.iter().all(|p| !p.wan_blocked));
     }
 

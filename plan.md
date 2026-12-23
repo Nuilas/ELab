@@ -345,16 +345,16 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 
 ## 8. Sunucu (öğretmen uygulaması — arayüz ve kullanım)
 
-**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar, komutun kime gideceğini her an görür ve ders sırasında ana ekrandan çıkmaz.
+**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar ve ders sırasında ana ekrandan çıkmaz.
 
 **Dört ilke:**
 1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
-2. **Önce hedef.** Sol üstteki kutu komutun kime gideceğini yazar. Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
-3. **Durum görünür kalır.** Süren her şey (yayın, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
+2. **Önce hedef.** Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Seçim kartlarda ve sağ panelde görünür; sol üstteki hedef kutusu kaldırıldı (2026-12-23 kararı). Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
+3. **Durum görünür kalır.** Süren her şey (yayın, kilit, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. İnternet, USB ve site engelini kendi düğmeleri yazar; şeritte ayrıca bildirim çıkmaz (2026-12-23 kararı). Bildirim baloncuğuyla kaybolmaz.
 4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, hosts gibi terimler yer almaz.
 
 **Ana ekran:**
-- **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
+- **Komut çubuğu:** Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
 - **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
 - **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Fare tekerleği kartları büyütüp küçültür (en çok 960 piksel, öğrenciden gelen görüntünün genişliği); `Shift` ile tekerlek kaydırır. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
 - **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
