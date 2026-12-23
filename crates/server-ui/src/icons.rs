@@ -155,12 +155,6 @@ pub static MUTE: Icon = Icon {
     body: r#"<path d="M2.5 6.2H4.8L8 3.5V12.5L4.8 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.5 6.3L13.9 9.7M13.9 6.3L10.5 9.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-pub static CLOCK: Icon = Icon {
-    name: "lk-clock",
-    view: 16.0,
-    body: r#"<path d="M8 4.8V8L10.2 9.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
 pub static GLOBE: Icon = Icon {
     name: "lk-globe",
     view: 16.0,

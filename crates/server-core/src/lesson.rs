@@ -1,46 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lesson countdown and the teacher's own saved lists.
+//! The teacher's own saved lists and window settings.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
-use elab_proto::messages::{ClientAction, MAX_TIMER_SECS};
+use elab_proto::messages::ClientAction;
 use elab_proto::validate::{ValidationError, validate_lesson_url, validate_program};
 use serde::{Deserialize, Serialize};
-
-/// Running countdown. The server keeps it so that a PC that restarts gets the time that is left.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LessonTimer {
-    pub ends_at: Instant,
-    pub text: String,
-    /// `None`: the whole class, also PCs that connect later.
-    pub hosts: Option<Vec<String>>,
-}
-
-impl LessonTimer {
-    pub fn new(seconds: u32, text: &str, hosts: Option<Vec<String>>) -> Self {
-        let seconds = seconds.clamp(1, MAX_TIMER_SECS);
-        Self {
-            ends_at: Instant::now() + Duration::from_secs(u64::from(seconds)),
-            text: elab_proto::sanitize_display_text(text.trim(), 80),
-            hosts,
-        }
-    }
-
-    pub fn left_secs(&self) -> u32 {
-        let left = self.ends_at.saturating_duration_since(Instant::now());
-        u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(MAX_TIMER_SECS)
-    }
-
-    /// What this PC is sent when it connects while the countdown runs.
-    pub fn action_for(&self, host_id: &str) -> Option<ClientAction> {
-        let meant = self.hosts.as_ref().is_none_or(|ids| ids.iter().any(|id| id == host_id));
-        let seconds = self.left_secs();
-        (meant && seconds > 0).then(|| ClientAction::Timer { seconds, text: self.text.clone() })
-    }
-}
 
 /// A page or program the teacher opens on the student PCs again and again.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,20 +64,6 @@ pub struct TeacherPrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_late_pc_gets_the_time_that_is_left() {
-        let all = LessonTimer::new(300, " Etkinlik ", None);
-        assert!(matches!(
-            all.action_for("PC-01"),
-            Some(ClientAction::Timer { seconds: 299..=300, text }) if text == "Etkinlik"
-        ));
-        let some = LessonTimer::new(300, "", Some(vec!["PC-02".into()]));
-        assert!(some.action_for("PC-01").is_none());
-        assert!(some.action_for("PC-02").is_some());
-        let over = LessonTimer { ends_at: Instant::now(), ..all };
-        assert!(over.action_for("PC-01").is_none());
-    }
 
     #[test]
     fn saved_items_are_checked_again_before_they_are_sent() {

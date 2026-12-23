@@ -396,7 +396,6 @@ const SCENES: &[Scene] = &[
     ("several", |s: &mut AppState| s.select_group("Ön sıra")),
     ("palette", AppState::open_palette),
     ("message", |s: &mut AppState| s.open_tool(class::Tool::Message)),
-    ("timer", |s: &mut AppState| s.open_tool(class::Tool::Timer)),
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
     ("shortcuts", |s: &mut AppState| s.open_tool(class::Tool::Shortcuts)),
     ("two-pcs", |s: &mut AppState| s.pcs.truncate(2)),
@@ -443,7 +442,6 @@ const SCENES: &[Scene] = &[
     ("lesson", |s: &mut AppState| {
         s.mcp_pending_approval = None;
         s.toggle_broadcast();
-        s.start_timer(10);
     }),
     ("calm", |s: &mut AppState| {
         s.mcp_pending_approval = None;
@@ -1052,22 +1050,11 @@ mod tests {
     }
 
     #[test]
-    fn small_windows_open_and_send() {
+    fn a_small_window_opens_from_the_command_bar() {
         let mut rt = headless_rt();
-        for (button, field) in [("act-msg-modal", "inp-message"), ("act-timer", "inp-timer-minutes")] {
-            click(&mut rt, button);
-            rt.frame(1.0);
-            assert!(rt.find(field).is_some(), "{field}");
-            rt.state.close_tool();
-            rt.invalidate();
-            rt.frame(2.0);
-        }
-        rt.click("act-timer");
-        rt.click("timer-10");
-        assert!(rt.state.timer.as_ref().is_some_and(|t| t.left_secs() > 590));
-        assert!(rt.find("timer-banner").is_some());
-        rt.click("timer-stop");
-        assert!(rt.state.timer.is_none());
+        click(&mut rt, "act-msg-modal");
+        rt.frame(1.0);
+        assert!(rt.find("inp-message").is_some());
     }
 
     #[test]

@@ -233,8 +233,6 @@ pub enum PipeCommand {
     RemoteInput { event: elab_proto::messages::RemoteInputMsg },
     /// Answered with `PipeReply::ToolResult`.
     Tool { id: u64, tool: LessonTool },
-    /// Countdown on the screen; 0 seconds removes it.
-    Timer { seconds: u32, text: String },
     Ping,
 }
 

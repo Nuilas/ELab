@@ -24,7 +24,7 @@ use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
     FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
     FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, HelloMsg,
-    MAX_LISTING_ENTRIES, MAX_TIMER_SECS, NO_USER_ON_SCREEN, PingMsg,
+    MAX_LISTING_ENTRIES, NO_USER_ON_SCREEN, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
 use elab_proto::validate::{ensure_not_system_folder, validate_lesson_url, validate_program};
@@ -425,16 +425,6 @@ pub fn execute_command(
         }
         ClientAction::Mute { on } => {
             ui_pipe.run_tool(LessonTool::Mute { on }, TOOL_WAIT, crate::win::has_logged_on_user)
-        }
-        ClientAction::Timer { seconds, text } => {
-            let seconds = seconds.min(MAX_TIMER_SECS);
-            ui_pipe.send(&PipeCommand::Timer { seconds, text: text.chars().take(80).collect() });
-            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
-                _ if seconds == 0 => Ok("sayaç kaldırıldı".into()),
-                ScreenDelivery::Delivered => Ok("sayaç gösterildi".into()),
-                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; sayaç oturum açılınca gösterilecek")),
-                ScreenDelivery::NoHelper => Err("sayaç ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
-            }
         }
         ClientAction::Screenshot => {
             ui_pipe.request_screenshot();

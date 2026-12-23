@@ -159,7 +159,6 @@ pub struct LiveSessions {
     pub bundled_client: Option<crate::update_job::BundledClientPackage>,
     /// Set by `POST /api/update/restart`; the teacher UI performs the restart.
     pub restart_for_update: bool,
-    pub timer: Option<crate::lesson::LessonTimer>,
     /// Active teacher screen broadcast (dropped/aborted on stop or replacement).
     pub broadcast: Option<ActiveBroadcast>,
     /// Optional platform screen capture callback registered by `ELab.exe`.
@@ -292,8 +291,6 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::CloseApps => "close_apps",
         ClientAction::Mute { on: true } => "mute",
         ClientAction::Mute { on: false } => "unmute",
-        ClientAction::Timer { seconds: 0, .. } => "timer_stop",
-        ClientAction::Timer { .. } => "timer",
     }
 }
 
@@ -1584,7 +1581,7 @@ where
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<Frame>(32);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let (generation, cfg_action, sites_action, timer_action, auto_show_frame, session_tx) = {
+    let (generation, cfg_action, sites_action, auto_show_frame, session_tx) = {
         let mut h = hub.lock().await;
         let mut s = sessions.lock().await;
         // Re-verify certificate registration under the combined lock so a host revoked while
@@ -1644,7 +1641,6 @@ where
         tx.file_browser = hello.file_browser;
         tx.lesson_tools = hello.lesson_tools;
         tx.large_files = hello.large_files;
-        let timer = s.timer.as_ref().filter(|_| tx.lesson_tools).and_then(|t| t.action_for(&host_id));
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
@@ -1684,7 +1680,7 @@ where
         } else {
             None
         };
-        (g, cfg, sites, timer, show_frame, tx)
+        (g, cfg, sites, show_frame, tx)
     };
     // Push authoritative server config (emergency Argon2id hash, hotkey, safety-net) on every Hello.
     let _ = session_tx.send_action(cfg_action).await;
@@ -1693,9 +1689,6 @@ where
         && let Err(e) = session_tx.send_action(sites_action).await
     {
         audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
-    }
-    if let Some(timer) = timer_action {
-        let _ = session_tx.send_action(timer).await;
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
         let _ = session_tx.send_control(show_frame).await;

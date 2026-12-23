@@ -296,7 +296,6 @@ pub struct AppState {
     pub prefs: elab_server_core::lesson::TeacherPrefs,
     /// Seat (column, row) of each PC in the room plan.
     pub layout: BTreeMap<String, (i32, i32)>,
-    pub timer: Option<elab_server_core::lesson::LessonTimer>,
     pub tool: Option<Tool>,
     pub menu: Option<(MenuKind, [f32; 2])>,
     pub palette_open: bool,
@@ -307,8 +306,6 @@ pub struct AppState {
     pub open_edit: TextEdit,
     /// Name typed for a PC, a group or a quick item.
     pub name_edit: TextEdit,
-    pub timer_edit: TextEdit,
-    pub minutes_edit: TextEdit,
     pub lab_edit: TextEdit,
     /// Name typed on the main screen of a new lab. Not `lab_edit`: of two fields on the screen that
     /// share one text, the one in the window on top would never get the focus.
@@ -390,7 +387,6 @@ impl AppState {
             loaded: false,
             prefs: Default::default(),
             layout: BTreeMap::new(),
-            timer: None,
             tool: None,
             menu: None,
             palette_open: false,
@@ -400,8 +396,6 @@ impl AppState {
             lock_edit: TextEdit::default(),
             open_edit: TextEdit::default(),
             name_edit: TextEdit::default(),
-            timer_edit: TextEdit::default(),
-            minutes_edit: TextEdit::default(),
             lab_edit: TextEdit::default(),
             new_lab_edit: TextEdit::default(),
             message_secs: Some(30),

@@ -54,10 +54,6 @@ fn commands(s: &AppState) -> Vec<Hit> {
     add(&icons::OPEN, "Web sayfası ya da program aç", &to, |st| st.open_tool(Tool::Open));
     add(&icons::CLEAR, "Açık programları kapat", &to, |st| st.request_power_confirm(PowerConfirmAction::CloseApps));
     add(&icons::FOLDER, "Dosyalar: gönder ve topla", "", AppState::open_files_modal);
-    add(&icons::CLOCK, "Süre başlat", &to, |st| st.open_tool(Tool::Timer));
-    if s.timer.is_some() {
-        add(&icons::CLOCK, "Süreyi bitir", "", AppState::stop_timer);
-    }
     add(&icons::MUTE, "Sesi kapat", &to, |st| st.set_mute(true));
     add(&icons::SOUND, "Sesi aç", &to, |st| st.set_mute(false));
     let shut = |sw| s.switch_state(sw) == SwitchState::Blocked;

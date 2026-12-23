@@ -40,14 +40,13 @@ Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince
 | Kart boyutu | Fare tekerleği yukarı büyütür, aşağı küçültür (ya da **−** / **+**); **Sığdır** hepsini ekrana sığdırır. Sığmayan kartlar `Shift` + tekerlekle kaydırılır |
 | Kilitleme | **Kilitle**; yanındaki okla kilit ekranına özel yazı |
 | Sayfa ya da program açma | **Aç**; sık kullanılanlar listeye kaydedilir. Aynı menüden açık programlar kapatılır |
-| Süre | **Süre**; öğrenci ekranında geri sayım |
 | İnternet, USB, siteler, ses | Üstteki düğmeler; o anki durumu kendileri yazar |
 | Oda düzeni | Oda görünümü → **Yerleşimi düzenle** → kartları sürükle |
 | Tek bilgisayar | Kartı seç: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme sağ panelde |
-| Ders sonu | **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkar |
+| Ders sonu | **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkar |
 | Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
 
-Süren işler (yayın, süre, kilit, internet engeli) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma, ses ve süre öğrenci programının da güncel olmasını ister.
+Süren işler (yayın, kilit, internet engeli) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
 
 ## Ekran Yayını
 Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.
@@ -190,13 +189,12 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 
 **F. Ders araçları** (öğrenci programı da yeni sürüm olmalı)
 21. **Aç**: web sayfası, `Excel` gibi bir program adı ve kayıtlı bir öğe; olmayan program adı kartta hata göstermeli. **Programları kapat**: kaydedilmemiş belge varken program öğrenciye sormalı.
-22. **Süre**: 1 dakikalık sayaç; bir PC sayaç sürerken yeniden başlatılır, kalan süreyi göstermeli. Uzatma ve erken bitirme.
-23. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
-24. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
-25. **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
+22. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
+23. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
+24. **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
 
 **G. Kaldırma**
-26. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
+25. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
 
 ## Güvenlik ve KVKK Notları
 - Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.

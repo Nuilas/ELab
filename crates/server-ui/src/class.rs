@@ -6,9 +6,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use elab_proto::messages::{ClientAction, MAX_TIMER_SECS};
+use elab_proto::messages::ClientAction;
 use elab_proto::sanitize_display_text;
-use elab_server_core::lesson::{LessonTimer, QuickItem, QuickTarget};
+use elab_server_core::lesson::{QuickItem, QuickTarget};
 use rune::TextEdit;
 
 use crate::bridge::UiCommand;
@@ -42,7 +42,6 @@ pub enum Tool {
     Message,
     LockNote,
     Open,
-    Timer,
     /// Another name for one PC.
     Alias(String),
     Group,
@@ -106,12 +105,6 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             }
         }
     }
-}
-
-/// `12:05`, or `1:02:05` from an hour on.
-pub fn clock(seconds: u32) -> String {
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
 }
 
 /// What the typed text is: a web page, or a program by name or path.
@@ -200,6 +193,7 @@ pub fn action_label(action: &str) -> &str {
         "close_apps" => "Programları kapatma",
         "mute" => "Ses kapatma",
         "unmute" => "Ses açma",
+        // Removed after 0.2.0; entries written before that still have to be readable.
         "timer" => "Süre başlatma",
         "timer_stop" => "Süreyi kaldırma",
         "show_start" => "Yayın başlatma",
@@ -695,56 +689,6 @@ impl AppState {
         }
     }
 
-    // ---- Countdown -------------------------------------------------------------------------
-
-    pub fn start_timer(&mut self, minutes: u32) {
-        let hosts = self.target_hosts();
-        let text = self.timer_edit.text.trim().to_owned();
-        if minutes > 0 && self.anybody_on() {
-            self.run_timer(minutes.saturating_mul(60), text, hosts);
-            self.tool = None;
-        }
-    }
-
-    pub fn start_typed_timer(&mut self) {
-        match self.minutes_edit.text.trim().parse::<u32>() {
-            Ok(m) if (1..=MAX_TIMER_SECS / 60).contains(&m) => {
-                clear(&mut self.minutes_edit);
-                self.start_timer(m);
-            }
-            _ => self.status_banner = Some(format!("1 ile {} arasında dakika yazın.", MAX_TIMER_SECS / 60)),
-        }
-    }
-
-    /// Longer or shorter; the PCs that see it stay the same.
-    pub fn add_to_timer(&mut self, minutes: u32) {
-        if let Some(t) = self.timer.clone() {
-            self.run_timer(t.left_secs() + minutes * 60, t.text, t.hosts);
-        }
-    }
-
-    fn run_timer(&mut self, seconds: u32, text: String, hosts: Option<Vec<String>>) {
-        let timer = LessonTimer::new(seconds, &text, hosts);
-        match &self.bridge {
-            Some(b) => b.send(UiCommand::SetTimer { timer: Some(timer.clone()) }),
-            None => {
-                self.audit.record("app", "timer", vec!["all".into()], "ok");
-            }
-        }
-        self.timer = Some(timer);
-    }
-
-    pub fn stop_timer(&mut self) {
-        if self.timer.take().is_some() {
-            match &self.bridge {
-                Some(b) => b.send(UiCommand::SetTimer { timer: None }),
-                None => {
-                    self.audit.record("app", "timer_stop", vec!["all".into()], "ok");
-                }
-            }
-        }
-    }
-
     // ---- Back to normal --------------------------------------------------------------------
 
     /// Ends everything that was set for the lesson, for the whole class.
@@ -754,7 +698,6 @@ impl AppState {
         if self.broadcast_active {
             self.toggle_broadcast();
         }
-        self.stop_timer();
         if self.pcs.iter().any(|p| p.status == PcStatus::Locked) {
             self.set_lock(&everybody, false, None);
         }
@@ -764,7 +707,7 @@ impl AppState {
         if self.pcs.iter().any(PcEntry::is_on) {
             self.send_tool(None, ClientAction::Mute { on: false });
         }
-        self.status_banner = Some("Sınıf normale döndü: yayın, süre ve kilit kapandı; internet ve ses açık.".into());
+        self.status_banner = Some("Sınıf normale döndü: yayın ve kilit kapandı; internet ve ses açık.".into());
     }
 
     // ---- Names and groups ------------------------------------------------------------------
@@ -971,7 +914,6 @@ mod tests {
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["PC-1", "pc-2", "PC-02b", "PC-10", "Öğretmen"]);
         assert_eq!(fold("ISPARTA İzmir ılık"), "isparta izmir ilik");
-        assert_eq!((clock(65), clock(3725)), ("01:05".into(), "1:02:05".into()));
     }
 
     #[test]

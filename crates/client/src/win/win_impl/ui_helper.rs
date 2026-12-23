@@ -264,7 +264,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         }
         EMERGENCY_HWND.store(emg_hwnd.0 as isize, Ordering::SeqCst);
 
-        student_ui::create_student_windows(hinst.into())?;
+        student_ui::create_notice_window(hinst.into())?;
 
         let _ = CreateWindowExW(
             Default::default(),
@@ -440,7 +440,6 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 let _ = PostMessageW(Some(h), WM_APP_LOCK_HIDE, WPARAM(0), LPARAM(0));
                             }
                             PipeCommand::ShowMessage { text, timeout_s } => student_ui::show_notice(text, timeout_s),
-                            PipeCommand::Timer { seconds, text } => student_ui::show_countdown(seconds, text),
                             PipeCommand::Tool { id, tool } => {
                                 // On its own thread: a slow program must not hold up the lock.
                                 std::thread::spawn(move || {

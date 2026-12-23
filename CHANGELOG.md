@@ -17,6 +17,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ### Çıkarıldı
 
+- Süre düğmesi ve öğrenci ekranındaki geri sayım.
 - Dosya gönderirken dosya başına 64 MB ve toplam 200 MB sınırı.
 
 ## [0.2.0] - 2026-12-23

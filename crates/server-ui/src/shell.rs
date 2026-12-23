@@ -7,7 +7,7 @@
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit_core::{State, TextInput};
 
-use crate::class::{MenuKind, NetSwitch, SwitchState, Tool, clock};
+use crate::class::{MenuKind, NetSwitch, SwitchState, Tool};
 use crate::icons;
 use crate::model::{AppState, FilterKind, MonitorLayout, PcStatus, PowerConfirmAction};
 use crate::monitor::{Area, larger_step, smaller_step};
@@ -213,10 +213,10 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
             .help("Ekranınızı öğrencilere gösterir");
         drop_down(b, "act-broadcast", MenuKind::Broadcast)
     };
-    let tool = |key: &'static str, label: &'static str, ic: &'static rune::Icon, help: &'static str, t: Tool| {
-        let tone = if s.tool.as_ref() == Some(&t) { Tone::Active } else { Tone::Normal };
-        bar_btn(key, label, ic, tone, false, theme).help(help).on_press(move |st: &mut AppState| st.open_tool(t.clone()))
-    };
+    let message_tone = if s.tool == Some(Tool::Message) { Tone::Active } else { Tone::Normal };
+    let message = bar_btn("act-msg-modal", "Mesaj", &icons::MESSAGE, message_tone, false, theme)
+        .help("Öğrenci ekranında kısa bir yazı (Ctrl+M)")
+        .on_press(|st: &mut AppState| st.open_tool(Tool::Message));
     let switch = |key: &'static str, name: &'static str, ic: &'static rune::Icon, help: &'static str, sw: NetSwitch| {
         let (state, tone) = match s.switch_state(sw) {
             SwitchState::Open if sw == NetSwitch::Sites => ("serbest", Tone::Normal),
@@ -244,7 +244,7 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
         .child(el().w(6.0))
         .child(row().center_y().child(lock).child(lock_more))
         .child(broadcast)
-        .child(tool("act-msg-modal", "Mesaj", &icons::MESSAGE, "Öğrenci ekranında kısa bir yazı (Ctrl+M)", Tool::Message))
+        .child(message)
         .child(drop_down(
             bar_btn("act-open", "Aç", &icons::OPEN, Tone::Normal, true, theme).help("Web sayfası ya da program açar"),
             "act-open",
@@ -255,8 +255,6 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
                 .help("Dosya gönderir, ödev toplar")
                 .on_press(AppState::toggle_files_modal),
         )
-        .child(gap())
-        .child(tool("act-timer", "Süre", &icons::CLOCK, "Öğrenci ekranında geri sayım", Tool::Timer))
         .child(drop_down(
             bar_btn("act-sound", "Ses", &icons::SOUND, Tone::Normal, true, theme).help("Öğrenci bilgisayarlarının sesi"),
             "act-sound",
@@ -496,34 +494,6 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
         );
         items.push(item.role("alert"));
     }
-    if let Some(t) = &s.timer {
-        let left = t.left_secs();
-        let about = if t.text.is_empty() { String::new() } else { format!(" · {}", t.text) };
-        let who = t.hosts.as_ref().map_or_else(String::new, |ids| format!(" · {}", some_names(s, ids)));
-        items.push(if left > 0 {
-            pill(
-                "timer-banner".into(),
-                if left <= 60 { Mood::Warning } else { Mood::Info },
-                &icons::CLOCK,
-                format!("Süre {}{about}{who}", clock(left)),
-                vec![
-                    text_btn("timer-add", "+1 dk", Tone::Normal, theme, |st| st.add_to_timer(1)),
-                    text_btn("timer-add-5", "+5 dk", Tone::Normal, theme, |st| st.add_to_timer(5)),
-                    text_btn("timer-stop", "Bitir", Tone::Normal, theme, AppState::stop_timer),
-                ],
-                theme,
-            )
-        } else {
-            pill(
-                "timer-banner".into(),
-                Mood::Danger,
-                &icons::CLOCK,
-                format!("Süre doldu{about}{who}"),
-                vec![text_btn("timer-stop", "Ekranlardan kaldır", Tone::Normal, theme, AppState::stop_timer)],
-                theme,
-            )
-        });
-    }
     if s.broadcast_active {
         let to = match s.broadcast_targets.as_slice() {
             [] => "tüm sınıfa".to_owned(),
@@ -624,9 +594,6 @@ pub(crate) fn now_strip_height(s: &AppState, width: f32) -> f32 {
     }
     if !s.alarm_ids().is_empty() {
         pills.push(words(48, 120.0));
-    }
-    if s.timer.is_some() {
-        pills.push(words(24, 170.0));
     }
     if s.broadcast_active {
         pills.push(words(40, 130.0));

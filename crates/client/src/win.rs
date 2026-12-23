@@ -276,8 +276,6 @@ pub struct UiPipeHandle {
     service_mode: StdAtomicBool,
     /// The verified helper is connected to the command pipe.
     helper_connected: StdAtomicBool,
-    /// Running countdown `(end, text)`, shown again with the time that is left.
-    sticky_timer: Mutex<Option<(std::time::Instant, String)>>,
     tool_seq: std::sync::atomic::AtomicU64,
     /// Answers `(id, ok, message)` nobody has picked up yet.
     tool_results: Mutex<VecDeque<(u64, bool, String)>>,
@@ -339,12 +337,6 @@ impl UiPipeHandle {
                     sq.clear();
                     sq.push(PipeCommand::RemoteStop);
                     self.secure_cv.notify_one();
-                }
-            }
-            PipeCommand::Timer { seconds, text } => {
-                if let Ok(mut g) = self.sticky_timer.lock() {
-                    let end = std::time::Instant::now() + Duration::from_secs(u64::from(*seconds));
-                    *g = (*seconds > 0).then(|| (end, text.clone()));
                 }
             }
             PipeCommand::RemoteInput { .. } => {
@@ -428,9 +420,7 @@ impl UiPipeHandle {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let waiting = self.pending.lock().is_ok_and(|q| {
-                q.iter().any(|c| {
-                    matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. } | PipeCommand::Timer { .. })
-                })
+                q.iter().any(|c| matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. }))
             });
             if self.helper_connected.load(StdOrdering::Acquire) && !waiting {
                 return ScreenDelivery::Delivered;
@@ -505,10 +495,6 @@ impl UiPipeHandle {
         let overlay = self.sticky_overlay.lock().ok().and_then(|g| g.clone());
         let show = self.sticky_show.lock().ok().and_then(|g| *g);
         let remote = self.sticky_remote.lock().ok().and_then(|g| *g);
-        let timer = self.sticky_timer.lock().ok().and_then(|g| g.clone()).and_then(|(end, text)| {
-            let left = end.saturating_duration_since(std::time::Instant::now()).as_secs();
-            (left > 0).then_some(PipeCommand::Timer { seconds: left as u32, text })
-        });
         if let Ok(mut q) = self.pending.lock() {
             q.retain(|c| {
                 !matches!(
@@ -520,10 +506,9 @@ impl UiPipeHandle {
                         | PipeCommand::ShowStop
                         | PipeCommand::RemoteStart { .. }
                         | PipeCommand::RemoteStop
-                        | PipeCommand::Timer { .. }
                 )
             });
-            let mut front: Vec<PipeCommand> = timer.into_iter().collect();
+            let mut front: Vec<PipeCommand> = Vec::new();
             if let Some((width, height, windowed)) = show {
                 front.push(PipeCommand::ShowStart { width, height, windowed });
             }
@@ -1054,20 +1039,6 @@ mod tests {
         assert!(p.is_locked());
         p.send(&PipeCommand::Unlock);
         assert!(!p.is_locked());
-    }
-
-    #[test]
-    fn a_countdown_is_replayed_with_the_time_that_is_left() {
-        let p = UiPipeHandle::new();
-        p.send(&PipeCommand::Timer { seconds: 600, text: "Etkinlik".into() });
-        let _ = p.drain_queued();
-        p.replay_sticky_state();
-        let q = p.drain_queued();
-        assert!(matches!(&q[..], [PipeCommand::Timer { seconds: 595..=600, text }] if text == "Etkinlik"), "{q:?}");
-        p.send(&PipeCommand::Timer { seconds: 0, text: String::new() });
-        let _ = p.drain_queued();
-        p.replay_sticky_state();
-        assert!(p.drain_queued().is_empty());
     }
 
     #[test]

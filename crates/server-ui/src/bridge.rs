@@ -11,7 +11,7 @@ use std::time::Duration;
 use elab_proto::messages::{CanaryStatus, ClientAction, OverwritePolicy, PowerKind, RemoteInputMsg};
 use elab_proto::{Frame, FrameKind};
 use elab_server_core::hub::{DEFAULT_LAB_NAME, HostRecord, LayoutPosition, ServerHub, TargetSelector};
-use elab_server_core::lesson::{LessonTimer, TeacherPrefs};
+use elab_server_core::lesson::TeacherPrefs;
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
     LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop, send_actions,
@@ -48,8 +48,6 @@ pub enum UiCommand {
     SetSwitch { switch: NetSwitch, blocked: bool, host_ids: Option<Vec<String>> },
     /// Page, program, sound: needs a client that knows lesson tools.
     Lesson { host_ids: Option<Vec<String>>, action: ClientAction },
-    /// Starts, changes or (`None`) ends the countdown.
-    SetTimer { timer: Option<LessonTimer> },
     SavePrefs(Box<TeacherPrefs>),
     SetAlias { host_id: String, alias: String },
     SetLayout { cells: std::collections::BTreeMap<String, (i32, i32)> },
@@ -583,7 +581,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut updater_progress = tokio::time::interval(Duration::from_millis(100));
             updater_progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let toast_shown: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>> = Arc::default();
-            let mut timer_was_on = false;
 
             let mut tray_mode = TrayMode::Idle;
 
@@ -640,21 +637,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     run_restart_for_update(&handle, &store, &hub).await;
                 }
 
-                let timer = {
-                    let mut s = sessions.lock().await;
-                    // Kept a little longer so that the teacher sees "Süre doldu".
-                    if s.timer.as_ref().is_some_and(|t| t.ends_at.elapsed() > TIMER_AFTERGLOW) {
-                        s.timer = None;
-                    }
-                    s.timer.clone()
-                };
                 let toast = toast_shown.clone();
-                // Only with something to show: an update draws the window again.
-                let timer_on = timer.is_some();
-                if timer_on || timer_was_on {
-                    handle.update(move |ui, _| ui.timer = timer);
-                }
-                timer_was_on = timer_on;
                 handle.update(move |ui, _| hide_old_toast(ui, &toast));
 
                 // Zero-allocation u64 digest first: avoid cloning JPEG thumbnails or building
@@ -916,9 +899,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
     LiveBridge { tx }
 }
-
-/// How long "Süre doldu" stays in the window.
-const TIMER_AFTERGLOW: Duration = Duration::from_secs(60);
 
 /// Seat of the room plan; positions written by other tools are brought into the room.
 fn seat(at: &LayoutPosition) -> (i32, i32) {
@@ -1361,26 +1341,6 @@ async fn apply_ui_command(
                 let detail = match &action {
                     ClientAction::OpenUrl { url } => url.clone(),
                     ClientAction::OpenApp { program } => program.clone(),
-                    _ => String::new(),
-                };
-                record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;
-            }
-            let missed = send_to_pcs(sessions, host_ids.as_deref(), |_| action.clone()).await;
-            report_outdated(handle, missed);
-        }
-        UiCommand::SetTimer { timer } => {
-            let ended = std::mem::replace(&mut sessions.lock().await.timer, timer.clone());
-            let action = match &timer {
-                Some(t) => ClientAction::Timer { seconds: t.left_secs(), text: t.text.clone() },
-                None => ClientAction::Timer { seconds: 0, text: String::new() },
-            };
-            // Ending it concerns the PCs that show it.
-            let host_ids = timer.or(ended).and_then(|t| t.hosts);
-            {
-                let mut h = hub.lock().await;
-                let name = elab_server_core::transport::client_action_short_name(&action);
-                let detail = match &action {
-                    ClientAction::Timer { seconds, .. } if *seconds > 0 => format!("{} dk", seconds.div_ceil(60)),
                     _ => String::new(),
                 };
                 record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;

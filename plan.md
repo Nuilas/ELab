@@ -144,7 +144,7 @@ Aşama 0'da isteğe bağlı olarak 1–2 PC'de Veyon denenir; RAM ve kullanım k
 crates/proto/          çerçeve, mesajlar (messages), doğrulama (validate), uzaktan izleme protokolü (remote)  #![forbid(unsafe_code)]
 crates/pki/            CA, CSR imzalama, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları (tls)    #![forbid(unsafe_code)]
 crates/server-core/    hub, transport (TLS/kayıt/oturum), rest (127.0.0.1:7080), store, approval (MCP onayı), audit,
-                       files (toplama/dağıtma), lesson (geri sayım, öğretmen tercihleri), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
+                       files (toplama/dağıtma), lesson (öğretmen tercihleri, kayıtlı listeler), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
 crates/server-ui/      ELab.exe: Rune arayüzü — main, model (durum), bridge (server-core köprüsü), class (hedef ve ders komutları), shell (komut çubuğu, menüler),
                        monitor (kart/oda/liste), details (sağ panel), tools (küçük pencereler), palette (Ctrl+K), views (Ayarlar), file_manager, release_notes, theme, icons,
                        capture (ana ekran: DXGI, yedek GDI), source_capture (seçilen ekran/pencere: Windows.Graphics.Capture), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
@@ -350,11 +350,11 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 **Dört ilke:**
 1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
 2. **Önce hedef.** Sol üstteki kutu komutun kime gideceğini yazar. Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
-3. **Durum görünür kalır.** Süren her şey (yayın, süre, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
+3. **Durum görünür kalır.** Süren her şey (yayın, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
 4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, hosts gibi terimler yer almaz.
 
 **Ana ekran:**
-- **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Süre · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
+- **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
 - **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
 - **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Fare tekerleği kartları büyütüp küçültür (en çok 960 piksel, öğrenciden gelen görüntünün genişliği); `Shift` ile tekerlek kaydırır. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
 - **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
@@ -369,11 +369,10 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 | Sayfa ya da program açma | Yalnız `http(s)` adresi; program için yalnız ad ya da yerel `.exe` yolu, argümansız. Öğrencinin kendi oturumunda ve yetkisiyle çalışır. Sık kullanılanlar kaydedilir |
 | Programları kapatma | Pencerelere kapanması söylenir; kaydedilmemiş iş varsa program öğrenciye sorar. Zorla kapatma yok |
 | Ses | Varsayılan çıkış aygıtı sessize alınır ya da açılır |
-| Süre | Öğrencide üstte geri sayım; sonradan bağlanan PC kalan süreyi alır. Uzatılabilir, erken bitirilebilir |
 | Kilit yazısı | Kilit ekranına o derse özel yazı; sık kullanılanlar kaydedilir |
 | Rastgele öğrenci | Açık PC'lerden birini seçer; istenirse ekranı sınıfa gösterilir |
 | Ekranı kaydet | O anki ekran `Belgeler\ELab Ekran Görüntüleri` klasörüne yazılır; yalnız öğretmen basınca, otomatik kayıt yok |
-| Normale dön | Yayın, süre, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
+| Normale dön | Yayın, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
 
 Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalışır. Tercihler (kayıtlı öğeler, gruplar, tema, görünüm) öğretmen PC'sinde tutulur.
 
@@ -1264,7 +1263,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | **USB depolama engelleme** | USB bellek/disk/telefon (MTP) Gezgin'de görünmez; klavye/fare etkilenmez; takılınca öğretmene bildirim | 3 |
 | **Yasaklı site listesi** | Öğretmenin listesindeki sitelere girilemez (hosts dosyası); liste Ayarlar → "Engelli siteler"de | 3 |
 | **Web kamerası kapatma** | Sınıf PC'lerinde kamera devre dışı | 3 |
-| **Öğrenci araç çubuğu** | Ders başlığı, hedefler, kalan süre *(yalnız kalan süre kodda, 2026-12-23, §8)* (izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
+| **Öğrenci araç çubuğu** | Ders başlığı, hedefler (kalan süre ve izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
 | **Dosya dağıtımı** | Seçili PC'lere istenen klasöre dosya/klasör gönder; büyük dosya çok noktaya yayınla tek seferde | 4 |
 | **Dosya toplama** | Seçilen klasörü topla; PC adına veya öğrencinin ad klasörüne göre, önce kaydet uyarısı (kayıtlı ödev işlemi yok) (§13 "Aşama 4 — Dosya gönderme ve toplama") | 4 |
 | **Dosya aktarımı (tek PC)** | Öğretmen ↔ bir öğrenci PC'si arasında iki bölmeli dosya penceresi, bütün disk | 4 |
@@ -1292,6 +1291,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | Yazdırma yönetimi (onay, sayfa kotası, aç/kapat) | Gerek yok: öğrenciler yazıcı kullanmıyor (2026-12-15 kararı). ELab yazıcıyla ilgili hiçbir şey yapmaz |
 | Yardım isteği düğmesi (Bitirdim / Yardım lazım / Acil) | Öğretmen kararıyla iptal (2026-12-15) |
 | Zamanlı ders planı | Öğretmen kararıyla iptal (2026-12-15) |
+| Öğrenci ekranında geri sayım (Süre düğmesi) | 0.2.0'da vardı; öğretmen kararıyla kaldırıldı, gerek yok (2026-12-23) |
 | Ayrı "ekranı karart" modu | Gerek yok; kilit ekranındaki kilit işareti yeterli (2026-12-15) |
 | Ödül yıldızları, duygu durumu sorgusu | Düşük öncelik; ileride istenirse Aşama 4'e eklenir |
 

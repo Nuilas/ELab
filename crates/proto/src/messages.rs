@@ -220,20 +220,12 @@ pub enum ClientAction {
     /// about unsaved work.
     CloseApps,
     Mute { on: bool },
-    /// Countdown on the student's screen; 0 seconds removes it.
-    Timer { seconds: u32, text: String },
 }
-
-/// Longest countdown (6 hours).
-pub const MAX_TIMER_SECS: u32 = 6 * 3600;
 
 impl ClientAction {
     /// Commands that only clients with `HelloMsg::lesson_tools` know.
     pub fn needs_lesson_tools(&self) -> bool {
-        matches!(
-            self,
-            Self::OpenUrl { .. } | Self::OpenApp { .. } | Self::CloseApps | Self::Mute { .. } | Self::Timer { .. }
-        )
+        matches!(self, Self::OpenUrl { .. } | Self::OpenApp { .. } | Self::CloseApps | Self::Mute { .. })
     }
 }
 

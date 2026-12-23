@@ -183,7 +183,6 @@ const WM_APP_SHOW_REPAINT: u32 = WM_APP + 7;
 const WM_APP_SHOW_STOP: u32 = WM_APP + 8;
 const WM_APP_SHOW_COMMIT: u32 = WM_APP + 9;
 const WM_APP_NOTICE: u32 = WM_APP + 10;
-const WM_APP_TIMER: u32 = WM_APP + 11;
 
 const ID_EDIT_PASS: isize = 201;
 const ID_BTN_UNLOCK: isize = 202;
