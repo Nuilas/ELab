@@ -551,22 +551,25 @@ mod tests {
         assert_eq!(rt.state.prefs.columns, 0);
     }
 
+    /// One turn of the mouse wheel. `Runtime::wheel` would scroll and leave the handlers out.
+    fn turn_wheel(rt: &mut Runtime<AppState>, (x, y): (f32, f32), dx: f32, dy: f32) {
+        rt.wheel_event(rune::WheelEvent::new(dx, dy).at(x, y));
+        rt.frame(0.0);
+        rt.frame(1.0);
+    }
+
     #[test]
     fn wheel_over_the_cards_changes_their_size() {
         let mut rt = headless_rt();
         rt.state.pcs.truncate(2);
         rt.invalidate();
-        let settle = |rt: &mut Runtime<AppState>| {
-            rt.frame(0.0);
-            rt.frame(1.0);
-        };
-        settle(&mut rt);
+        rt.frame(0.0);
+        rt.frame(1.0);
         let on_card = rt.find("pc-PC-01").unwrap();
         let beside = (450.0, 720.0);
         let panel = rt.find("details-panel").unwrap();
         let mut notch = |at: (f32, f32), dy: f32| {
-            rt.wheel(at.0, at.1, dy);
-            settle(&mut rt);
+            turn_wheel(&mut rt, at, 0.0, dy);
             rt.state.prefs.columns
         };
         assert_eq!(notch(panel, -40.0), 0, "only over the cards");
@@ -582,9 +585,9 @@ mod tests {
         assert_eq!(notch(beside, 40.0), 1, "stops at the largest");
         rt.state.set_view(crate::model::MonitorLayout::List);
         rt.invalidate();
-        settle(&mut rt);
-        rt.wheel(beside.0, beside.1, -40.0);
-        settle(&mut rt);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        turn_wheel(&mut rt, beside, 0.0, -40.0);
         assert_eq!(rt.state.prefs.columns, 1, "the list scrolls");
     }
 
@@ -593,11 +596,9 @@ mod tests {
     fn slow_wheel_keeps_the_card_it_started_on_in_view() {
         let mut rt = headless_rt();
         rt.frame(1.0);
-        let (x, y) = rt.find("pc-PC-10").unwrap();
+        let mouse = rt.find("pc-PC-10").unwrap();
         for dy in [40.0, 40.0, 40.0, 40.0, -40.0, -40.0] {
-            rt.wheel(x, y, dy);
-            rt.frame(0.0);
-            rt.frame(1.0);
+            turn_wheel(&mut rt, mouse, 0.0, dy);
             assert_eq!(rt.state.wheel_over.as_ref().and_then(|(_, id)| id.as_deref()), Some("PC-10"));
             let (_, now) = rt.find("pc-PC-10").unwrap();
             assert!((150.0..760.0).contains(&now), "{now}");
@@ -612,11 +613,9 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0);
         assert!(rt.state.cards_scroll.get()[1] > 100.0, "14 large cards are more than a page");
-        let (x, y) = rt.find("page-Monitor").unwrap();
+        let mouse = rt.find("page-Monitor").unwrap();
         for (dx, down) in [(-40.0, true), (40.0, false)] {
-            rt.wheel_event(rune::WheelEvent::new(dx, 0.0).at(x, y));
-            rt.frame(0.0);
-            rt.frame(1.0);
+            turn_wheel(&mut rt, mouse, dx, 0.0);
             assert_eq!(rt.state.cards_scroll.get()[0] > 0.0, down);
         }
         assert_eq!(rt.state.prefs.columns, 2, "the size stays");
