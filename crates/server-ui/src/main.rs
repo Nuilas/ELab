@@ -685,19 +685,19 @@ mod tests {
         assert!(!rt.state.files_modal_open);
 
         // Ayarlar alt çubuktan ana ekranı değiştirmeden sekmeli modal olarak açılır;
-        // Kısıtlamalar ilk açılışta aktif sekmedir.
+        // her açılışta Genel sekmesiyle başlar.
         click(&mut rt, "nav-Settings");
         assert!(rt.state.settings_open);
-        assert_eq!(rt.state.settings_tab, SettingsTab::Restrictions);
+        assert_eq!(rt.state.settings_tab, SettingsTab::General);
         assert!(rt.find("settings-modal-dialog").is_some());
+        click(&mut rt, "sw-mcp-shot");
+        assert!(rt.state.mcp_screenshot_enabled);
+
+        click(&mut rt, "st-tab-Restrictions");
+        assert_eq!(rt.state.settings_tab, SettingsTab::Restrictions);
         let before = rt.state.blocked_sites.len();
         click(&mut rt, "del-site-0");
         assert_eq!(rt.state.blocked_sites.len(), before - 1);
-
-        click(&mut rt, "st-tab-General");
-        assert_eq!(rt.state.settings_tab, SettingsTab::General);
-        click(&mut rt, "sw-mcp-shot");
-        assert!(rt.state.mcp_screenshot_enabled);
 
         click(&mut rt, "st-tab-Enroll");
         assert_eq!(rt.state.settings_tab, SettingsTab::Enroll);
@@ -712,6 +712,8 @@ mod tests {
         click(&mut rt, "btn-close-settings");
         assert!(!rt.state.settings_open);
         assert!(rt.find("settings-modal-dialog").is_none());
+        click(&mut rt, "nav-Settings");
+        assert_eq!(rt.state.settings_tab, SettingsTab::General, "not the page that was open last");
     }
 
     #[test]

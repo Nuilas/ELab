@@ -372,7 +372,7 @@ impl AppState {
     pub fn live_initial() -> Self {
         Self {
             settings_open: false,
-            settings_tab: SettingsTab::Restrictions,
+            settings_tab: SettingsTab::General,
             settings_search: TextEdit::new(""),
             files_modal_open: false,
             lab_name: "BT Lab 1".into(),
@@ -565,15 +565,17 @@ impl AppState {
     }
 
     pub fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.files_modal_open = false;
-            self.marquee = None;
+            self.settings_open = false;
+        } else {
+            self.open_settings_tab(SettingsTab::General);
         }
     }
 
     pub fn open_settings_tab(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
+        // A search left over from last time could hide this page from the list.
+        self.settings_search = TextEdit::new("");
         self.settings_open = true;
         self.files_modal_open = false;
         self.marquee = None;
