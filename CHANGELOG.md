@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.1.1-beta.9] - 2026-12-23
+
 ### Eklendi
 
 - Ana ekran baştan tasarlandı: komutlar üstte, sınıf ortada, seçilen bilgisayarın bilgileri sağda.
