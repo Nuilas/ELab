@@ -395,6 +395,12 @@ const SCENES: &[Scene] = &[
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
     ("shortcuts", |s: &mut AppState| s.open_tool(class::Tool::Shortcuts)),
     ("empty", |s: &mut AppState| s.pcs.clear()),
+    ("sites-left-open", |s: &mut AppState| {
+        for pc in s.pcs.iter_mut().filter(|p| !p.is_on()) {
+            pc.sites_blocked = false;
+        }
+        s.open_settings_tab(SettingsTab::Restrictions);
+    }),
     ("general", |s: &mut AppState| s.open_settings_tab(SettingsTab::General)),
     ("security", |s: &mut AppState| s.open_settings_tab(SettingsTab::Security)),
     ("updates", |s: &mut AppState| s.open_settings_tab(SettingsTab::Maintenance)),

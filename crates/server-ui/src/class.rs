@@ -475,10 +475,19 @@ impl AppState {
 
     /// State at the PCs a command would go to; at those that are on, if any is.
     pub fn switch_state(&self, sw: NetSwitch) -> SwitchState {
-        let any_on = self.targets_on() > 0;
-        let meant = self.pcs.iter().filter(|p| self.is_target(&p.id) && (p.is_on() || !any_on));
+        self.state_among(sw, |p| self.is_target(&p.id))
+    }
+
+    /// The same rule for the whole class, whatever is selected: the settings page must not
+    /// contradict the command bar because of a PC that is off.
+    pub fn class_switch_state(&self, sw: NetSwitch) -> SwitchState {
+        self.state_among(sw, |_| true)
+    }
+
+    fn state_among(&self, sw: NetSwitch, meant: impl Fn(&PcEntry) -> bool) -> SwitchState {
+        let any_on = self.pcs.iter().any(|p| p.is_on() && meant(p));
         let (mut open, mut blocked) = (false, false);
-        for pc in meant {
+        for pc in self.pcs.iter().filter(|p| meant(p) && (p.is_on() || !any_on)) {
             if Self::blocked(pc, sw) { blocked = true } else { open = true }
         }
         match (open, blocked) {
@@ -495,8 +504,16 @@ impl AppState {
 
     /// Settings page: always the whole class.
     pub fn toggle_global_sites(&mut self) {
-        let block = !self.pcs.iter().all(|p| p.sites_blocked);
+        let block = self.class_switch_state(NetSwitch::Sites) != SwitchState::Blocked;
         self.set_switch(NetSwitch::Sites, block, None);
+    }
+
+    /// PCs without the site block while others have it; a PC that is off counts too.
+    pub fn sites_left_open(&self) -> Vec<&str> {
+        if !self.pcs.iter().any(|p| p.sites_blocked) {
+            return Vec::new();
+        }
+        self.pcs.iter().filter(|p| !p.sites_blocked).map(PcEntry::name).collect()
     }
 
     pub fn set_switch(&mut self, sw: NetSwitch, block: bool, host_ids: Option<Vec<String>>) {
@@ -956,6 +973,22 @@ mod tests {
         assert!(s.pcs.iter().all(|p| p.wan_blocked), "mixed is closed for everybody first");
         s.back_to_normal();
         assert!(s.pcs.iter().all(|p| !p.wan_blocked && p.status != PcStatus::Locked));
+    }
+
+    #[test]
+    fn the_settings_show_the_site_block_like_the_command_bar() {
+        let mut s = AppState::sample_lab();
+        let off = s.pcs.iter().position(|p| !p.is_on()).unwrap();
+        s.pcs[off].sites_blocked = false;
+        assert_eq!(s.switch_state(NetSwitch::Sites), SwitchState::Blocked);
+        assert_eq!(s.class_switch_state(NetSwitch::Sites), SwitchState::Blocked);
+        assert_eq!(s.sites_left_open(), [s.pcs[off].name()], "the PC that is off is named");
+
+        s.set_switch(NetSwitch::Sites, true, None);
+        assert!(s.sites_left_open().is_empty());
+        s.toggle_global_sites();
+        assert!(s.pcs.iter().all(|p| !p.sites_blocked));
+        assert!(s.sites_left_open().is_empty(), "open for everybody is not an exception");
     }
 
     #[test]

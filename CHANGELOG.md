@@ -31,6 +31,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Yazılar büyütüldü, koyu temada düğmeler belirginleşti.
 - Ayarlar'daki teknik terimler sade Türkçeyle değiştirildi.
 - Ayarlar her zaman Genel sekmesiyle açılıyor.
+- Ayarlar'daki site engeli anahtarı üstteki düğmeyle aynı durumu gösteriyor; engeli eksik bilgisayarlar adıyla yazılıyor.
 - Dosyalar ve Ayarlar pencereleri küçük ekranda taşmıyor.
 - Dondurma, çözme ve ödev klasörünü temizleme artık önce onay istiyor.
 - Yapay zekâ aracının onay isteği, ne yapılacağını Türkçe yazıyor.

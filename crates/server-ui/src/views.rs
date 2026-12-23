@@ -11,6 +11,7 @@ use rune_kit_core::{
     Switch, TextInput,
 };
 
+use crate::class::{NetSwitch, SwitchState};
 use crate::icons;
 use crate::model::{AppState, FreezeStatus, PowerConfirmAction, SettingsTab, UpdateJobSummary};
 use crate::theme::SettingsPalette;
@@ -181,7 +182,8 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
 
 fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
-    let sites_on = !s.pcs.is_empty() && s.pcs.iter().all(|p| p.sites_blocked);
+    let sites_on = s.class_switch_state(NetSwitch::Sites) == SwitchState::Blocked;
+    let left_open = s.sites_left_open();
 
     let mut site_list = col().w_full();
     for (idx, domain) in s.blocked_sites.iter().enumerate() {
@@ -251,42 +253,60 @@ fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             );
     }
 
+    let mut block_card = omp_card(sp).child(
+        row()
+            .w_full()
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(
+                        text("Listedeki siteler tüm sınıfta açılmasın")
+                            .font(k.ty.small_medium)
+                            .color(c.text_base),
+                    )
+                    .child(
+                        text("www. eşi otomatik engellenir; başka alt alan adlarını (ör. m.oyun.com) ayrı ekleyin.")
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    ),
+            )
+            .child(
+                Switch::new(sites_on)
+                    .label("Site engeli")
+                    .on_toggle(AppState::toggle_global_sites)
+                    .build(k)
+                    .key("sw-sites"),
+            ),
+    );
+    if !left_open.is_empty() {
+        const SHOWN: usize = 4;
+        let mut names = left_open.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+        if left_open.len() > SHOWN {
+            names.push_str(&format!(" ve {} bilgisayar daha", left_open.len() - SHOWN));
+        }
+        block_card = block_card.child(settings_row_divider(sp)).child(settings_row(
+            format!("Engel şu bilgisayarlarda açık değil: {names}"),
+            "Kapalı bilgisayara engel, açıldığında uygulanır.",
+            Button::new("Hepsinde aç")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.set_switch(NetSwitch::Sites, true, None))
+                .build(k)
+                .key("btn-sites-all"),
+            k,
+        ));
+    }
+
     col()
         .w_full()
         .gap(10.0)
         .child(settings_group_title("Site engeli", k))
-        .child(
-            omp_card(sp).child(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .gap(12.0)
-                    .center_y()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(2.0)
-                            .child(
-                                text("Listedeki siteler tüm sınıfta açılmasın")
-                                    .font(k.ty.small_medium)
-                                    .color(c.text_base),
-                            )
-                            .child(
-                                text("www. eşi otomatik engellenir; başka alt alan adlarını (ör. m.oyun.com) ayrı ekleyin.")
-                                    .font(k.ty.small)
-                                    .color(c.text_muted),
-                            ),
-                    )
-                    .child(
-                        Switch::new(sites_on)
-                            .label("Site engeli")
-                            .on_toggle(AppState::toggle_global_sites)
-                            .build(k)
-                            .key("sw-sites"),
-                    ),
-            ),
-        )
+        .child(block_card)
         .child(el().h(6.0))
         .child(settings_group_title(
             &format!("Engelli siteler ({})", s.blocked_sites.len()),
