@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Test sürümünden Kararlı sürüme, sürüm numarası küçük olsa da dönülebiliyor; öğrenci bilgisayarları da birlikte geçiyor.
+
 ## [0.2.0] - 2026-12-23
 
 ### Eklendi

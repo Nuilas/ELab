@@ -14,7 +14,7 @@ use elab_proto::messages::ClientAction;
 use elab_proto::{BULK_CHUNK_BYTES, Frame, FrameKind};
 use elab_update::{
     Component, HostUpdateStatus, UPDATE_SAFETY_TIMEOUT_SECS, UpdateError, UpdateManifest, decode_package,
-    is_older, verify_signed_package,
+    should_follow, verify_signed_package,
 };
 use serde::Serialize;
 
@@ -124,7 +124,7 @@ impl ClientUpdateJob {
         Self { job_id, manifest, payload, started_at_unix: now_unix, hosts: BTreeMap::new() }
     }
 
-    /// Auto-dispatch of the bundled package: a PC that connects with an older version joins the
+    /// Auto-dispatch of the bundled package: a PC that has to follow it (see `should_follow`) joins the
     /// open job for that version (or starts one). Returns `true` when a new job was created.
     pub fn enroll_auto(
         slot: &mut Option<ClientUpdateJob>,
@@ -133,7 +133,7 @@ impl ClientUpdateJob {
         installed_version: &str,
         now_unix: i64,
     ) -> bool {
-        if !is_older(installed_version, &pkg.manifest.version) {
+        if !should_follow(installed_version, &pkg.manifest.version) {
             return false;
         }
         match slot {
@@ -163,7 +163,7 @@ impl ClientUpdateJob {
     }
 
     pub fn needs_update(&self, installed_version: &str) -> bool {
-        is_older(installed_version, self.version())
+        should_follow(installed_version, self.version())
     }
 
     pub fn add_target(&mut self, host_id: &str, woken_by_wol: bool, now_unix: i64) {
@@ -396,6 +396,19 @@ mod tests {
         let j = slot.as_ref().unwrap();
         assert_eq!(j.hosts.len(), 2);
         assert_eq!(j.job_id, "auto-0.2.0");
+    }
+
+    #[test]
+    fn pcs_with_a_test_release_follow_the_server_back_to_stable() {
+        let pkg = BundledClientPackage { manifest: job().manifest.clone(), payload: Arc::new(vec![1]) };
+        let mut slot = None;
+        assert!(ClientUpdateJob::enroll_auto(&mut slot, &pkg, "PC-01", "0.3.0-beta.1", 10));
+        ClientUpdateJob::enroll_auto(&mut slot, &pkg, "PC-02", "0.3.0", 10);
+        let j = slot.as_mut().unwrap();
+        assert!(!j.hosts.contains_key("PC-02"), "a newer stable PC is left alone");
+        assert_eq!(j.on_hello("PC-01", "0.3.0-beta.1", 11), HelloDecision::Send);
+        assert_eq!(j.on_hello("PC-01", "0.2.0", 12), HelloDecision::Done);
+        assert_eq!(j.on_hello("PC-01", "0.2.0", 13), HelloDecision::Wait);
     }
 
     #[test]

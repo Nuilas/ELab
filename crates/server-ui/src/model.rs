@@ -1259,7 +1259,7 @@ impl AppState {
     pub fn start_client_update(&mut self) {
         if let Some(b) = &self.bridge {
             b.send(UiCommand::StartClientUpdate);
-            self.status_banner = Some("Eski sürümdeki öğrenci PC'leri güncelleniyor (kapalı olanlar WoL ile uyandırılır)...".into());
+            self.status_banner = Some("Öğrenci PC'leri bu sürüme geçiriliyor (kapalı olanlar WoL ile uyandırılır)...".into());
         } else {
             self.status_banner = Some("Önizleme kipinde canlı güncelleme başlatılmaz.".into());
         }
@@ -1294,13 +1294,13 @@ impl AppState {
     }
 
     pub fn restart_for_update(&mut self) {
-        if self.restart_pending || self.ready_update_version().is_none() {
+        let Some(version) = self.ready_update_version().filter(|_| !self.restart_pending).map(str::to_owned) else {
             return;
-        }
+        };
         if let Some(b) = &self.bridge {
             self.restart_pending = true;
             b.send(UiCommand::RestartForUpdate);
-            self.status_banner = Some("Güncelleme kuruluyor; ELab birkaç saniye içinde yeni sürümle açılacak...".into());
+            self.status_banner = Some(format!("ELab {version} kuruluyor; birkaç saniye içinde bu sürümle açılacak..."));
         }
     }
 

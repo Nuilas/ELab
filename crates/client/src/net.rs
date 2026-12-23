@@ -664,7 +664,7 @@ fn begin_update_rx(
     requires_unfreeze: bool,
 ) -> Result<ActiveUpdateRx, String> {
     // Fail closed before writing a single byte if this build has no embedded key,
-    // if the declared size is out of bounds, or if the target version is not newer.
+    // if the declared size is out of bounds, or if the target version may not replace this one.
     let _ = embedded_release_pubkey().map_err(|e| format!("güncelleme kapalı: {e}"))?;
     if total_bytes == 0 || total_bytes > MAX_PACKAGE_BYTES as u64 {
         return Err(format!("geçersiz güncelleme paketi boyutu: {total_bytes}"));

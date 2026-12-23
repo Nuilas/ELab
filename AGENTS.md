@@ -58,7 +58,8 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 - Testler CI'da koşar; sonucu `gh run view --log-failed` ile oku, yerelde `cargo test` çalıştırma.
 - Güncelleme yolunda (imza doğrulama, geri düşürme reddi, updater pipe'ının sabit komut kümesi,
   öğrenci PC'de sabit commit yolları) zayıflatma yapılmaz; yeni güncelleme davranışı önce okulda
-  Test kanalıyla (`vX.Y.Z-beta.N`) denenir.
+  Test kanalıyla (`vX.Y.Z-beta.N`) denenir. Geri düşürmenin tek istisnası: çalışan sürüm beta, hedef imzalı
+  kararlı sürüm ve en az `SWITCH_FLOOR` (`crates/update/src/lib.rs`; 2026-12-23 kullanıcı kararı).
 
 ## 6. Proje haritası
 | Yol | İçerik |

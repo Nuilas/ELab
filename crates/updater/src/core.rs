@@ -105,7 +105,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{} yazılamadı: {e}", path.display()))
 }
 
-/// Full check of a downloaded server package: format, component, newer than `running`,
+/// Full check of a downloaded server package: format, component, may replace `running`,
 /// SHA-256 and the embedded Ed25519 release key. Returns the Setup.exe payload.
 pub fn verify_server_package(running: &str, bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
     let key = embedded_release_pubkey().map_err(|e| e.to_string())?;
@@ -152,7 +152,7 @@ pub fn prune_staging(install_dir: &Path, keep: Option<&str>) {
 /// What the worker does after reading the release list.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// Nothing newer on this channel.
+    /// Nothing to install on this channel.
     UpToDate,
     /// Already downloaded and verified.
     AlreadyStaged(ReleaseChoice),

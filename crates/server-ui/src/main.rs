@@ -417,6 +417,16 @@ const SCENES: &[Scene] = &[
     ("general", |s: &mut AppState| s.open_settings_tab(SettingsTab::General)),
     ("security", |s: &mut AppState| s.open_settings_tab(SettingsTab::Security)),
     ("updates", |s: &mut AppState| s.open_settings_tab(SettingsTab::Maintenance)),
+    #[cfg(any(test, debug_assertions))]
+    ("back-to-stable", |s: &mut AppState| {
+        s.updater = Some(elab_update::ipc::UpdaterStatus {
+            state: elab_update::ipc::UpdaterState::Ready,
+            ready_version: Some("0.1.0".into()),
+            last_check_unix: 1,
+            ..Default::default()
+        });
+        s.open_settings_tab(SettingsTab::Maintenance);
+    }),
     ("audit", |s: &mut AppState| s.open_settings_tab(SettingsTab::Audit)),
     ("menu-lock", |s: &mut AppState| s.open_menu(class::MenuKind::Lock, [220.0, 94.0])),
     ("menu-broadcast", |s: &mut AppState| s.open_menu(class::MenuKind::Broadcast, [280.0, 94.0])),

@@ -238,7 +238,7 @@ fn find_staged_ready(dir: &Path, channel: Channel) -> Option<String> {
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(ver) = name.strip_prefix("ELab-").and_then(|n| n.strip_suffix(".epkg")) else { continue };
-        if channel == Channel::Stable && ver.contains('-') {
+        if !channel.offers(RUNNING, ver) {
             continue;
         }
         if verified_staged_package(dir, RUNNING, ver).is_some() && best.as_ref().is_none_or(|b| b.newer(ver)) {
@@ -251,8 +251,7 @@ fn find_staged_ready(dir: &Path, channel: Channel) -> Option<String> {
 mod semver_like {
     pub struct V(pub String);
     impl V {
-        /// `true` when `other` is newer than `self` (both already verified as newer than
-        /// the running version, so a plain SemVer comparison through `is_older` suffices).
+        /// `true` when `other` is newer than `self` (both are verified packages the channel offers).
         pub fn newer(&self, other: &str) -> bool {
             elab_update::is_older(&self.0, other)
         }
@@ -496,9 +495,8 @@ fn handle_request(shared: &Arc<Shared>, req: UpdaterRequest) -> UpdaterResponse 
                         if changed && g.status.state != UpdaterState::Installing {
                             g.status.available = None;
                             g.status.ready_version = None;
-                            if !matches!(g.status.state, UpdaterState::Checking | UpdaterState::Downloading) {
-                                g.status.state = UpdaterState::Idle;
-                            }
+                            g.status.last_error.clear();
+                            g.status.state = UpdaterState::Checking;
                             g.check_requested = true;
                         }
                         changed

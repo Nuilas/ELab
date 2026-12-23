@@ -40,7 +40,10 @@ hatalı kod, birkaç gün içinde tüm okullardaki öğretmen ve öğrenci PC'le
 
 - Kanal öğretmen PC'de **Ayarlar → Güncelleme ve yedek** sekmesindeki Sürüm kartından seçilir. Öğrenci PC'leri kanal seçmez; bağlı oldukları ELab'ın sürümünü alır.
 - Sıralama SemVer'dir: `0.3.0-beta.1 < 0.3.0-beta.2 < 0.3.0`. Test kanalındaki lab, beta'dan aynı numaralı kararlı sürüme kendiliğinden geçer.
-- Test kanalından Kararlı'ya dönülürse daha eski sürüme **inilmez** (geri düşürme reddedilir); bir sonraki kararlı sürüm beklenir.
+- Test kanalından Kararlı'ya dönülünce son kararlı sürüm, numarası küçük olsa da iner ve kurulur (`0.3.0-beta.2` → `0.2.1`); öğrenci PC'leri de öğretmenin sürümünü izler. Kararlıdan eski kararlıya, betadan eski betaya inilmez. Test kanalı yalnız daha yeni sürüm verir.
+- Bu dönüşün alt sınırı `SWITCH_FLOOR`'dur (`crates/update/src/lib.rs`, şimdi `0.2.0`). Güvenlik açığı kapatan her kararlı sürümde o sürüme yükseltilir; yoksa kanal değiştirmek açığı geri getirir.
+- Dönüşün bozulmaması için yeni sürümün yazdığı veri dosyalarını son kararlı sürüm okuyabilmelidir: alan eklenir, var olan alanın anlamı ya da türü değiştirilmez.
+- `0.2.0` bu kuralı bilmez: öğretmen PC `0.2.0`'a dönerse öğrenci PC'leri betada kalır ve bir sonraki kararlı sürümde eşitlenir.
 
 ## 4. Sürüm numarası
 
@@ -126,7 +129,7 @@ git push
 
 ## 9. Kötü bir kararlı sürüm çıktıysa
 
-- Okullar **eski sürüme inmez**; düzeltme yeni bir sürüm numarasıyla çıkar (`0.3.1`).
+- Kararlı kanaldaki okullar **eski sürüme inmez**; düzeltme yeni bir sürüm numarasıyla çıkar (`0.3.1`).
 - Release silinmez; açıklamasına uyarı eklenir. Henüz dağılmadıysa Release taslağa çekilebilir:
   `gh release edit v0.3.0 --draft` (latest bir önceki kararlıya döner, yeni indirme durur).
 - Öğrenci PC'lerinde başarısız güncelleme kendiliğinden geri alınır (plan §8.1); sunucu tarafında yeni Setup çalışmazsa eski kurulum yerinde kalır.
@@ -160,7 +163,7 @@ Birden çok ajan (Claude Code, Codex, OpenCode, Gemini vb.) aynı repoda çalı�
 4. **Doğrulama kapısı:** her teslimden önce `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` → 0 hata, 0 uyarı. Kanıtı (komut + çıktı özeti) raporla.
 5. **Commit:** küçük ve tek amaçlı, Conventional Commits (`feat(client): ...`, `fix(server-ui): ...`, `docs: ...`). Yalnız kendi değiştirdiğin dosyaları stage et (`git add <yol>`; `git add -A` yok). Başka bir ajanın yarım işine dokunma. Başlık ve gövde aşağıdaki "Commit mesajı" kuralına uyar. Kullanıcının fark edeceği değişiklik aynı commit'te `CHANGELOG.md`'ye de yazılır (§13).
 6. **Gizli bilgi:** repo herkese açık. Kod, belge veya commit mesajına parola, token, imza anahtarı, okul adı, öğretmen/öğrenci kişisel bilgisi, iç IP adresi yazılmaz.
-7. **Güncelleme yoluna dokunurken:** imza doğrulaması, sürüm geri düşürme reddi, sabit komut kümesi (pipe) ve "sahte başarı yok" kuralları zayıflatılmaz (AGENTS.md §4). Yeni bir güncelleme özelliği okulda Test kanalıyla denenmeden kararlıya alınmaz.
+7. **Güncelleme yoluna dokunurken:** imza doğrulaması, sürüm geri düşürme reddi (tek istisna §3'teki Test → Kararlı dönüşü), sabit komut kümesi (pipe) ve "sahte başarı yok" kuralları zayıflatılmaz (AGENTS.md §4). Yeni bir güncelleme özelliği okulda Test kanalıyla denenmeden kararlıya alınmaz.
 8. **Ortak çalışma:** aynı dosyada iki ajan aynı anda yazmaz. İşe başlamadan `git status` ve `git log -5` ile durumu gör; başkasının değiştirdiği dosyayı yeniden oku.
 9. **Bitince:** ne değişti, nasıl doğrulandı, okulda neyin test edilmesi gerektiği kısa bir notla rapor edilir. İnsan beta etiketini atar ve okulda dener.
 

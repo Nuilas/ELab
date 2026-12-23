@@ -1906,7 +1906,7 @@ async fn get_update(State(st): State<SharedHub>, headers: HeaderMap) -> Result<J
                     "hostname": h.hostname,
                     "online": h.online,
                     "app_version": h.app_version,
-                    "older_than_server": elab_update::is_older(&h.app_version, env!("CARGO_PKG_VERSION")),
+                    "needs_update": elab_update::should_follow(&h.app_version, env!("CARGO_PKG_VERSION")),
                 })
             })
             .collect()

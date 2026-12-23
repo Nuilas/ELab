@@ -114,7 +114,7 @@ Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran;
   - WoL denetimi (`--fix-wol` opsiyonel), tek kullanımlık imzalı kaldırma kodu (10 dk) ve uzaktan kaldırma.
 
 #### 4. Güncelleme Altyapısı (`crates/update` — `#![forbid(unsafe_code)]`)
-- [x] Ed25519 imzalı `.epkg` doğrulaması (derlemede gömülen açık anahtar; `minisign` biçimi kullanılmaz), sürüm geri düşürme reddi.
+- [x] Ed25519 imzalı `.epkg` doğrulaması (derlemede gömülen açık anahtar; `minisign` biçimi kullanılmaz), sürüm geri düşürme reddi (istisna: Test → Kararlı dönüşü, plan §8.1).
 - [x] Sunucu: açılıştan 30 dk sonra GitHub Releases kontrolü, tek tık sessiz Inno Setup güncellemesi ("Dosyadan güncelle" 2026-12-20 kararıyla kaldırıldı, plan §0).
 - [x] İstemci güncelleme durum makinesi (`update.json`):
   - UWF kapalı PC'lerde doğrudan `C:\Program Files\ELab\` içinde `elab-client update-apply` + 2 dk sağlık kontrolü + geri alma.

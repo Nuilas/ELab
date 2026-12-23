@@ -98,11 +98,22 @@ pub fn parse_pubkey_hex(hex_str: &str) -> Result<[u8; 32], UpdateError> {
     raw.try_into().map_err(|_| UpdateError::SignatureInvalid)
 }
 
-/// Validates that `target` is strictly newer than `current` (no downgrade allowed).
+/// Oldest stable release a test release may be left for. Raise it with every stable release that
+/// closes a security hole, so that switching channels cannot bring the hole back.
+const SWITCH_FLOOR: Version = Version::new(0, 2, 0);
+
+/// Whether `target` may replace `current`: a newer version always; an older one only when it
+/// takes a test release (`-beta.N`) back to a stable one. Everything else is a downgrade.
+fn may_replace(current: &Version, target: &Version) -> bool {
+    let leaves_test = !current.pre.is_empty() && target.pre.is_empty() && *target >= SWITCH_FLOOR;
+    target > current || leaves_test
+}
+
+/// Validates that `target` may be installed over `current` (see [`may_replace`]).
 pub fn check_upgrade_version(current: &str, target: &str) -> Result<Version, UpdateError> {
     let cur = Version::parse(current).map_err(|_| UpdateError::InvalidVersion(current.into()))?;
     let tgt = Version::parse(target).map_err(|_| UpdateError::InvalidVersion(target.into()))?;
-    if tgt <= cur {
+    if !may_replace(&cur, &tgt) {
         return Err(UpdateError::DowngradeRejected {
             current: current.into(),
             target: target.into(),
@@ -119,6 +130,12 @@ pub fn is_older(installed: &str, target: &str) -> bool {
         (Err(_), Ok(_)) => true,
         _ => false,
     }
+}
+
+/// Whether a student PC with `installed` should get `target`, the version of its server: when it
+/// is older, or runs a test release while the server went back to a stable one.
+pub fn should_follow(installed: &str, target: &str) -> bool {
+    is_older(installed, target) || check_upgrade_version(installed.trim(), target.trim()).is_ok()
 }
 
 /// Verifies component, version (no downgrade), SHA-256 and the Ed25519 signature.
@@ -309,6 +326,31 @@ mod tests {
         assert!(check_upgrade_version("0.2.0-beta.1", "0.2.0-beta.2").is_ok());
         assert!(check_upgrade_version("0.2.0-beta.2", "0.2.0").is_ok());
         assert!(check_upgrade_version("0.2.0", "0.2.0-beta.3").is_err());
+    }
+
+    #[test]
+    fn only_a_test_release_goes_back_and_only_to_a_stable_one() {
+        assert!(check_upgrade_version("0.3.0-beta.2", "0.2.1").is_ok());
+        assert!(check_upgrade_version("0.2.1-beta.1", "0.2.0").is_ok());
+        for (current, target) in [
+            ("0.3.0", "0.2.1"),
+            ("0.3.0-beta.2", "0.3.0-beta.1"),
+            ("0.3.0-beta.2", "0.3.0-beta.2"),
+            ("0.3.0-beta.2", "0.1.0"),
+            ("0.2.0", "0.2.0"),
+        ] {
+            assert!(check_upgrade_version(current, target).is_err(), "{current} -> {target}");
+            assert!(!should_follow(current, target), "{current} -> {target}");
+        }
+        assert!(should_follow("0.3.0-beta.2", "0.2.1") && should_follow("0.2.0", "0.2.1"));
+        assert!(should_follow("", "0.2.1"), "an unreadable version is updated");
+
+        // Going back changes nothing about the signature and hash checks.
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let manifest = signed(&sk, Component::Client, "0.2.1", b"exe");
+        assert!(verify_signed_package("0.3.0-beta.2", Component::Client, &manifest, b"exe", &pk).is_ok());
+        assert!(verify_signed_package("0.3.0-beta.2", Component::Client, &manifest, b"exE", &pk).is_err());
     }
 
     #[test]

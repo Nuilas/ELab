@@ -905,8 +905,35 @@ fn client_version_summary(s: &AppState) -> String {
     if unknown > 0 {
         out.push_str(&format!(" · Bilinmiyor: {unknown}"));
     }
-    out.push_str(" · Eski sürümdeki PC'ler bağlandığında yeniden başlatılmadan kendiliğinden güncellenir.");
+    out.push_str(" · Eski ya da test sürümündeki PC'ler bağlandığında yeniden başlatılmadan bu sürüme geçer.");
     out
+}
+
+/// The channel offers a stable release with a lower number than the running test release.
+fn goes_back(u: &elab_update::ipc::UpdaterStatus, running: &str) -> bool {
+    u.ready_version.as_deref().is_some_and(|v| elab_update::is_older(v, running))
+}
+
+/// What the updater has, under the running version; `None` while its button already says it.
+fn update_state_text(u: &elab_update::ipc::UpdaterStatus, running: &str) -> Option<String> {
+    use elab_update::ipc::UpdaterState as S;
+    match u.state {
+        S::Idle => match &u.available {
+            Some(r) => Some(format!("{} kullanılabilir", r.version)),
+            None => (u.last_check_unix > 0).then(|| "Bu kanalda yeni sürüm yok.".to_owned()),
+        },
+        S::Ready => {
+            let version = u.ready_version.as_deref().unwrap_or("Yeni sürüm");
+            let failed = if u.last_error.is_empty() { "" } else { " (son denetim başarısız)" };
+            Some(if goes_back(u, running) {
+                format!("Kararlı sürüm {version} hazır; kurulunca Test sürümünden çıkılır{failed}")
+            } else {
+                format!("{version} kuruluma hazır{failed}")
+            })
+        }
+        S::Error => Some(format!("Hata: {}", u.last_error)),
+        S::Checking | S::Downloading | S::Installing => None,
+    }
 }
 
 /// Ayarlar → Güncelleme ve yedek: installed/latest version, release notes, update button, channel.
@@ -915,21 +942,10 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     use elab_update::ipc::UpdaterState as S;
     let c = &k.c;
 
-    let status_sub: Option<String> = match (&s.updater, &s.updater_error) {
-        (_, Some(_)) => None,
-        (None, None) => None,
-        (Some(u), None) => match u.state {
-            S::Idle => u.available.as_ref().map(|r| format!("{} kullanılabilir", r.version)),
-            S::Checking => None,
-            S::Downloading => None,
-            S::Ready => Some(format!(
-                "{} kuruluma hazır{}",
-                u.ready_version.as_deref().unwrap_or("Yeni sürüm"),
-                if u.last_error.is_empty() { "" } else { " (son denetim başarısız)" }
-            )),
-            S::Installing => None,
-            S::Error => Some(format!("Hata: {}", u.last_error)),
-        },
+    let running = env!("CARGO_PKG_VERSION");
+    let status_sub = match (&s.updater, &s.updater_error) {
+        (Some(u), None) => update_state_text(u, running),
+        _ => None,
     };
 
     let update_btn = if s.restart_pending
@@ -959,7 +975,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .on_press(|_: &mut AppState| {})
                 .build(k)
                 .key("btn-check-updates"),
-            S::Ready => Button::new("Yeniden başlat ve güncelle")
+            S::Ready => Button::new(if goes_back(u, running) { "Kararlı sürüme geç" } else { "Yeniden başlat ve güncelle" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .on_press(AppState::restart_for_update)
@@ -986,7 +1002,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .min_w(0.0)
         .gap(2.0)
         .child(
-            text(format!("ELab {}", env!("CARGO_PKG_VERSION")))
+            text(format!("ELab {running}"))
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         );
@@ -1084,7 +1100,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             ));
         card = card.child(settings_row_divider(sp)).child(settings_row(
             "Güncelleme kanalı",
-            "Test kanalı yalnız deneme laboratuvarı için önerilir.",
+            "Yeni özellikler önce Test'te çıkar. Kararlı'ya istediğiniz zaman dönebilirsiniz.",
             chan_seg,
             k,
         ));
@@ -1552,4 +1568,27 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         .child(sidebar)
         .child(el().w(1.0).h_full().fill(sp.divider).a11y_hidden())
         .child(right_pane)
+}
+
+#[cfg(test)]
+mod tests {
+    use elab_update::ipc::{UpdaterState, UpdaterStatus};
+
+    use super::*;
+
+    #[test]
+    fn update_text_tells_the_way_back_from_an_update() {
+        let ready = UpdaterStatus {
+            state: UpdaterState::Ready,
+            ready_version: Some("0.2.1".into()),
+            ..Default::default()
+        };
+        assert!(!goes_back(&ready, "0.2.0") && goes_back(&ready, "0.3.0-beta.1"));
+        assert_eq!(update_state_text(&ready, "0.2.0").unwrap(), "0.2.1 kuruluma hazır");
+        assert!(update_state_text(&ready, "0.3.0-beta.1").unwrap().starts_with("Kararlı sürüm 0.2.1 hazır"));
+        let mut idle = UpdaterStatus::default();
+        assert_eq!(update_state_text(&idle, "0.2.0"), None, "nothing was looked up yet");
+        idle.last_check_unix = 1;
+        assert_eq!(update_state_text(&idle, "0.2.0").unwrap(), "Bu kanalda yeni sürüm yok.");
+    }
 }
