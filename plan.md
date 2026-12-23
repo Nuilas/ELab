@@ -583,7 +583,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
   ```
   Bu bilgisayar:  ( ) Öğretmen bilgisayarı    ( ) Öğrenci bilgisayarı
   ```
-  - **Öğretmen** seçilirse `ELab.exe` + `elabctl.exe` kurulur; ilk açılışta sihirbaz (aşağıda) **laboratuvar adını** sorar ve ekranda **6 haneli kayıt kodu** gösterir.
+  - **Öğretmen** seçilirse `ELab.exe` + `elabctl.exe` kurulur; ilk açılışta ana ekran (aşağıda) **laboratuvar adını** sorar, ad kaydedilince **6 haneli kayıt kodunu** gösterir.
   - **Öğrenci** seçilirse yalnız `elab-client.exe` kurulur ve iki şey sorulur:
     1. **Laboratuvar:** kurulum ağda kayıt modu açık öğretmen PC'lerini bulup listeler: "BT Lab 1 (ÖĞRETMEN-PC1)", "BT Lab 2 (ÖĞRETMEN-PC2)". Tek laboratuvar bulunursa hazır seçili gelir. Hiç bulunamazsa "Öğretmen uygulaması açık ve Kayıt modu açık mı?" der, "Yeniden ara" düğmesi verir.
     2. **Kayıt kodu:** öğretmen ekranındaki 6 haneli kod.
@@ -593,7 +593,8 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
   - **Kodun ömrü:** kayıt modu açıkken aynı kod tüm PC'lerde kullanılır (15 PC tek kodla kurulur). Kayıt modu kapatılınca veya 2 saat sonra kod geçersizleşir. Toplam 5 yanlış denemede kod kendiliğinden değişir ve öğretmen ekranında "5 yanlış kod denemesi (PC-xx)" uyarısı çıkar; 6 haneli kod çevrimiçi tahminle bulunamaz.
   - **Sessiz kurulum (isteğe bağlı):** `ELab-Setup.exe /ogrenci /lab="BT Lab 1" /kod=482917` — aynı adımlar, soru sormadan; rapor `C:\ProgramData\ELabIstemci\kurulum.log`'a yazılır.
   - Öğrenci programı kurulu bir PC'de "Öğretmen" seçilirse (veya tersi) kurulum durur ve önce kaldırmayı ister.
-- **Öğretmen PC:** `ELab-Setup.exe` (Inno Setup, "Öğretmen bilgisayarı") → `ELab.exe` + `elabctl.exe`, firewall kuralları, kısayol, `elabctl`'ı PATH'e ekleme. İlk açılışta sihirbaz:
+- **Öğretmen PC:** `ELab-Setup.exe` (Inno Setup, "Öğretmen bilgisayarı") → `ELab.exe` + `elabctl.exe`, firewall kuralları, kısayol, `elabctl`'ı PATH'e ekleme. İlk açılış (hedef aşağıda):
+  - **Durum (2026-12-23):** ayrı bir sihirbaz yok. Hiç PC'si olmayan yeni kurulumda ana ekrandaki kart laboratuvar adını sorar; ad kaydedilince kayıt modu açılır, kod ve öğrenci kurulumunun adımları görünür. **Henüz yok:** ağ arayüzü seçimi, ağda aynı adın denetimi, acil durum parolasının zorunlu sorulması (Ayarlar → Güvenlik'ten belirlenir) ve öğrenci kurulumunda laboratuvar listesi (ad yazılır ya da boş bırakılır).
   1. Ağ arayüzünü seçtirir (birden çok kart varsa), laboratuvar adını sorar (ör. "BT Lab 1"). Ağda aynı adla başka bir ELab sunucusu yanıt verirse adı kabul etmez ("Bu ad ağda kullanılıyor").
   2. CA ve anahtarları üretir, kayıt modunu açar, kayıt kodunu büyük puntoyla gösterir.
   2a. **Acil durum parolasını** sordurur (zorunlu, en az 10 karakter, iki kez) ve kısayolu gösterir (varsayılan Ctrl + Shift + F7). Parola bir yere not edilmesi için uyarılır: unutulursa öğretmen uygulamasından yenisi belirlenir; ama parola unutulmuş **ve** öğretmen PC'si de bozuksa öğrenci PC'de panel açılamaz (o durumda PC yeniden başlatılır; "bağlantı kopunca kilidi aç" açıksa kilit 60 sn sonra zaten açılır).

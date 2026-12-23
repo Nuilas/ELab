@@ -179,7 +179,7 @@ struct PersistedConfig {
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
-            lab_name: "BT Lab 1".into(),
+            lab_name: crate::hub::DEFAULT_LAB_NAME.into(),
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
             unlock_on_disconnect: true,
@@ -317,6 +317,7 @@ impl ServerStore {
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
+        hub.prefs.lab_named = hub.lab_is_named();
 
         self.save_state(&hub)?;
         Ok(hub)

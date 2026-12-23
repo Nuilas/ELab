@@ -537,9 +537,27 @@ fn empty(ic: &'static rune::Icon, title: &str, words: &str, actions: Vec<El>, th
         .child(row().pt(8.0).gap(8.0).children(actions))
 }
 
-/// No PC was ever enrolled: how it is done, with the code.
+/// No PC was ever enrolled: the lab gets its name, then how a PC is added, with the code.
 fn first_steps(s: &AppState, theme: &AppTheme) -> El {
     let (k, c) = (&theme.kit, &theme.kit.c);
+    let title = |words: &str| text(words.to_owned()).font(k.ty.body_medium).color(c.text_base);
+    let card = col()
+        .w(470.0)
+        .padding(26.0)
+        .gap(14.0)
+        .radius(k.radius.lg)
+        .fill(theme.colors.card)
+        .border(1.0, theme.colors.card_border);
+    let page = col().key("first-steps").w_full().pt(56.0).items_center();
+    if s.lab_unnamed() {
+        let why = "Öğrenci bilgisayarları bu adla kaydolur. Okulda birden çok laboratuvar varsa her birine \
+                   farklı bir ad verin. Adı sonradan Ayarlar'dan değiştirebilirsiniz.";
+        return page.child(
+            card.child(title("Laboratuvarınıza bir ad verin"))
+                .child(text(why).font(k.ty.small).color(c.text_muted).wrap())
+                .child(crate::tools::new_lab_name(false, s, k)),
+        );
+    }
     let step = |n: &str, words: String| {
         row()
             .w_full()
@@ -574,25 +592,18 @@ fn first_steps(s: &AppState, theme: &AppTheme) -> El {
                 .key("btn-first-enroll"),
         )
     };
-    col().key("first-steps").w_full().pt(56.0).items_center().child(
-        col()
-            .w(470.0)
-            .padding(26.0)
-            .gap(14.0)
-            .radius(k.radius.lg)
-            .fill(theme.colors.card)
-            .border(1.0, theme.colors.card_border)
-            .child(text("İlk bilgisayarı ekleyin").font(k.ty.body_medium).color(c.text_base))
-            .child(step("1", "Öğrenci bilgisayarında ELab-Setup.exe dosyasını açın.".into()))
-            .child(step("2", format!("“Öğrenci bilgisayarı”nı ve “{}” adını seçin.", s.lab_name)))
-            .child(step("3", "Aşağıdaki 6 haneli kodu yazın. Bilgisayar burada kendiliğinden görünür.".into()))
+    page.child(
+        card.child(title("İlk bilgisayarı ekleyin"))
+            .child(step("1", "Öğrenci bilgisayarında ELab-Setup.exe dosyasını açın, “Öğrenci Bilgisayarı”nı seçin.".into()))
+            .child(step("2", format!("Aşağıdaki 6 haneli kodu yazın. Laboratuvar adı boş kalabilir ya da “{}” yazılır.", s.lab_name)))
+            .child(step("3", "Kurulum bitince bilgisayar burada kendiliğinden görünür.".into()))
             .child(code),
     )
 }
 
 fn nothing_shown(s: &AppState, theme: &AppTheme) -> El {
     if s.pcs.is_empty() {
-        return first_steps(s, theme);
+        return if s.loaded { first_steps(s, theme) } else { el() };
     }
     let all = || {
         text_btn("empty-show-all", "Tümünü göster", Tone::Normal, theme, |st| {

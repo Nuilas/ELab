@@ -129,7 +129,8 @@ Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran;
 #### 6. Pro Rune Sunucu Arayüzü (`crates/server-ui`)
 - [x] `rune_kit::shell` kabuğu: daraltılabilir `Sidebar`, bağlamsal 4 gruplu `Toolbar`, katlanabilir sağ ayrıntı çekmecesi, alt durum çubuğu (`SegmentedControl` + küçük resim `Slider` + `procwatch` RAM).
 - [x] Izgara (`rune-image`), sürükle-bırak Oda Düzeni (`layout.json`), yoğun Liste (`Table` + `TableState`), sağ tık `context_menu`, çift tık tam ekran anlık görüntü.
-- [x] Kayıt Modu ekranı (büyük 6 haneli SPAKE2 kodu), İlk Açılış Sihirbazı (ağ/lab adı, ≥10 karakter acil parola, `.lkb` yedek, kayıt kodu), MCP 60 sn Onay `Dialog`, Ayarlar (Genel, Acil Panel, Güncelleme, Yedek, API/MCP, Audit).
+- [x] Kayıt Modu ekranı (büyük 6 haneli SPAKE2 kodu), ilk açılışta laboratuvar adı ve ardından kayıt kodu, MCP 60 sn Onay `Dialog`, Ayarlar (Genel, Acil Panel, Güncelleme, Yedek, API/MCP, Audit).
+- [ ] İlk açılışın kalanı: ağ arayüzü seçimi, ağda aynı adın denetimi, acil durum parolasının zorunlu sorulması (plan §10).
 - [x] Dahili `tray/` + `rune-notify` entegrasyonu.
 - [x] `rune-headless` altın PNG ve erişilebilirlik ağacı test paketi.
 

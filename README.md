@@ -150,9 +150,9 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 > Bu adımlar **yalnız okul laboratuvarında** yapılır (geliştirme PC'sinde çalıştırılmaz).
 
 **A. Kurulum ve kayıt**
-1. `ELab-Setup.exe` öğretmen PC'sine kurulur (bileşen: Öğretmen) → `ELab.exe` açılır, CA üretilir.
+1. `ELab-Setup.exe` öğretmen PC'sine kurulur (bileşen: Öğretmen) → `ELab.exe` açılır, CA üretilir ve laboratuvarın adı sorulur. Ad kaydedilmeden kayıt kodu görünmemeli.
 2. Öğrenci PC'sine aynı paket (bileşen: Öğrenci) kurulur → `elab-client.exe service` servisi başlar.
-3. Kayıt modu açılır (`elabctl enroll on`), öğrenci PC'si kaydolur; `elabctl hosts` PC'yi **çevrimiçi** gösterir.
+3. Kod ad kaydedilince ekranda görünür (sonradan: Ayarlar → Bilgisayarlar ya da `elabctl enroll on`), öğrenci PC'si kaydolur; `elabctl hosts` PC'yi **çevrimiçi** gösterir.
 4. Eski kayıtlı PC'ler **yeniden kaydedilir** (iş 7): eski kayıtlarda `cert_sha256` ve kaldırma sırrı yoktur.
 
 **B. mTLS ve temel kontroller**

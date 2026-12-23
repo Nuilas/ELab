@@ -63,7 +63,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .key("btn-restart-update")
     });
     let title_bar = theme.build_title_bar(
-        &format!("ELab — {}", s.lab_name),
+        &if s.lab_unnamed() { "ELab".to_owned() } else { format!("ELab — {}", s.lab_name) },
         env!("CARGO_PKG_VERSION"),
         cx.chrome_insets(),
         restart_btn,
@@ -395,6 +395,13 @@ const SCENES: &[Scene] = &[
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
     ("shortcuts", |s: &mut AppState| s.open_tool(class::Tool::Shortcuts)),
     ("empty", |s: &mut AppState| s.pcs.clear()),
+    #[cfg(any(test, debug_assertions))]
+    ("new-lab", AppState::forget_lab),
+    #[cfg(any(test, debug_assertions))]
+    ("new-lab-enroll", |s: &mut AppState| {
+        s.forget_lab();
+        s.open_settings_tab(SettingsTab::Enroll);
+    }),
     ("sites-left-open", |s: &mut AppState| {
         for pc in s.pcs.iter_mut().filter(|p| !p.is_on()) {
             pc.sites_blocked = false;
@@ -954,14 +961,48 @@ mod tests {
     }
 
     #[test]
-    fn a_new_lab_shows_the_first_steps() {
+    fn a_new_lab_gets_its_name_before_the_first_steps() {
         let mut state = AppState::sample_lab();
-        state.pcs.clear();
+        state.forget_lab();
+        state.loaded = false;
         let mut rt = Runtime::new(state, view, (1280.0, 760.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);
+        assert!(rt.find("first-steps").is_none(), "the saved PCs may still arrive");
+        rt.state.loaded = true;
+        rt.invalidate();
+        rt.frame(1.0);
+        click(&mut rt, "btn-first-lab");
+        assert!(rt.state.lab_unnamed() && !rt.state.enroll_open, "no code without a name");
+        rt.state.new_lab_edit = rune::TextEdit::new(" Bilgisayar Laboratuvarı 1 ");
+        rt.invalidate();
+        rt.frame(2.0);
+        click(&mut rt, "btn-first-lab");
+        assert_eq!(rt.state.lab_name, "Bilgisayar Laboratuvarı 1");
+        assert!(rt.state.prefs.lab_named && rt.state.enroll_open);
         assert!(rt.find("first-steps").is_some());
+        assert!(rt.find("btn-first-lab").is_none());
         click(&mut rt, "act-lock");
         assert!(rt.state.status_banner.as_ref().is_some_and(|b| b.contains("kaydedin")));
+    }
+
+    /// The main screen of a new lab, behind the settings, asks for the name too.
+    #[test]
+    fn the_name_field_in_the_settings_of_a_new_lab_takes_the_focus() {
+        let mut state = AppState::sample_lab();
+        state.forget_lab();
+        state.open_settings_tab(SettingsTab::Enroll);
+        let mut rt = Runtime::new(state, view, (1280.0, 760.0), Env { system_dark: false, scale: 1.0 });
+        rt.frame(0.0);
+        rt.frame(1.0);
+        click(&mut rt, "inp-enroll-lab");
+        rt.frame(2.0);
+        assert!(rt.state.lab_edit.focused);
+        rt.state.lab_edit = rune::TextEdit::new("Zemin Kat");
+        rt.invalidate();
+        rt.frame(3.0);
+        click(&mut rt, "btn-enroll-lab");
+        assert_eq!(rt.state.lab_name, "Zemin Kat");
+        assert!(rt.find("btn-toggle-enroll").is_some(), "the code comes in its place");
     }
 
     #[test]

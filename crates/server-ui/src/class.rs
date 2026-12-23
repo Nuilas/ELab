@@ -17,6 +17,8 @@ use crate::model::{AppState, FreezeStatus, PcEntry, PcStatus, PowerConfirmAction
 /// Saved messages, lock notes and quick items per list.
 const MAX_SAVED: usize = 12;
 const MAX_NAME_CHARS: usize = 24;
+/// "Bilgisayar Laboratuvarı 1" has to fit.
+const MAX_LAB_NAME_CHARS: usize = 40;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 500;
 
@@ -863,16 +865,44 @@ impl AppState {
         self.save_prefs();
     }
 
+    /// A new installation: the lab has no PC and nobody has named it.
+    pub fn lab_unnamed(&self) -> bool {
+        self.loaded && !self.prefs.lab_named && self.pcs.is_empty()
+    }
+
+    /// Names a new lab from the main screen.
+    pub fn name_new_lab(&mut self) {
+        self.lab_edit = rune::TextEdit::new(&self.new_lab_edit.text);
+        self.start_new_lab();
+    }
+
+    /// Saves the name of a new lab and shows the code for its first PC.
+    pub fn start_new_lab(&mut self) {
+        self.save_lab_name();
+        if !self.prefs.lab_named {
+            self.status_banner = Some("Önce laboratuvarın adını yazın.".into());
+        } else if !self.enroll_open {
+            self.toggle_enroll();
+        }
+    }
+
     pub fn save_lab_name(&mut self) {
-        let name = sanitize_display_text(self.lab_edit.text.trim(), MAX_NAME_CHARS);
-        if name.is_empty() || name == self.lab_name {
+        let name = sanitize_display_text(self.lab_edit.text.trim(), MAX_LAB_NAME_CHARS);
+        if name.is_empty() {
+            return;
+        }
+        if !self.prefs.lab_named {
+            self.prefs.lab_named = true;
+            self.save_prefs();
+        }
+        if name == self.lab_name {
             return;
         }
         self.lab_name = name.clone();
         if let Some(b) = &self.bridge {
             b.send(UiCommand::SetLabName { name });
         }
-        self.status_banner = Some("Laboratuvarın adı değiştirildi.".into());
+        self.status_banner = Some("Laboratuvarın adı kaydedildi.".into());
     }
 
     // ---- What needs the teacher ------------------------------------------------------------

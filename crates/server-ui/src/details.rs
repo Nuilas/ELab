@@ -115,11 +115,12 @@ fn whole_class(s: &AppState, theme: &AppTheme) -> El {
         n if n == on => format!("{n} bilgisayarın hepsi açık"),
         n => format!("{on} açık, {} kapalı", n - on),
     };
+    let name = if s.lab_unnamed() { "Yeni laboratuvar" } else { &s.lab_name };
     let mut page = col().child(
         col()
             .w_full()
             .gap(2.0)
-            .child(text(s.lab_name.clone()).font(k.ty.body_medium).color(c.text_base).w_full().truncate())
+            .child(text(name.to_owned()).font(k.ty.body_medium).color(c.text_base).w_full().truncate())
             .child(text(summary).font(k.ty.small).color(c.text_muted)),
     );
 

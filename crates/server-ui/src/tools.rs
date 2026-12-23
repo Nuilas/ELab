@@ -57,6 +57,31 @@ fn button(
         .key(key)
 }
 
+/// Asks for the name of a new lab, on the main screen or in the settings; the enrolment code comes
+/// with the answer.
+pub(crate) fn new_lab_name(in_settings: bool, s: &AppState, k: &Kit) -> El {
+    const EXAMPLE: &str = "Ör. BT Lab 1";
+    let (name, go) = if in_settings {
+        let save = AppState::start_new_lab;
+        (
+            field("inp-enroll-lab", &s.lab_edit, EXAMPLE, false, k, |st| &mut st.lab_edit, save),
+            button("btn-enroll-lab", "Devam", ButtonVariant::Contrast, k, save),
+        )
+    } else {
+        let save = AppState::name_new_lab;
+        (
+            field("inp-first-lab", &s.new_lab_edit, EXAMPLE, true, k, |st| &mut st.new_lab_edit, save),
+            button("btn-first-lab", "Devam", ButtonVariant::Contrast, k, save),
+        )
+    };
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(name.grow(1.0).min_w(0.0))
+        .child(go)
+}
+
 fn caption(words: impl Into<String>, k: &Kit) -> El {
     text(words.into()).font(k.ty.small).color(k.c.text_muted).wrap()
 }

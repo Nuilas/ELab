@@ -702,37 +702,16 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         )
 }
 
-fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+fn enroll_code_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
-    let mut pc_chips = row().w_full().gap(6.0).flex_wrap();
-    if s.pcs.is_empty() {
-        pc_chips = pc_chips.child(text("Henüz kayıtlı öğrenci bilgisayarı yok.").font(k.ty.small).color(c.text_faint));
-    }
-    for pc in &s.pcs {
-        let id = pc.id.clone();
-        pc_chips = pc_chips.child(
-            Button::new(pc.name().to_owned())
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |st: &mut AppState| st.issue_uninstall_code(id.clone()))
-                .build(k)
-                .key(format!("uninstall-code-{}", pc.id)),
-        );
-    }
-    // Stays until its ten minutes are over: it has to be typed at the student PC.
-    let issued = s.uninstall_code.as_ref().and_then(|(id, code, until)| {
-        let left = until.checked_duration_since(std::time::Instant::now())?;
-        Some((id.clone(), code.clone(), left.as_secs().div_ceil(60)))
-    });
-
-    let enroll_card = col()
+    col()
         .w_full()
         .radius(10.0)
         .fill(sp.card_bg)
         .border(1.0, if s.enroll_open { sp.accent } else { sp.card_border })
         .child(settings_row(
             "Kayıt kodu",
-            format!("Öğrenci bilgisayarında ELab-Setup.exe dosyasını açın, “{}” adını seçip bu kodu yazın. 5 yanlış denemede kod yenilenir.", s.lab_name),
+            format!("Öğrenci bilgisayarında ELab-Setup.exe dosyasını açın, “Öğrenci Bilgisayarı”nı seçip bu kodu yazın. Laboratuvar adı boş kalabilir ya da “{}” yazılır. 5 yanlış denemede kod yenilenir.", s.lab_name),
             Badge::new(if s.enroll_open { "Açık" } else { "Kapalı" })
                 .variant(if s.enroll_open { BadgeVariant::Accent } else { BadgeVariant::Neutral })
                 .build(k),
@@ -776,7 +755,42 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .build(k)
                         .key("btn-toggle-enroll"),
                 ),
+        )
+}
+
+fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+    let c = &k.c;
+    let mut pc_chips = row().w_full().gap(6.0).flex_wrap();
+    if s.pcs.is_empty() {
+        pc_chips = pc_chips.child(text("Henüz kayıtlı öğrenci bilgisayarı yok.").font(k.ty.small).color(c.text_faint));
+    }
+    for pc in &s.pcs {
+        let id = pc.id.clone();
+        pc_chips = pc_chips.child(
+            Button::new(pc.name().to_owned())
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |st: &mut AppState| st.issue_uninstall_code(id.clone()))
+                .build(k)
+                .key(format!("uninstall-code-{}", pc.id)),
         );
+    }
+    // Stays until its ten minutes are over: it has to be typed at the student PC.
+    let issued = s.uninstall_code.as_ref().and_then(|(id, code, until)| {
+        let left = until.checked_duration_since(std::time::Instant::now())?;
+        Some((id.clone(), code.clone(), left.as_secs().div_ceil(60)))
+    });
+
+    let enroll_card = if s.lab_unnamed() {
+        omp_card(sp).child(settings_row(
+            "Önce laboratuvara ad verin",
+            "Kayıt kodu, adı kaydedince burada görünür.",
+            crate::tools::new_lab_name(true, s, k).w(280.0),
+            k,
+        ))
+    } else {
+        enroll_code_card(s, sp, k)
+    };
 
     col()
         .w_full()

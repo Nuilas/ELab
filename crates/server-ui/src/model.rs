@@ -290,6 +290,8 @@ pub struct AppState {
     pub settings_search: TextEdit,
     pub files_modal_open: bool,
     pub lab_name: String,
+    /// The saved state has arrived: until then an empty class says nothing about the lab.
+    pub loaded: bool,
     /// Saved with the server: look of the window, saved texts, groups.
     pub prefs: elab_server_core::lesson::TeacherPrefs,
     /// Seat (column, row) of each PC in the room plan.
@@ -308,6 +310,9 @@ pub struct AppState {
     pub timer_edit: TextEdit,
     pub minutes_edit: TextEdit,
     pub lab_edit: TextEdit,
+    /// Name typed on the main screen of a new lab. Not `lab_edit`: of two fields on the screen that
+    /// share one text, the one in the window on top would never get the focus.
+    pub new_lab_edit: TextEdit,
     /// How long a message stays; `None` = until the student closes it.
     pub message_secs: Option<u32>,
     pub room_edit: bool,
@@ -375,7 +380,8 @@ impl AppState {
             settings_tab: SettingsTab::General,
             settings_search: TextEdit::new(""),
             files_modal_open: false,
-            lab_name: "BT Lab 1".into(),
+            lab_name: elab_server_core::hub::DEFAULT_LAB_NAME.into(),
+            loaded: false,
             prefs: Default::default(),
             layout: BTreeMap::new(),
             timer: None,
@@ -391,6 +397,7 @@ impl AppState {
             timer_edit: TextEdit::default(),
             minutes_edit: TextEdit::default(),
             lab_edit: TextEdit::default(),
+            new_lab_edit: TextEdit::default(),
             message_secs: Some(30),
             room_edit: false,
             room_drag: None,
@@ -523,12 +530,14 @@ impl AppState {
         };
         Self {
             pcs,
+            loaded: true,
             lab_edit: TextEdit::new("BT Lab 1"),
             prefs: elab_server_core::lesson::TeacherPrefs {
                 quick: vec![page("EBA", "https://www.eba.gov.tr"), page("Scratch", "https://scratch.mit.edu"), program("Excel", "Excel")],
                 lock_notes: vec!["Lütfen tahtaya bakın".into()],
                 messages: vec!["Kaydedip çıkın".into(), "5 dakika kaldı".into()],
                 groups: BTreeMap::from([("Ön sıra".into(), (1..=5).map(|n| format!("PC-{n:02}")).collect())]),
+                lab_named: true,
                 ..Default::default()
             },
             blocked_sites: ["youtube.com", "www.youtube.com", "instagram.com", "poki.com"].map(String::from).into(),
@@ -539,6 +548,16 @@ impl AppState {
             audit,
             ..Self::live_initial()
         }
+    }
+
+    /// Turns the sample into a new installation.
+    #[cfg(any(test, debug_assertions))]
+    pub fn forget_lab(&mut self) {
+        self.pcs.clear();
+        self.prefs = Default::default();
+        self.lab_edit = TextEdit::default();
+        self.enroll_open = false;
+        self.mcp_pending_approval = None;
     }
 
     /// [`Self::sample_lab`] with a drawn screen on every card, to judge the window as it is in class.

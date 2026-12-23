@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use elab_proto::messages::{CanaryStatus, ClientAction, OverwritePolicy, PowerKind, RemoteInputMsg};
 use elab_proto::{Frame, FrameKind};
-use elab_server_core::hub::{HostRecord, LayoutPosition, ServerHub, TargetSelector};
+use elab_server_core::hub::{DEFAULT_LAB_NAME, HostRecord, LayoutPosition, ServerHub, TargetSelector};
 use elab_server_core::lesson::{LessonTimer, TeacherPrefs};
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
@@ -471,11 +471,11 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async move {
             let store = Arc::new(ServerStore::new(default_data_dir()));
-            let mut initial_hub = store.load_or_init("BT Lab 1").unwrap_or_else(|_| {
+            let mut initial_hub = store.load_or_init(DEFAULT_LAB_NAME).unwrap_or_else(|_| {
                 // Never fall back to predictable static tokens if disk init fails (OWASP A02).
                 let fallback_admin = elab_server_core::rest::new_show_session_key_b64();
                 let fallback_mcp = elab_server_core::rest::new_show_session_key_b64();
-                ServerHub::new("BT Lab 1", fallback_admin, fallback_mcp)
+                ServerHub::new(DEFAULT_LAB_NAME, fallback_admin, fallback_mcp)
             });
             let news = crate::release_notes::unseen(&initial_hub.notes_seen_version);
             if news.is_empty() {
@@ -484,10 +484,15 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                 handle.update(move |ui, _| ui.show_release_notes_after_update(news));
             }
             let (prefs, lab_name) = (initial_hub.prefs.clone(), initial_hub.lab_name.clone());
+            let pcs = initial_hub.hosts.values().map(|h| host_to_pc_entry(h, None, None)).collect();
             handle.update(move |ui, _| {
-                ui.lab_edit = rune::TextEdit::new(&lab_name);
+                if prefs.lab_named {
+                    ui.lab_edit = rune::TextEdit::new(&lab_name);
+                }
                 ui.lab_name = lab_name;
                 ui.prefs = prefs;
+                ui.set_pcs(pcs);
+                ui.loaded = true;
             });
             let hub = Arc::new(Mutex::new(initial_hub));
             let mut initial_sessions = LiveSessions::default();

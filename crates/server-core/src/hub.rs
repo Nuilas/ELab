@@ -176,6 +176,9 @@ struct BackupPayload {
     client_secrets: BTreeMap<String, String>,
 }
 
+/// Name of a lab that nobody has named yet.
+pub const DEFAULT_LAB_NAME: &str = "BT Lab 1";
+
 pub struct ServerHub {
     pub lab_name: String,
     pub ca_sha256: String,
@@ -241,6 +244,12 @@ impl ServerHub {
             notes_seen_version: env!("CARGO_PKG_VERSION").into(),
             prefs: crate::lesson::TeacherPrefs::default(),
         }
+    }
+
+    /// Versions that did not ask for the name left no mark: a lab with PCs or with another name
+    /// than the default is not asked again.
+    pub fn lab_is_named(&self) -> bool {
+        self.prefs.lab_named || !self.hosts.is_empty() || self.lab_name != DEFAULT_LAB_NAME
     }
 
     /// Adds an alert, keeping the list bounded (`MAX_ALERTS`).
@@ -538,6 +547,18 @@ mod tests {
             );
         }
         assert!(hub.alerts.len() <= 500);
+    }
+
+    #[test]
+    fn only_a_new_lab_is_asked_for_its_name() {
+        let mut hub = ServerHub::new(DEFAULT_LAB_NAME, "adm", "mcp");
+        assert!(!hub.lab_is_named());
+        hub.prefs.lab_named = true;
+        assert!(hub.lab_is_named(), "the default name can be the answer");
+        hub.prefs.lab_named = false;
+        hub.upsert_host(HostRecord::enrolled("PC-01", "PC-01", "01", "aabb"));
+        assert!(hub.lab_is_named());
+        assert!(ServerHub::new("Zemin Kat", "adm", "mcp").lab_is_named());
     }
 
     #[test]

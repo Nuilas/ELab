@@ -90,6 +90,8 @@ pub struct TeacherPrefs {
     pub messages: Vec<String>,
     /// Group name -> PCs.
     pub groups: BTreeMap<String, Vec<String>>,
+    /// The teacher has named the lab; until then the main screen asks for it.
+    pub lab_named: bool,
 }
 
 #[cfg(test)]

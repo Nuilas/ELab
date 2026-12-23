@@ -21,6 +21,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Ctrl+K ile komut, bilgisayar ve kayıtlı öğe aranıyor; F1 bütün kısayolları gösteriyor.
 - Sınıfı normale döndür komutu yayını, süreyi, kilidi, internet engelini ve sessizi birlikte kaldırıyor.
 - Kullanılmayan bilgisayarın kaydı ana ekrandan silinebiliyor.
+- ELab ilk açıldığında laboratuvarın adı soruluyor; ad kaydedilince kayıt kodu görünüyor.
 - Laboratuvarın adı Ayarlar'dan değiştirilebiliyor.
 - Kilit ekranı ve öğretmen mesajı yenilendi: büyük yazı, okunaklı kart ve bağlantı için ayrı düğme.
 
