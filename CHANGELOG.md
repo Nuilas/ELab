@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.1.1-beta.10] - 2026-12-23
+
 ### Düzeltildi
 
 - Ana ekrandaki eksi ve artı düğmeleri her basışta kartların boyutunu değiştiriyor; "Sığdır" çıkınca yerleri kaymıyor.
