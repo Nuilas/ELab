@@ -5,6 +5,11 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Ana ekranda fare tekerleği kartları büyütüp küçültüyor; Shift ile tekerlek sayfayı kaydırıyor.
+- Kartlar geniş pencerede eskisinin iki katından fazla büyütülebiliyor.
+
 ## [0.1.1-beta.10] - 2026-12-23
 
 ### Düzeltildi

@@ -327,7 +327,7 @@ fn shortcuts(theme: &AppTheme) -> El {
         list = list.child(line(keys, what));
     }
     list.child(el().h(8.0))
-        .child(caption("Fareyle: tıklamak yalnız o bilgisayarı seçer. Ctrl ile tıklamak ekler, Shift ile tıklamak aradakileri de alır, boş alandan sürüklemek çerçeveyle seçer. Çift tıklamak uzaktan kontrolü açar.", k))
+        .child(caption("Fareyle: tıklamak yalnız o bilgisayarı seçer. Ctrl ile tıklamak ekler, Shift ile tıklamak aradakileri de alır, boş alandan sürüklemek çerçeveyle seçer. Çift tıklamak uzaktan kontrolü açar. Tekerlek kartları büyütüp küçültür, Shift ile tekerlek sayfayı kaydırır.", k))
 }
 
 pub(crate) fn tool_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<El>) {

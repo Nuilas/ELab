@@ -308,22 +308,22 @@ fn chip(s: &AppState, kind: FilterKind, label: &str, count: usize, theme: &AppTh
 
 /// Makes the cards one step smaller or larger; without a step left it stays in its place, dimmed.
 fn size_btn(key: &'static str, ic: &'static rune::Icon, label: &str, to: Option<usize>, theme: &AppTheme) -> El {
-    match to {
+    let b = match to {
         Some(columns) => icon_btn(key, ic, label, false, theme, move |st| st.set_columns(columns)),
         None => row()
             .key(key)
             .role("button")
             .label(label.to_owned())
-            .help(label.to_owned())
             .disabled(true)
             .size(28.0, 28.0)
             .center()
             .layer_opacity(0.4)
             .child(icon(ic, 15.0).color(theme.kit.c.text_muted)),
-    }
+    };
+    b.help(format!("{label} (fare tekerleği)"))
 }
 
-pub(crate) fn filter_row(s: &AppState, columns: usize, area: Area, theme: &AppTheme) -> El {
+pub(crate) fn filter_row(s: &AppState, card_w: f32, area: Area, theme: &AppTheme) -> El {
     let (k, c) = (&theme.kit, &theme.kit.c);
     let count = |f: &dyn Fn(&crate::model::PcEntry) -> bool| s.pcs.iter().filter(|p| f(p)).count();
     let on = count(&|p| p.is_on());
@@ -392,8 +392,8 @@ pub(crate) fn filter_row(s: &AppState, columns: usize, area: Area, theme: &AppTh
                 right = right.child(text_btn("card-fit", "Sığdır", Tone::Normal, theme, |st| st.set_columns(0)));
             }
             right = right
-                .child(size_btn("card-smaller", &icons::MINUS, "Kartları küçült", smaller_step(columns, area), theme))
-                .child(size_btn("card-larger", &icons::ADD, "Kartları büyüt", larger_step(columns, area), theme))
+                .child(size_btn("card-smaller", &icons::MINUS, "Kartları küçült", smaller_step(card_w, area), theme))
+                .child(size_btn("card-larger", &icons::ADD, "Kartları büyüt", larger_step(card_w, area), theme))
                 .child(theme.v_divider(18.0, 5.0));
         }
         MonitorLayout::Room => {

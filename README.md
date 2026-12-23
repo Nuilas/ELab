@@ -37,6 +37,7 @@ Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince
 | İş | Nasıl |
 |---|---|
 | Seçme | Karta tıkla; köşedeki kutu, `Ctrl` ya da `Shift` ile çoğalt; `Esc` kaldırır. Seçilenler **Gruplar**'dan kaydedilir |
+| Kart boyutu | Fare tekerleği yukarı büyütür, aşağı küçültür (ya da **−** / **+**); **Sığdır** hepsini ekrana sığdırır. Sığmayan kartlar `Shift` + tekerlekle kaydırılır |
 | Kilitleme | **Kilitle**; yanındaki okla kilit ekranına özel yazı |
 | Sayfa ya da program açma | **Aç**; sık kullanılanlar listeye kaydedilir. Aynı menüden açık programlar kapatılır |
 | Süre | **Süre**; öğrenci ekranında geri sayım |

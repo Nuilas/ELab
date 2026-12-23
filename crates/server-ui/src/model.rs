@@ -323,6 +323,12 @@ pub struct AppState {
     pub uninstall_code: Option<(String, String, std::time::Instant)>,
     pub pending_power_confirm: Option<PendingPowerConfirm>,
     pub marquee: Option<MarqueeDrag>,
+    /// Wheel movement over the cards that is not a whole notch yet.
+    pub wheel_rest: f32,
+    /// Where the mouse was when it last turned the wheel over the cards, and the PC it meant.
+    pub wheel_over: Option<([f32; 2], Option<String>)>,
+    /// How far the cards are scrolled, and the farthest they can be.
+    pub cards_scroll: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
     pub source_picker: Option<SourcePicker>,
     pub release_notes: Option<crate::release_notes::ReleaseNotes>,
     pub filter: FilterKind,
@@ -405,6 +411,9 @@ impl AppState {
             uninstall_code: None,
             pending_power_confirm: None,
             marquee: None,
+            wheel_rest: 0.0,
+            wheel_over: None,
+            cards_scroll: Default::default(),
             source_picker: None,
             release_notes: None,
             filter: FilterKind::Online,

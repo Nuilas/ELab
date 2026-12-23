@@ -78,14 +78,16 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         h: win.1 - bars - shell::now_strip_height(s, win.0 - if with_panel { details::PANEL_W } else { 0.0 }) - PAGE_PAD,
     };
     let shown = s.filtered_indices();
-    let columns = monitor::columns(s, shown.len(), area);
+    let card_w = monitor::card_width(s, shown.len(), area);
 
-    let page = col()
+    let cards_scroll = s.cards_scroll.clone();
+    let mut page = col()
         .key("page-Monitor")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |at| cards_scroll.set([at.offset[1], at.max[1]]))
         .on_drag(monitor::handle_marquee_drag)
         .on_background_press(|st: &mut AppState| {
             if !st.room_edit {
@@ -97,8 +99,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .w_full()
                 .px(PAGE_PAD)
                 .pb(PAGE_PAD)
-                .child(monitor::page(s, &shown, columns, area, &theme)),
+                .child(monitor::page(s, &shown, card_w, area, &theme)),
         );
+    if s.view() == model::MonitorLayout::Screens && !shown.is_empty() {
+        page = page.on_wheel(move |st: &mut AppState, ev, tx| monitor::handle_wheel(st, ev, tx, area));
+    }
     let main = col()
         .grow(1.0)
         .min_w(0.0)
@@ -119,7 +124,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(theme.h_divider("div-title-bar"))
         .child(shell::command_bar(s, &theme))
         .child(theme.h_divider("div-ribbon"))
-        .child(shell::filter_row(s, columns, area, &theme))
+        .child(shell::filter_row(s, card_w, area, &theme))
         .child(body);
 
     // The two big windows shrink with a low main window instead of running out of it.
@@ -544,6 +549,77 @@ mod tests {
         assert!(columns[0] > 1 && columns.is_sorted_by(|a, b| a < b), "{columns:?}");
         click(&mut rt, "card-fit");
         assert_eq!(rt.state.prefs.columns, 0);
+    }
+
+    #[test]
+    fn wheel_over_the_cards_changes_their_size() {
+        let mut rt = headless_rt();
+        rt.state.pcs.truncate(2);
+        rt.invalidate();
+        let settle = |rt: &mut Runtime<AppState>| {
+            rt.frame(0.0);
+            rt.frame(1.0);
+        };
+        settle(&mut rt);
+        let on_card = rt.find("pc-PC-01").unwrap();
+        let beside = (450.0, 720.0);
+        let panel = rt.find("details-panel").unwrap();
+        let mut notch = |at: (f32, f32), dy: f32| {
+            rt.wheel(at.0, at.1, dy);
+            settle(&mut rt);
+            rt.state.prefs.columns
+        };
+        assert_eq!(notch(panel, -40.0), 0, "only over the cards");
+        let smaller = notch(on_card, -40.0);
+        assert!(smaller > 1, "{smaller}");
+        assert!(notch(beside, -40.0) > smaller, "the free space beside the cards counts too");
+        assert_eq!(notch(beside, 40.0), smaller);
+        assert_eq!(notch(beside, 15.0), smaller, "a part of a notch is not a step yet");
+        assert!(notch(beside, 25.0) < smaller, "its rest is");
+        for _ in 0..12 {
+            notch(beside, 40.0);
+        }
+        assert_eq!(notch(beside, 40.0), 1, "stops at the largest");
+        rt.state.set_view(crate::model::MonitorLayout::List);
+        rt.invalidate();
+        settle(&mut rt);
+        rt.wheel(beside.0, beside.1, -40.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.prefs.columns, 1, "the list scrolls");
+    }
+
+    /// The mouse stays, the cards move away under it: the one it pointed at is still followed.
+    #[test]
+    fn slow_wheel_keeps_the_card_it_started_on_in_view() {
+        let mut rt = headless_rt();
+        rt.frame(1.0);
+        let (x, y) = rt.find("pc-PC-10").unwrap();
+        for dy in [40.0, 40.0, 40.0, 40.0, -40.0, -40.0] {
+            rt.wheel(x, y, dy);
+            rt.frame(0.0);
+            rt.frame(1.0);
+            assert_eq!(rt.state.wheel_over.as_ref().and_then(|(_, id)| id.as_deref()), Some("PC-10"));
+            let (_, now) = rt.find("pc-PC-10").unwrap();
+            assert!((150.0..760.0).contains(&now), "{now}");
+        }
+    }
+
+    #[test]
+    fn shift_and_wheel_scroll_cards_that_do_not_fit() {
+        let mut rt = headless_rt();
+        rt.state.set_columns(2);
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(rt.state.cards_scroll.get()[1] > 100.0, "14 large cards are more than a page");
+        let (x, y) = rt.find("page-Monitor").unwrap();
+        for (dx, down) in [(-40.0, true), (40.0, false)] {
+            rt.wheel_event(rune::WheelEvent::new(dx, 0.0).at(x, y));
+            rt.frame(0.0);
+            rt.frame(1.0);
+            assert_eq!(rt.state.cards_scroll.get()[0] > 0.0, down);
+        }
+        assert_eq!(rt.state.prefs.columns, 2, "the size stays");
     }
 
     #[test]

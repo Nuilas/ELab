@@ -356,7 +356,7 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 **Ana ekran:**
 - **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Süre · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
 - **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
-- **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
+- **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Fare tekerleği kartları büyütüp küçültür (en çok 960 piksel, öğrenciden gelen görüntünün genişliği); `Shift` ile tekerlek kaydırır. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
 - **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
 - **Liste:** çok PC'li odalar ve teknik bakış için.
 - **Sağ panel:** seçim yokken sınıf (kayıtlı sayfa ve programlar, rastgele seçme, normale dönme, son işlemler); tek PC'de ekranı, işlemleri ve bilgileri; çoklu seçimde ortak işlemler ve grup olarak kaydetme.

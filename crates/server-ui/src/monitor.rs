@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use rune::{Color, Drag, El, Mods, Phase, Spring, Tx, col, el, icon, oklch, row, text};
+use rune::{Color, Drag, El, Mods, Phase, Spring, Tx, WheelEvent, col, el, icon, oklch, row, text};
 use rune_kit_core::{Badge, BadgeVariant, Button, ButtonVariant};
 
+use crate::PAGE_PAD;
 use crate::class::{ROOM_COLUMNS, ROOM_MAX, RoomDrag};
 use crate::icons;
 use crate::model::{AppState, FilterKind, FreezeStatus, MarqueeDrag, MonitorLayout, PcEntry, PcStatus};
@@ -16,13 +17,18 @@ use crate::views::update_status_badge;
 
 pub(crate) const GAP: f32 = 12.0;
 const CARD_MIN_W: f32 = 168.0;
-const CARD_MAX_W: f32 = 420.0;
+/// As large as the cards get on their own.
+const CARD_FIT_W: f32 = 420.0;
+/// As large as the teacher can make them: the student PC sends its screen 960 pixels wide.
+const CARD_MAX_W: f32 = 960.0;
 /// Width when the cards cannot all be shown at once anyway.
 const CARD_ROLL_W: f32 = 200.0;
 const CARD_BODY_H: f32 = 48.0;
 const MAX_COLUMNS: usize = 12;
 /// A step in card size that is smaller than this cannot be seen.
 const VISIBLE_STEP: f32 = 0.92;
+/// One notch of a mouse wheel, in points.
+const WHEEL_NOTCH: f32 = 40.0;
 
 const ROOM_GAP: f32 = 14.0;
 const ROOM_BODY_H: f32 = 30.0;
@@ -35,9 +41,19 @@ pub(crate) struct Area {
     pub h: f32,
 }
 
-fn card_width(area_w: f32, columns: usize) -> f32 {
+fn width_side_by_side(area_w: f32, columns: usize, most: f32) -> f32 {
     let n = columns.max(1) as f32;
-    ((area_w - GAP * (n - 1.0)) / n).floor().clamp(96.0, CARD_MAX_W)
+    ((area_w - GAP * (n - 1.0)) / n).floor().clamp(96.0, most)
+}
+
+fn fit_width(area: Area, columns: usize) -> f32 {
+    width_side_by_side(area.w, columns, CARD_FIT_W)
+}
+
+/// A size the teacher chose; one card is never higher than the space there is.
+fn chosen_width(area: Area, columns: usize) -> f32 {
+    let whole = ((area.h - CARD_BODY_H) * 16.0 / 9.0).floor();
+    width_side_by_side(area.w, columns, whole.clamp(CARD_FIT_W, CARD_MAX_W))
 }
 
 fn card_height(card_w: f32) -> f32 {
@@ -50,29 +66,86 @@ fn auto_columns(cards: usize, area: Area) -> usize {
     (1..=most)
         .find(|&n| {
             let rows = cards.div_ceil(n) as f32;
-            rows * (card_height(card_width(area.w, n)) + GAP) - GAP <= area.h
+            rows * (card_height(fit_width(area, n)) + GAP) - GAP <= area.h
         })
         .unwrap_or_else(|| (((area.w + GAP) / (CARD_ROLL_W + GAP)) as usize).clamp(1, most))
 }
 
-pub(crate) fn columns(s: &AppState, cards: usize, area: Area) -> usize {
+pub(crate) fn card_width(s: &AppState, cards: usize, area: Area) -> f32 {
     match s.prefs.columns {
-        0 => auto_columns(cards, area),
-        n => n.min(MAX_COLUMNS),
+        0 => fit_width(area, auto_columns(cards, area)),
+        n => chosen_width(area, n.min(MAX_COLUMNS)),
     }
 }
 
-/// Columns for the next smaller cards. Few PCs in a wide window have the same largest card with
-/// one, two or three columns, so one column more is not always a smaller card.
-pub(crate) fn smaller_step(columns: usize, area: Area) -> Option<usize> {
-    let now = card_width(area.w, columns);
-    (columns + 1..=MAX_COLUMNS).find(|&n| card_width(area.w, n) <= now * VISIBLE_STEP)
+/// Columns for the next smaller cards. In a wide window one, two or three columns can have the
+/// same largest card, so one column more is not always a smaller card.
+pub(crate) fn smaller_step(now: f32, area: Area) -> Option<usize> {
+    (1..=MAX_COLUMNS).find(|&n| chosen_width(area, n) <= now * VISIBLE_STEP)
 }
 
 /// Columns for the next larger cards.
-pub(crate) fn larger_step(columns: usize, area: Area) -> Option<usize> {
-    let now = card_width(area.w, columns);
-    (1..columns).rev().find(|&n| card_width(area.w, n) * VISIBLE_STEP >= now)
+pub(crate) fn larger_step(now: f32, area: Area) -> Option<usize> {
+    (1..=MAX_COLUMNS).rev().find(|&n| chosen_width(area, n) * VISIBLE_STEP >= now)
+}
+
+/// Which of the cards is at this point of the scrolled page. A gap belongs to the card before it.
+fn card_at(cards: usize, card_w: f32, area: Area, x: f32, y: f32) -> Option<usize> {
+    let (across, down) = (card_w + GAP, card_height(card_w) + GAP);
+    let in_row = (((area.w + GAP) / across) as usize).max(1);
+    let (column, row) = ((x / across) as usize, (y / down) as usize);
+    let i = row * in_row + column;
+    (x >= 0.0 && y >= 0.0 && column < in_row && i < cards).then_some(i)
+}
+
+/// The wheel changes the size of the cards: up larger, down smaller. The card under the mouse
+/// stays in view. Shift, which turns the wheel sideways, scrolls instead.
+pub(crate) fn handle_wheel(s: &mut AppState, ev: WheelEvent, tx: &mut Tx, area: Area) -> bool {
+    if s.covered() {
+        return false;
+    }
+    if ev.dx.abs() > ev.dy.abs() {
+        let [at, end] = s.cards_scroll.get();
+        let to = (at - 2.0 * ev.dx).clamp(0.0, end.max(0.0));
+        // Two notches can come before the next frame reports where the page is.
+        s.cards_scroll.set([to, end]);
+        s.wheel_over = None;
+        tx.scroll_to_y("page-Monitor", to);
+        return true;
+    }
+    if s.marquee.is_some() {
+        return true;
+    }
+    // The cards move under a mouse that stays where it is: it still means the one it pointed at.
+    if s.wheel_over.as_ref().is_none_or(|(p, _)| (p[0] - ev.x).hypot(p[1] - ev.y) > 4.0) {
+        let shown = s.filtered_indices();
+        let card_w = card_width(s, shown.len(), area);
+        let id = card_at(shown.len(), card_w, area, ev.x - PAGE_PAD, ev.y + s.cards_scroll.get()[0])
+            .map(|i| s.pcs[shown[i]].id.clone());
+        s.wheel_over = Some(([ev.x, ev.y], id));
+    }
+    if s.wheel_rest * ev.dy < 0.0 {
+        s.wheel_rest = 0.0;
+    }
+    s.wheel_rest += ev.dy;
+    let before = s.prefs.columns;
+    while s.wheel_rest.abs() > WHEEL_NOTCH - 0.5 {
+        let now = card_width(s, s.filtered_indices().len(), area);
+        let step = if s.wheel_rest > 0.0 { larger_step(now, area) } else { smaller_step(now, area) };
+        let Some(columns) = step else {
+            s.wheel_rest = 0.0;
+            break;
+        };
+        s.wheel_rest -= WHEEL_NOTCH.copysign(s.wheel_rest);
+        s.prefs.columns = columns;
+    }
+    if s.prefs.columns != before {
+        s.save_prefs();
+    }
+    if let Some((_, Some(id))) = &s.wheel_over {
+        tx.scroll_into_view(format!("pc-{id}"));
+    }
+    true
 }
 
 impl AppState {
@@ -344,9 +417,8 @@ fn pc_card(s: &AppState, pc: &PcEntry, w: f32, theme: &AppTheme) -> El {
     selectable(card, &pc.id)
 }
 
-fn screens_view(s: &AppState, shown: &[usize], columns: usize, area: Area, theme: &AppTheme) -> El {
-    let w = card_width(area.w, columns);
-    row().w_full().gap(GAP).flex_wrap().children(shown.iter().map(|&i| pc_card(s, &s.pcs[i], w, theme)))
+fn screens_view(s: &AppState, shown: &[usize], card_w: f32, theme: &AppTheme) -> El {
+    row().w_full().gap(GAP).flex_wrap().children(shown.iter().map(|&i| pc_card(s, &s.pcs[i], card_w, theme)))
 }
 
 // ---- Room --------------------------------------------------------------------------------------
@@ -648,13 +720,13 @@ fn nothing_shown(s: &AppState, theme: &AppTheme) -> El {
 }
 
 /// The page for the chosen view.
-pub(crate) fn page(s: &AppState, shown: &[usize], columns: usize, area: Area, theme: &AppTheme) -> El {
+pub(crate) fn page(s: &AppState, shown: &[usize], card_w: f32, area: Area, theme: &AppTheme) -> El {
     let room = s.view() == MonitorLayout::Room;
     if s.pcs.is_empty() || (shown.is_empty() && !room) {
         return nothing_shown(s, theme);
     }
     match s.view() {
-        MonitorLayout::Screens => screens_view(s, shown, columns, area, theme),
+        MonitorLayout::Screens => screens_view(s, shown, card_w, theme),
         MonitorLayout::Room => room_view(s, shown, area, theme),
         MonitorLayout::List => list_view(s, shown, theme),
     }
@@ -688,35 +760,46 @@ mod tests {
     fn cards_are_as_large_as_they_can_be_without_scrolling() {
         let area = Area { w: 950.0, h: 560.0 };
         let n = auto_columns(14, area);
-        let w = card_width(area.w, n);
+        let w = fit_width(area, n);
         assert!(14_usize.div_ceil(n) as f32 * (card_height(w) + GAP) - GAP <= area.h);
         if n > 1 {
-            let wider = card_width(area.w, n - 1);
+            let wider = fit_width(area, n - 1);
             assert!(14_usize.div_ceil(n - 1) as f32 * (card_height(wider) + GAP) - GAP > area.h);
         }
         assert_eq!(auto_columns(1, area), 1);
         let crowd = auto_columns(60, area);
-        assert!(card_width(area.w, crowd) >= CARD_ROLL_W, "too many to fit: a readable size, and scrolling");
+        assert!(fit_width(area, crowd) >= CARD_ROLL_W, "too many to fit: a readable size, and scrolling");
         assert!(auto_columns(5, Area { w: 80.0, h: 40.0 }) >= 1);
+    }
+
+    #[test]
+    fn a_point_finds_its_card() {
+        let area = Area { w: 950.0, h: 560.0 };
+        let at = |x, y| card_at(8, 300.0, area, x, y); // 3 in a row, 300 × 217
+        assert_eq!((at(5.0, 5.0), at(320.0, 5.0), at(5.0, 235.0)), (Some(0), Some(1), Some(3)));
+        assert_eq!((at(940.0, 5.0), at(700.0, 470.0), at(5.0, 900.0), at(-3.0, 5.0)), (None, None, None, None));
     }
 
     #[test]
     fn every_size_step_can_be_seen() {
         for w in [560.0, 950.0, 1230.0, 1580.0, 2200.0, 3500.0] {
             let area = Area { w, h: 700.0 };
-            assert!(smaller_step(auto_columns(2, area), area).is_some(), "{w}: two PCs can be made smaller");
-            for n in 1..=MAX_COLUMNS {
-                let now = card_width(w, n);
-                if let Some(to) = smaller_step(n, area) {
-                    assert!(to > n && card_width(w, to) < now * 0.95, "{w}: {n} -> {to}");
-                    assert!(larger_step(to, area).is_some(), "{w}: the way back from {to}");
+            let on_its_own = fit_width(area, auto_columns(2, area));
+            assert!(smaller_step(on_its_own, area).is_some(), "{w}: two PCs can be made smaller");
+            assert!(larger_step(on_its_own, area).is_some(), "{w}: two PCs can be made larger");
+            for now in (1..=MAX_COLUMNS).map(|n| chosen_width(area, n)).chain([on_its_own]) {
+                if let Some(to) = smaller_step(now, area) {
+                    let next = chosen_width(area, to);
+                    assert!(next < now * 0.95, "{w}: {now} -> {next}");
+                    assert!(larger_step(next, area).is_some(), "{w}: the way back from {next}");
                 }
-                if let Some(to) = larger_step(n, area) {
-                    assert!(to < n && card_width(w, to) * 0.95 > now, "{w}: {n} -> {to}");
+                if let Some(to) = larger_step(now, area) {
+                    assert!(chosen_width(area, to) * 0.95 > now, "{w}: {now} -> {to}");
                 }
             }
-            assert_eq!(larger_step(1, area), None);
-            assert_eq!(smaller_step(MAX_COLUMNS, area), None);
+            assert_eq!(larger_step(chosen_width(area, 1), area), None);
+            assert_eq!(smaller_step(chosen_width(area, MAX_COLUMNS), area), None);
+            assert!(card_height(chosen_width(area, 1)) <= area.h, "{w}: the largest card is seen whole");
         }
     }
 }
