@@ -169,20 +169,26 @@ struct PersistedConfig {
     emergency_hash: String,
     unlock_on_disconnect: bool,
     mcp_screenshot_enabled: bool,
+    broadcast_fps: u32,
+    broadcast_mode: crate::broadcast::BroadcastMode,
     sites_version: u64,
     blocked_sites: Vec<String>,
+    notes_seen_version: String,
 }
 
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
-            lab_name: "BT Lab 1".into(),
+            lab_name: crate::hub::DEFAULT_LAB_NAME.into(),
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
             unlock_on_disconnect: true,
             mcp_screenshot_enabled: false,
+            broadcast_fps: 30,
+            broadcast_mode: crate::broadcast::BroadcastMode::Auto,
             sites_version: 0,
             blocked_sites: Vec::new(),
+            notes_seen_version: String::new(),
         }
     }
 }
@@ -211,6 +217,8 @@ fn rotate_audit_if_needed(path: &Path) -> std::io::Result<()> {
     }
     fs::rename(path, &p1)
 }
+
+const PREFS_FILE: &str = "ui.json";
 
 pub struct ServerStore {
     pub dir: PathBuf,
@@ -272,8 +280,11 @@ impl ServerStore {
             hub.emergency_hash = cfg.emergency_hash;
             hub.unlock_on_disconnect = cfg.unlock_on_disconnect;
             hub.mcp_screenshot_enabled = cfg.mcp_screenshot_enabled;
+            hub.broadcast_fps = crate::broadcast::normalize_broadcast_fps(cfg.broadcast_fps);
+            hub.broadcast_mode = cfg.broadcast_mode;
             hub.sites_version = cfg.sites_version;
             hub.blocked_sites = cfg.blocked_sites;
+            hub.notes_seen_version = cfg.notes_seen_version;
         }
 
         let clients_path = self.dir.join("clients.json");
@@ -302,8 +313,18 @@ impl ServerStore {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("layout.json bozuk: {e}")))?;
         }
 
+        hub.prefs = fs::read(self.dir.join(PREFS_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        hub.prefs.lab_named = hub.lab_is_named();
+
         self.save_state(&hub)?;
         Ok(hub)
+    }
+
+    pub fn save_prefs(&self, prefs: &crate::lesson::TeacherPrefs) -> std::io::Result<()> {
+        write_atomic(&self.dir.join(PREFS_FILE), &encode_json(prefs)?)
     }
 
     pub fn save_state(&self, hub: &ServerHub) -> std::io::Result<()> {
@@ -313,8 +334,11 @@ impl ServerStore {
             emergency_hash: hub.emergency_hash.clone(),
             unlock_on_disconnect: hub.unlock_on_disconnect,
             mcp_screenshot_enabled: hub.mcp_screenshot_enabled,
+            broadcast_fps: crate::broadcast::normalize_broadcast_fps(hub.broadcast_fps),
+            broadcast_mode: hub.broadcast_mode,
             sites_version: hub.sites_version,
             blocked_sites: hub.blocked_sites.clone(),
+            notes_seen_version: hub.notes_seen_version.clone(),
         };
         write_atomic(&self.dir.join("config.json"), &encode_json(&cfg)?)?;
         write_atomic(&self.dir.join("clients.json"), &encode_json(&hub.hosts)?)?;
@@ -336,7 +360,8 @@ impl ServerStore {
     pub fn append_audit(&self, entry: &AuditEntry) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join("audit.log");
-        rotate_audit_if_needed(&path)?;
+        // Best effort: a log held open by another program must not cost the entry (OWASP A09).
+        let _ = rotate_audit_if_needed(&path);
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         let line = serde_json::to_string(entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -367,6 +392,13 @@ impl ServerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_count_as_seen_only_on_a_new_installation() {
+        let old_config: PersistedConfig = serde_json::from_str(r#"{"lab_name":"Lab"}"#).unwrap();
+        assert_eq!(old_config.notes_seen_version, "");
+        assert_eq!(ServerHub::new("Lab", "adm", "mcp").notes_seen_version, env!("CARGO_PKG_VERSION"));
+    }
 
     #[test]
     fn atomic_write_and_audit_append_persist_cleanly() {

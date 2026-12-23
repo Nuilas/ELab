@@ -455,8 +455,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Computes the SHA-256 hex digest of the first X.509 certificate in a PEM block.
 pub fn pem_cert_sha256_hex(cert_pem: &str) -> Result<String, PkiError> {
-    let mut rd = std::io::BufReader::new(cert_pem.as_bytes());
-    let first = rustls_pemfile::certs(&mut rd)
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let first = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .next()
         .ok_or_else(|| PkiError::Cert("PEM contains no certificates".into()))?
         .map_err(|e| PkiError::Cert(e.to_string()))?;

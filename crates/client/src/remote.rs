@@ -72,6 +72,216 @@ pub fn scale_cursor_to_remote(
     Some(RemoteCursor { x: sx, y: sy })
 }
 
+/// Changed tiles per tick that still count as "calm" (typing, a blinking caret, a clock) and are
+/// cheap enough to send lossless; anything bigger is motion and goes through H.264.
+pub const REMOTE_CALM_TILES: usize = 8;
+/// Calm ticks (~0.5 s) after which the picture is repeated lossless (plan.md §13 "Netleştirme").
+const REMOTE_CALM_TICKS: u32 = 15;
+/// Idle ticks (~5 s) after which an empty frame keeps the teacher's 10 s stall warning away.
+const REMOTE_HEARTBEAT_TICKS: u32 = 150;
+
+/// How to send the current capture of a remote view/control session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteStep {
+    /// Moving picture, or an H.264 frame that sharpens the previous one.
+    Video,
+    /// Lossless tiles: all of them (`full`, right after video) or those changed since the last step.
+    Tiles { full: bool },
+    /// Calm picture that cannot be sent as tiles.
+    Idle,
+}
+
+/// Switches a remote session from H.264 to lossless tiles once the picture is calm. H.264 halves
+/// the colour resolution and a lone keyframe is blurred, so text would otherwise stay unreadable.
+#[derive(Debug, Default)]
+pub struct StillTracker {
+    calm_ticks: u32,
+    idle_ticks: u32,
+    sharp: bool,
+}
+
+impl StillTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `changed_tiles` counts tiles that differ from the previous capture (`usize::MAX` = new
+    /// picture); `tiles_possible` is false for odd screen sizes, which H.264 has to crop.
+    pub fn next(&mut self, changed_tiles: usize, tiles_possible: bool) -> RemoteStep {
+        if changed_tiles > REMOTE_CALM_TILES {
+            self.reset();
+            return RemoteStep::Video;
+        }
+        self.calm_ticks = self.calm_ticks.saturating_add(1);
+        if self.calm_ticks < REMOTE_CALM_TICKS && !self.sharp {
+            RemoteStep::Video
+        } else if tiles_possible {
+            // The teacher side may have dropped its tile picture while H.264 was running.
+            let full = !std::mem::replace(&mut self.sharp, true);
+            RemoteStep::Tiles { full }
+        } else {
+            RemoteStep::Idle
+        }
+    }
+
+    /// Call once per tile step; returns `true` when an empty heartbeat frame is due.
+    pub fn heartbeat_due(&mut self, sent_something: bool) -> bool {
+        self.idle_ticks = if sent_something { 0 } else { self.idle_ticks + 1 };
+        let due = self.idle_ticks >= REMOTE_HEARTBEAT_TICKS;
+        if due {
+            self.idle_ticks = 0;
+        }
+        due
+    }
+}
+
+/// Counts 64×64 tiles that differ between two equally sized BGRA pictures, stopping at `limit`.
+pub fn count_changed_tiles(prev: &[u8], cur: &[u8], w: u16, h: u16, limit: usize) -> usize {
+    let (w, h) = (usize::from(w), usize::from(h));
+    if prev.len() != cur.len() || cur.len() != w * h * 4 {
+        return usize::MAX;
+    }
+    if prev == cur {
+        return 0;
+    }
+    let edge = usize::from(REMOTE_TILE);
+    let mut changed = 0;
+    for y in (0..h).step_by(edge) {
+        for x in (0..w).step_by(edge) {
+            let row = edge.min(w - x) * 4;
+            let differs = (y..h.min(y + edge)).any(|r| {
+                let off = (r * w + x) * 4;
+                prev[off..off + row] != cur[off..off + row]
+            });
+            if differs {
+                changed += 1;
+                if changed >= limit {
+                    return changed;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// A picture stamp that no other picture of this process has.
+pub fn next_picture_stamp() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The picture last sent to the teacher. Equal non-zero stamps mean equal pictures, which saves
+/// comparing and copying 8 MB per tick on a still screen; `0`: the source cannot tell.
+#[derive(Default)]
+pub struct PreviousPicture {
+    bgra: Vec<u8>,
+    stamp: u64,
+}
+
+impl PreviousPicture {
+    pub fn clear(&mut self) {
+        self.bgra.clear();
+        self.stamp = 0;
+    }
+
+    /// `false` also when there is no previous picture.
+    pub fn same_size(&self, bgra: &[u8]) -> bool {
+        self.bgra.len() == bgra.len()
+    }
+
+    fn is(&self, bgra: &[u8], stamp: u64) -> bool {
+        stamp != 0 && stamp == self.stamp && self.same_size(bgra)
+    }
+
+    /// [`count_changed_tiles`] from the previous picture to `bgra`.
+    pub fn changed_tiles(&mut self, bgra: &[u8], stamp: u64, w: u16, h: u16, limit: usize) -> usize {
+        if self.is(bgra, stamp) {
+            return 0;
+        }
+        let changed = count_changed_tiles(&self.bgra, bgra, w, h, limit);
+        if changed == 0 {
+            self.stamp = stamp;
+        }
+        changed
+    }
+
+    pub fn remember(&mut self, bgra: &[u8], stamp: u64) {
+        if !self.is(bgra, stamp) {
+            self.bgra.clear();
+            self.bgra.extend_from_slice(bgra);
+            self.stamp = stamp;
+        }
+    }
+}
+
+/// Source pixels and weights (sum 256) covering each destination pixel of one axis.
+fn area_weights(src: usize, dst: usize) -> Vec<(usize, Vec<u32>)> {
+    (0..dst)
+        .map(|d| {
+            // In units of 1/dst source pixels every destination pixel covers exactly `src` units.
+            let (start, end) = (d * src, (d + 1) * src);
+            let first = start / dst;
+            let last = (end - 1) / dst;
+            let mut acc = 0usize;
+            let mut used = 0u32;
+            let weights = (first..=last)
+                .map(|s| {
+                    acc += end.min((s + 1) * dst) - start.max(s * dst);
+                    let upto = (acc * 256 / src) as u32;
+                    let weight = upto - used;
+                    used = upto;
+                    weight
+                })
+                .collect();
+            (first, weights)
+        })
+        .collect()
+}
+
+/// Shrinks top-down BGRA by averaging the covered area. Skipping pixels instead (nearest
+/// neighbour) drops strokes of small letters.
+pub fn downscale_bgra_area(
+    src: &[u8],
+    pitch: usize,
+    (sw, sh): (usize, usize),
+    (dw, dh): (usize, usize),
+    out: &mut Vec<u8>,
+) -> bool {
+    if dw == 0 || dh == 0 || dw > sw || dh > sh || pitch < sw * 4 || src.len() < pitch * sh {
+        return false;
+    }
+    out.resize(dw * dh * 4, 0);
+    let columns = area_weights(sw, dw);
+    let mut sum = vec![0u32; dw * 3];
+    for ((first_row, row_weights), dst_row) in
+        area_weights(sh, dh).iter().zip(out.chunks_exact_mut(dw * 4))
+    {
+        sum.fill(0);
+        for (i, &wy) in row_weights.iter().enumerate() {
+            let row = &src[(first_row + i) * pitch..][..sw * 4];
+            for ((first_col, col_weights), acc) in columns.iter().zip(sum.as_chunks_mut::<3>().0) {
+                let mut px = [0u32; 3];
+                for (p, &wx) in row[first_col * 4..].as_chunks::<4>().0.iter().zip(col_weights) {
+                    for c in 0..3 {
+                        px[c] += u32::from(p[c]) * wx;
+                    }
+                }
+                for c in 0..3 {
+                    acc[c] += px[c] * wy;
+                }
+            }
+        }
+        for (d, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(sum.as_chunks::<3>().0) {
+            for c in 0..3 {
+                d[c] = ((acc[c] + 32_768) >> 16).min(255) as u8;
+            }
+            d[3] = 255;
+        }
+    }
+    true
+}
+
 /// One wire-ready chunk of changed 64×64 zstd tiles produced by [`RemoteTileEncoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedRemoteChunk {
@@ -90,6 +300,8 @@ pub struct RemoteTileEncoder {
     prev_w: u16,
     prev_h: u16,
     prev_bgra: Vec<u8>,
+    /// Stamp of `prev_bgra`; see [`PreviousPicture`].
+    prev_stamp: u64,
     prev_cursor: Option<RemoteCursor>,
     seq: u64,
     compressor: Option<zstd::bulk::Compressor<'static>>,
@@ -113,16 +325,19 @@ impl RemoteTileEncoder {
         self.prev_w = 0;
         self.prev_h = 0;
         self.prev_bgra.clear();
+        self.prev_stamp = 0;
         self.prev_cursor = None;
     }
 
     /// Diffs `bgra` (`screen_w * screen_h * 4`) against the previous frame and encodes only
     /// changed 64×64 tiles using zstd. Returns zero chunks if neither pixels nor cursor changed.
+    /// `stamp` identifies the picture ([`PreviousPicture`]).
     pub fn encode_frame(
         &mut self,
         screen_w: u16,
         screen_h: u16,
         bgra: &[u8],
+        stamp: u64,
         cursor: Option<RemoteCursor>,
     ) -> Result<Vec<EncodedRemoteChunk>, String> {
         if screen_w == 0 || screen_h == 0 || screen_w > REMOTE_MAX_W || screen_h > REMOTE_MAX_H {
@@ -159,7 +374,8 @@ impl RemoteTileEncoder {
         let mut cur_tiles: Vec<RemoteTile> = Vec::new();
         let mut cur_payload: Vec<u8> = Vec::new();
 
-        let mut y = 0usize;
+        let unchanged = !full && stamp != 0 && stamp == self.prev_stamp;
+        let mut y = if unchanged { h } else { 0 };
         while y < h {
             let th = tile_edge.min(h - y);
             let mut x = 0usize;
@@ -261,17 +477,10 @@ impl RemoteTileEncoder {
             self.prev_bgra.clear();
             self.prev_bgra.extend_from_slice(bgra);
         }
+        self.prev_stamp = stamp;
         self.prev_cursor = cursor;
         Ok(chunks)
     }
-}
-
-/// Outbound frame produced by [`RemoteClientState`] for `net.rs` to route onto control vs bulk.
-#[derive(Clone, Debug)]
-pub struct OutboundRemoteFrame {
-    /// `true` for `FrameKind::RemoteCtl` (control queue), `false` for `FrameKind::RemoteFrame` (bulk).
-    pub control_priority: bool,
-    pub frame: Frame,
 }
 
 #[derive(Clone, Debug)]
@@ -302,22 +511,15 @@ impl RemoteClientState {
         self.active.is_some()
     }
 
-    pub fn is_control_enabled(&self) -> bool {
-        self.active.as_ref().is_some_and(|s| s.control)
-    }
-
-    fn status_frame(session_id: String, ok: bool, message: String) -> OutboundRemoteFrame {
+    fn status_frame(session_id: String, ok: bool, message: String) -> Frame {
         let header_json = serde_json::to_string(&RemoteCtlMsg::Status { session_id, ok, message })
             .unwrap_or_default();
-        OutboundRemoteFrame {
-            control_priority: true,
-            frame: Frame { kind: FrameKind::RemoteCtl, header_json, payload: Vec::new() },
-        }
+        Frame { kind: FrameKind::RemoteCtl, header_json, payload: Vec::new() }
     }
 
     /// Processes a `FrameKind::RemoteCtl` message from the teacher server.
     /// Optionally returns a `RemoteCtlMsg::Status` frame to send back immediately.
-    pub fn handle_ctl(&mut self, msg: RemoteCtlMsg, ui_pipe: &UiPipeHandle) -> Option<OutboundRemoteFrame> {
+    pub fn handle_ctl(&mut self, msg: RemoteCtlMsg, ui_pipe: &UiPipeHandle) -> Option<Frame> {
         if let Err(e) = validate_ctl(&msg) {
             return match msg {
                 RemoteCtlMsg::Start { session_id, .. }
@@ -412,7 +614,7 @@ impl RemoteClientState {
 
     /// Drains helper replies (`RemoteStatus` + `RemoteTiles`) and converts them into validated
     /// wire frames ready for `net.rs` to transmit over the mTLS session.
-    pub fn drain_outbound(&mut self, ui_pipe: &UiPipeHandle) -> Vec<OutboundRemoteFrame> {
+    pub fn drain_outbound(&mut self, ui_pipe: &UiPipeHandle) -> Vec<Frame> {
         let mut out = Vec::new();
         let mut need_keyframe = ui_pipe.take_remote_tiles_dropped();
 
@@ -469,10 +671,7 @@ impl RemoteClientState {
                 continue;
             }
             s.next_seq = next_seq;
-            out.push(OutboundRemoteFrame {
-                control_priority: false,
-                frame: Frame { kind: FrameKind::RemoteFrame, header_json, payload },
-            });
+            out.push(Frame { kind: FrameKind::RemoteFrame, header_json, payload });
         }
 
         if need_keyframe {
@@ -507,7 +706,7 @@ mod tests {
     fn tile_encoder_diffs_and_chunks_1080p_under_header_limit() {
         let mut enc = RemoteTileEncoder::new();
         let mut fb = vec![0x20u8; 1920 * 1080 * 4];
-        let chunks = enc.encode_frame(1920, 1080, &fb, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
+        let chunks = enc.encode_frame(1920, 1080, &fb, 0, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
         // 1920x1080 has 30 * 17 = 510 tiles -> must split into >=3 chunks so every header <= 16 KiB.
         assert!(chunks.len() >= 3, "got {} chunks", chunks.len());
         let mut total_tiles = 0usize;
@@ -536,16 +735,105 @@ mod tests {
         assert_eq!(total_tiles, 30 * 17);
 
         // Identical second frame produces 0 chunks (0 bandwidth on idle screen).
-        let idle = enc.encode_frame(1920, 1080, &fb, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
+        let idle = enc.encode_frame(1920, 1080, &fb, 0, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
         assert!(idle.is_empty());
 
         // Mutating 1 pixel inside tile (128, 64) emits exactly 1 tile.
         let off = (70 * 1920 + 130) * 4;
         fb[off] = 0xFF;
-        let diff = enc.encode_frame(1920, 1080, &fb, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
+        let diff = enc.encode_frame(1920, 1080, &fb, 0, Some(RemoteCursor { x: 10, y: 20 })).unwrap();
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].tiles.len(), 1);
         assert_eq!((diff[0].tiles[0].x, diff[0].tiles[0].y), (128, 64));
+    }
+
+    #[test]
+    fn stamped_picture_is_not_compared_again_but_the_pointer_still_moves() {
+        let mut enc = RemoteTileEncoder::new();
+        let fb = vec![0x20u8; 128 * 64 * 4];
+        let at = |x| Some(RemoteCursor { x, y: 1 });
+        assert_eq!(enc.encode_frame(128, 64, &fb, 7, at(1)).unwrap()[0].tiles.len(), 2);
+        assert!(enc.encode_frame(128, 64, &fb, 7, at(1)).unwrap().is_empty());
+        let moved = enc.encode_frame(128, 64, &fb, 7, at(2)).unwrap();
+        assert_eq!((moved.len(), moved[0].tiles.len(), moved[0].cursor), (1, 0, at(2)));
+        // A forced keyframe sends everything even though the picture is the same one.
+        enc.force_keyframe();
+        assert_eq!(enc.encode_frame(128, 64, &fb, 7, at(2)).unwrap()[0].tiles.len(), 2);
+        // Another picture is compared again.
+        let mut other = fb.clone();
+        other[0] = 1;
+        assert_eq!(enc.encode_frame(128, 64, &other, 8, at(2)).unwrap()[0].tiles.len(), 1);
+    }
+
+    #[test]
+    fn previous_picture_trusts_equal_stamps_only() {
+        let mut prev = PreviousPicture::default();
+        let a = vec![0u8; 128 * 64 * 4];
+        let mut b = a.clone();
+        b[0] = 1;
+        assert_eq!(prev.changed_tiles(&a, 1, 128, 64, 9), usize::MAX);
+        prev.remember(&a, 1);
+        assert_eq!(prev.changed_tiles(&a, 1, 128, 64, 9), 0);
+        assert_eq!(prev.changed_tiles(&b, 2, 128, 64, 9), 1);
+        assert_eq!(prev.changed_tiles(&b, 0, 128, 64, 9), 1);
+        // Presented again with the same content: from now on known by its new stamp.
+        assert_eq!(prev.changed_tiles(&a, 3, 128, 64, 9), 0);
+        assert_eq!(prev.stamp, 3);
+        prev.remember(&b, 0);
+        assert_eq!(prev.changed_tiles(&a, 0, 128, 64, 9), 1, "an unknown stamp never matches");
+        prev.clear();
+        assert_eq!(prev.changed_tiles(&a, 3, 128, 64, 9), usize::MAX);
+    }
+
+    #[test]
+    fn calm_picture_switches_to_lossless_and_motion_back_to_video() {
+        let mut t = StillTracker::default();
+        assert_eq!(t.next(usize::MAX, true), RemoteStep::Video);
+        let steps: Vec<_> = (0..20).map(|_| t.next(0, true)).collect();
+        assert!(steps[..14].iter().all(|s| *s == RemoteStep::Video));
+        assert_eq!(steps[14], RemoteStep::Tiles { full: true });
+        assert!(steps[15..].iter().all(|s| *s == RemoteStep::Tiles { full: false }));
+        // Typing stays lossless, scrolling or video does not.
+        assert_eq!(t.next(REMOTE_CALM_TILES, true), RemoteStep::Tiles { full: false });
+        assert_eq!(t.next(REMOTE_CALM_TILES + 1, true), RemoteStep::Video);
+        assert_eq!(t.next(0, true), RemoteStep::Video);
+
+        assert!((0..149).all(|_| !t.heartbeat_due(false)));
+        assert!(t.heartbeat_due(false));
+        assert!(!t.heartbeat_due(false));
+    }
+
+    #[test]
+    fn changed_tiles_are_counted_up_to_the_limit() {
+        let a = vec![0u8; 130 * 70 * 4];
+        let mut b = a.clone();
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 9), 0);
+        b[0] = 1;
+        let last = b.len() - 1;
+        b[last] = 1;
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 9), 2);
+        assert_eq!(count_changed_tiles(&a, &b, 130, 70, 1), 1);
+        assert_eq!(count_changed_tiles(&a[4..], &b, 130, 70, 9), usize::MAX);
+    }
+
+    #[test]
+    fn area_downscale_keeps_thin_lines_and_flat_colours() {
+        // White 8x8 picture with a one pixel wide black column at every possible position.
+        for line in 0..8 {
+            let mut src = vec![255u8; 8 * 8 * 4];
+            for y in 0..8 {
+                src[(y * 8 + line) * 4..][..3].fill(0);
+            }
+            let mut out = Vec::new();
+            assert!(downscale_bgra_area(&src, 32, (8, 8), (6, 6), &mut out));
+            assert_eq!(out.len(), 6 * 6 * 4);
+            assert!(out.as_chunks::<4>().0.iter().take(6).any(|p| p[0] < 160), "line {line} lost");
+        }
+        let flat = [10u8, 20, 30, 255].repeat(9 * 9);
+        let mut out = Vec::new();
+        assert!(downscale_bgra_area(&flat, 36, (9, 9), (4, 5), &mut out));
+        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [10, 20, 30, 255]));
+        assert!(!downscale_bgra_area(&flat, 36, (9, 9), (10, 5), &mut out));
     }
 
     #[test]
@@ -559,7 +847,7 @@ mod tests {
             &pipe,
         );
         assert!(!st.is_active());
-        let msg: RemoteCtlMsg = serde_json::from_str(&no_helper.unwrap().frame.header_json).unwrap();
+        let msg: RemoteCtlMsg = serde_json::from_str(&no_helper.unwrap().header_json).unwrap();
         assert!(matches!(msg, RemoteCtlMsg::Status { ok: false, .. }));
 
         // View-only session (control=false) must drop all input events.
@@ -568,7 +856,7 @@ mod tests {
             RemoteCtlMsg::Start { session_id: "sess-view".into(), control: false, max_fps: 15 },
             &pipe,
         );
-        assert!(st.is_active() && !st.is_control_enabled());
+        assert!(st.active.as_ref().is_some_and(|s| !s.control));
         assert!(!st.handle_input(
             RemoteInputFrame { session_id: "sess-view".into(), event: RemoteInputMsg::MouseMove { x: 1, y: 2 } },
             100,
@@ -656,7 +944,7 @@ mod tests {
         });
         let frames = st.drain_outbound(&pipe);
         assert_eq!(frames.len(), 1);
-        let hdr: RemoteFrameHeader = serde_json::from_str(&frames[0].frame.header_json).unwrap();
+        let hdr: RemoteFrameHeader = serde_json::from_str(&frames[0].header_json).unwrap();
         assert_eq!(hdr.session_id, "sess-new");
         assert_eq!(hdr.seq, 1);
     }

@@ -5,11 +5,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::BufReader;
 use std::sync::Arc;
 
 use elab_proto::{ALPN_ENROLL, ALPN_V1};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
@@ -22,8 +22,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, PkiError> {
-    let mut rd = BufReader::new(pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut rd)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PkiError::Cert(e.to_string()))?;
     if certs.is_empty() {
@@ -33,10 +32,7 @@ fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, PkiError> {
 }
 
 fn parse_key(pem: &str) -> Result<PrivateKeyDer<'static>, PkiError> {
-    let mut rd = BufReader::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut rd)
-        .map_err(|e| PkiError::Cert(e.to_string()))?
-        .ok_or_else(|| PkiError::Cert("PEM contains no private key".into()))
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| PkiError::Cert(format!("PEM contains no private key: {e}")))
 }
 
 /// Builds the teacher server's TLS 1.3 `ServerConfig`:

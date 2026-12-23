@@ -6,8 +6,10 @@
 
 mod http;
 mod mcp;
+mod report;
 
 use std::io::{BufRead, Read};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use elab_proto::{MAX_SITE_LIST_LEN, PORT_REST_LOCAL};
@@ -15,6 +17,8 @@ use serde_json::{Value, json};
 
 const MAX_SITES_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_STDIN_PASSWORD_BYTES: u64 = 1024;
+/// How long `wake --wait` waits for the PCs to connect.
+const WAKE_WAIT: Duration = Duration::from_secs(5 * 60);
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERR: i32 = 1;
@@ -129,6 +133,7 @@ pub enum Command {
     },
     /// Wake-on-LAN ile uyandır
     Wake {
+        /// PC'ler bağlanana kadar bekle (en çok 5 dakika)
         #[arg(long)]
         wait: bool,
         #[command(flatten)]
@@ -231,12 +236,24 @@ pub enum UpdateCmd {
 
 /// Prints the API's `error` field (update endpoints explain refusals) or the HTTP status.
 fn http_err(j: bool, r: &http::HttpResponse) -> i32 {
-    let msg = r
-        .json()
-        .ok()
-        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| format!("HTTP {}", r.status));
-    emit_err(j, EXIT_ERR, &msg)
+    emit_err(j, EXIT_ERR, &r.error_text())
+}
+
+/// Fetches `path`; an error is already printed and comes back as the exit code.
+fn fetch(api: &str, token: &str, j: bool, path: &str) -> Result<Value, i32> {
+    match http::request_json(api, "GET", path, token, "elabctl", None) {
+        Ok(r) if r.status == 200 => r.json().map_err(|e| emit_err(j, EXIT_ERR, &e)),
+        Ok(r) => Err(http_err(j, &r)),
+        Err(e) => Err(emit_err(j, EXIT_ERR, &e)),
+    }
+}
+
+/// Fetches `path` and prints it.
+fn show(api: &str, token: &str, j: bool, path: &str, human: fn(&Value) -> String) -> i32 {
+    match fetch(api, token, j, path) {
+        Ok(v) => emit_ok(j, &v, &human(&v)),
+        Err(code) => code,
+    }
 }
 
 /// Absolute path for the server (it resolves paths relative to its own working directory).
@@ -330,8 +347,6 @@ pub enum FolderCmd {
 #[derive(Subcommand, Debug)]
 pub enum ShowCmd {
     Start {
-        #[arg(long)]
-        low_bandwidth: bool,
         #[command(flatten)]
         target: TargetArgs,
     },
@@ -470,18 +485,6 @@ pub fn parse_name_by(raw: &str) -> Result<&'static str, &'static str> {
     }
 }
 
-pub fn exit_code_for_dispatch(dry_run: bool, dispatched: u64, offline: u64) -> i32 {
-    if dry_run {
-        EXIT_OK
-    } else if offline > 0 && dispatched == 0 {
-        EXIT_ERR
-    } else if offline > 0 {
-        EXIT_PARTIAL
-    } else {
-        EXIT_OK
-    }
-}
-
 pub fn filter_hosts_json(mut value: Value, target: &TargetArgs) -> Value {
     if target.all {
         return value;
@@ -504,15 +507,13 @@ pub fn filter_hosts_json(mut value: Value, target: &TargetArgs) -> Value {
     value
 }
 
-fn fetch_filtered_hosts(api: &str, token: &str, j: bool, target: &TargetArgs, label: &str) -> i32 {
-    match http::request_json(api, "GET", "/api/hosts", token, "elabctl", None) {
-        Ok(r) if r.status == 200 => {
-            let v = filter_hosts_json(r.json().unwrap_or_else(|_| json!([])), target);
-            let n = v.as_array().map_or(0, Vec::len);
-            emit_ok(j, &v, &format!("{label} ({n} PC)."))
+fn show_hosts(api: &str, token: &str, j: bool, target: &TargetArgs, detail: fn(&Value) -> String) -> i32 {
+    match fetch(api, token, j, "/api/hosts") {
+        Ok(v) => {
+            let v = filter_hosts_json(v, target);
+            emit_ok(j, &v, &report::hosts(&v, detail))
         }
-        Ok(r) => http_err(j, &r),
-        Err(e) => emit_err(j, EXIT_ERR, &e),
+        Err(code) => code,
     }
 }
 
@@ -534,6 +535,10 @@ fn emit_ok(json_mode: bool, value: &Value, human: &str) -> i32 {
     EXIT_OK
 }
 
+fn count(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+
 fn send_action(
     api: &str,
     token: &str,
@@ -542,8 +547,104 @@ fn send_action(
     target: &TargetArgs,
     params: Value,
 ) -> i32 {
+    let v = match post_action(api, token, json_mode, action, target, params) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let (dispatched, offline) = (count(&v, "dispatched"), count(&v, "offline"));
+    let total = v["targets"].as_array().map_or(0, Vec::len);
+    let msg = if action == "wake" {
+        let missed = if offline > 0 {
+            format!("; {offline} PC'ye gönderilemedi (MAC adresi bilinmiyor ya da ağ hatası)")
+        } else {
+            String::new()
+        };
+        format!("wake: {dispatched} PC'ye uyandırma paketi gönderildi{missed}.")
+    } else {
+        // Neither offline nor delivered: the PC did not take the command in time.
+        let stuck = match (total as u64).saturating_sub(dispatched + offline) {
+            0 => String::new(),
+            n => format!(", {n} yanıt vermiyor"),
+        };
+        format!("{action}: {dispatched} PC'ye iletildi ({offline} çevrimdışı{stuck}).")
+    };
+    let _ = emit_ok(json_mode, &v, &msg);
+    exit_code_for_share(dispatched as usize, total)
+}
+
+/// Exit code when `done` of `total` PCs or files worked out.
+fn exit_code_for_share(done: usize, total: usize) -> i32 {
+    match done {
+        _ if done >= total => EXIT_OK,
+        0 => EXIT_ERR,
+        _ => EXIT_PARTIAL,
+    }
+}
+
+fn bench(api: &str, token: &str, j: bool, op: &str, target: &TargetArgs) -> i32 {
+    match post_action(api, token, j, "bench", target, json!({ "op": op })) {
+        Ok(v) => {
+            let _ = emit_ok(j, &v, &report::bench(&v));
+            exit_code_for_share(count(&v, "measured") as usize, v["targets"].as_array().map_or(0, Vec::len))
+        }
+        Err(code) => code,
+    }
+}
+
+/// Splits `ids` into connected and missing PCs.
+fn split_online(ids: &[Value], hosts: &Value) -> (Vec<Value>, Vec<Value>) {
+    let online = |id: &Value| {
+        hosts.as_array().is_some_and(|l| l.iter().any(|h| h["id"] == *id && h["online"] == true))
+    };
+    ids.iter().cloned().partition(online)
+}
+
+fn wake_and_wait(api: &str, token: &str, j: bool, target: &TargetArgs) -> i32 {
+    let v = match post_action(api, token, j, "wake", target, json!({})) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let ids = v["targets"].as_array().cloned().unwrap_or_default();
+    let sent = count(&v, "dispatched");
+    // Nothing went out: only look who is on already.
+    let deadline = Instant::now() + if sent == 0 { Duration::ZERO } else { WAKE_WAIT };
+    if !j && sent > 0 {
+        println!("{sent} PC'ye uyandırma paketi gönderildi, bağlanmaları bekleniyor…");
+    }
+    let (online, missing) = loop {
+        let hosts = match fetch(api, token, j, "/api/hosts") {
+            Ok(hosts) => hosts,
+            Err(code) => return code,
+        };
+        let (online, missing) = split_online(&ids, &hosts);
+        if missing.is_empty() || Instant::now() >= deadline {
+            break (online, missing);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    let names: Vec<&str> = missing.iter().filter_map(Value::as_str).collect();
+    let mut msg = format!("{}/{} bilgisayar bağlı.", online.len(), ids.len());
+    if !names.is_empty() {
+        msg.push_str(&format!(" Bağlanmayanlar: {}", names.join(", ")));
+    }
+    let code = exit_code_for_share(online.len(), ids.len());
+    let out = json!({ "ok": missing.is_empty(), "targets": ids, "dispatched": sent, "online": online, "missing": missing });
+    let _ = emit_ok(j, &out, &msg);
+    code
+}
+
+/// Runs an action. `Err`: everything is printed already (a refusal, the outcome of an approval, a
+/// preview) and this is the exit code.
+fn post_action(
+    api: &str,
+    token: &str,
+    json_mode: bool,
+    action: &str,
+    target: &TargetArgs,
+    params: Value,
+) -> Result<Value, i32> {
     if let Err(msg) = target.validate() {
-        return emit_err(json_mode, EXIT_USAGE, msg);
+        return Err(emit_err(json_mode, EXIT_USAGE, msg));
     }
     let body = json!({
         "action": action,
@@ -555,34 +656,41 @@ fn send_action(
         Ok(resp) if resp.status == 202 => {
             let v = resp.json().unwrap_or(Value::Null);
             let Some(id) = v.get("approval_id").and_then(Value::as_str) else {
-                return emit_err(json_mode, EXIT_ERR, "eksik onay kimliği");
+                return Err(emit_err(json_mode, EXIT_ERR, "eksik onay kimliği"));
             };
-            match http::poll_approval(api, token, "elabctl", id) {
+            Err(match http::poll_approval(api, token, "elabctl", id) {
                 Ok(true) => emit_ok(json_mode, &json!({"ok": true, "approved": true, "approval_id": id}), "Öğretmen onayı verildi."),
                 Ok(false) => emit_err(json_mode, EXIT_DENIED, "Öğretmen onayı reddedildi veya 60 sn zaman aşımına uğradı."),
                 Err(e) => emit_err(json_mode, EXIT_ERR, &e),
-            }
+            })
         }
         Ok(resp) if (200..300).contains(&resp.status) => {
-            let v = resp.json().unwrap_or(Value::Null);
-            let offline = v.get("offline").and_then(Value::as_u64).unwrap_or(0);
-            let dispatched = v.get("dispatched").and_then(Value::as_u64).unwrap_or(0);
-            let msg = if target.dry_run {
-                format!("[dry-run] {action}: hedef sayısı {}", v["targets"].as_array().map_or(0, Vec::len))
-            } else {
-                format!("{action}: {dispatched} PC'ye iletildi ({offline} çevrimdışı).")
-            };
-            let _ = emit_ok(json_mode, &v, &msg);
-            exit_code_for_dispatch(target.dry_run, dispatched, offline)
+            let v = resp.json().map_err(|e| emit_err(json_mode, EXIT_ERR, &e))?;
+            if target.dry_run {
+                let ids: Vec<&str> = v["targets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let msg = format!("[dry-run] {action}: {} PC — {}", ids.len(), ids.join(", "));
+                return Err(emit_ok(json_mode, &v, &msg));
+            }
+            Ok(v)
         }
-        Ok(resp) => http_err(json_mode, &resp),
-        Err(e) => emit_err(json_mode, EXIT_ERR, &e),
+        Ok(resp) => Err(http_err(json_mode, &resp)),
+        Err(e) => Err(emit_err(json_mode, EXIT_ERR, &e)),
     }
 }
 
 fn put_sites(api: &str, token: &str, j: bool, domains: Vec<String>, done: &str) -> i32 {
     match http::request_json(api, "PUT", "/api/sites", token, "elabctl", Some(&json!({ "domains": domains }))) {
-        Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), done),
+        Ok(r) if r.status == 200 => {
+            let v = r.json().unwrap_or(Value::Null);
+            let mut msg = format!("{done} Site engeli açık PC'ler: {} gönderildi", count(&v, "dispatched"));
+            if count(&v, "offline") > 0 {
+                msg.push_str(&format!(", {} çevrimdışı (bağlanınca alacak)", count(&v, "offline")));
+            }
+            if count(&v, "failed") > 0 {
+                msg.push_str(&format!(", {} PC'ye GÖNDERİLEMEDİ", count(&v, "failed")));
+            }
+            emit_ok(j, &v, &format!("{msg}."))
+        }
         Ok(r) => http_err(j, &r),
         Err(e) => emit_err(j, EXIT_ERR, &e),
     }
@@ -622,17 +730,17 @@ fn import_sites(api: &str, token: &str, j: bool, file: &str) -> i32 {
 }
 
 fn export_sites(api: &str, token: &str, j: bool, file: &str) -> i32 {
-    match http::request_json(api, "GET", "/api/sites", token, "elabctl", None) {
-        Ok(r) if r.status == 200 => {
-            let v = r.json().unwrap_or(Value::Null);
-            let pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_owned());
-            match std::fs::write(file, format!("{pretty}\n")) {
-                Ok(()) => emit_ok(j, &v, &format!("Site listesi {file} dosyasına yazıldı.")),
-                Err(e) => emit_err(j, EXIT_ERR, &format!("{file} yazılamadı: {e}")),
-            }
-        }
-        Ok(r) => http_err(j, &r),
-        Err(e) => emit_err(j, EXIT_ERR, &e),
+    let v = match fetch(api, token, j, "/api/sites") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    // An unusable reply must not replace an earlier backup.
+    if !v["domains"].is_array() {
+        return emit_err(j, EXIT_ERR, &format!("sunucudaki site listesi okunamadı; {file} değiştirilmedi"));
+    }
+    match std::fs::write(file, format!("{v:#}\n")) {
+        Ok(()) => emit_ok(j, &v, &format!("Site listesi {file} dosyasına yazıldı.")),
+        Err(e) => emit_err(j, EXIT_ERR, &format!("{file} yazılamadı: {e}")),
     }
 }
 
@@ -819,34 +927,12 @@ fn run(cli: Cli) -> i32 {
 
     match cli.cmd {
         Command::Mcp => unreachable!(),
-        Command::Info => match http::request_json(api, "GET", "/api/info", &token, "elabctl", None) {
-            Ok(r) if r.status == 200 => {
-                let v = r.json().unwrap_or(Value::Null);
-                emit_ok(j, &v, &format!("ELab {} — {}", v["version"], v["lab_name"]))
-            }
-            Ok(r) => emit_err(j, EXIT_ERR, &format!("HTTP {}", r.status)),
-            Err(e) => emit_err(j, EXIT_ERR, &e),
-        },
-        Command::Hosts { room } => match http::request_json(api, "GET", "/api/hosts", &token, "elabctl", None) {
-            Ok(r) if r.status == 200 => {
-                let mut v = r.json().unwrap_or_else(|_| json!([]));
-                if let (Some(rm), Some(arr)) = (room.as_deref(), v.as_array_mut()) {
-                    arr.retain(|h| h["room"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(rm)));
-                }
-                let n = v.as_array().map_or(0, Vec::len);
-                emit_ok(j, &v, &format!("{n} bilgisayar listelendi."))
-            }
-            Ok(r) => emit_err(j, EXIT_ERR, &format!("HTTP {}", r.status)),
-            Err(e) => emit_err(j, EXIT_ERR, &e),
-        },
-        Command::Alerts => match http::request_json(api, "GET", "/api/alerts", &token, "elabctl", None) {
-            Ok(r) if r.status == 200 => {
-                let v = r.json().unwrap_or_else(|_| json!([]));
-                emit_ok(j, &v, &format!("{} açık uyarı.", v.as_array().map_or(0, Vec::len)))
-            }
-            Ok(r) => emit_err(j, EXIT_ERR, &format!("HTTP {}", r.status)),
-            Err(e) => emit_err(j, EXIT_ERR, &e),
-        },
+        Command::Info => show(api, &token, j, "/api/info", report::info),
+        Command::Hosts { room } => {
+            let target = TargetArgs { all: room.is_none(), room, ..Default::default() };
+            show_hosts(api, &token, j, &target, report::general)
+        }
+        Command::Alerts => show(api, &token, j, "/api/alerts", report::alerts),
         Command::Enroll { state } => {
             let method = match state.to_ascii_lowercase().as_str() {
                 "on" | "open" => "POST",
@@ -855,11 +941,16 @@ fn run(cli: Cli) -> i32 {
                 _ => return emit_err(j, EXIT_USAGE, "enroll için on | off | status verin."),
             };
             match http::request_json(api, method, "/api/enroll", &token, "elabctl", None) {
-                Ok(r) if (200..300).contains(&r.status) => {
-                    let v = r.json().unwrap_or_else(|_| json!({ "open": false }));
-                    emit_ok(j, &v, &format!("Kayıt modu güncellendi ({state})."))
+                // Closing answers without a body.
+                Ok(r) if r.status == 204 => {
+                    let v = json!({ "open": false });
+                    emit_ok(j, &v, &report::enroll(&v))
                 }
-                Ok(r) => emit_err(j, EXIT_ERR, &format!("HTTP {}", r.status)),
+                Ok(r) if r.status == 200 => match r.json() {
+                    Ok(v) => emit_ok(j, &v, &report::enroll(&v)),
+                    Err(e) => emit_err(j, EXIT_ERR, &e),
+                },
+                Ok(r) => http_err(j, &r),
                 Err(e) => emit_err(j, EXIT_ERR, &e),
             }
         }
@@ -875,14 +966,15 @@ fn run(cli: Cli) -> i32 {
             };
             send_action(api, &token, j, act, &target, json!({}))
         }
-        Command::Wake { wait, target } => send_action(api, &token, j, "wake", &target, json!({ "wait": wait })),
+        Command::Wake { wait: true, target } => wake_and_wait(api, &token, j, &target),
+        Command::Wake { wait: false, target } => send_action(api, &token, j, "wake", &target, json!({})),
         Command::Bench { op, target } => {
             let name = match op {
                 BenchOp::Lock => "lock",
                 BenchOp::Thumb => "thumb",
                 BenchOp::Screenshot => "screenshot",
             };
-            send_action(api, &token, j, "bench", &target, json!({ "op": name }))
+            bench(api, &token, j, name, &target)
         }
         Command::Freeze { op } => match op {
             FreezeCmd::Setup { dondur, acik, folder_size, target } => {
@@ -923,16 +1015,14 @@ fn run(cli: Cli) -> i32 {
                 json!({ "add": add && !remove, "path": path }),
             ),
             FreezeCmd::Teardown { target } => send_action(api, &token, j, "freeze_teardown", &target, json!({})),
-            FreezeCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "Dondurma durumu alındı"),
+            FreezeCmd::Status { target } => show_hosts(api, &token, j, &target, report::freeze),
         },
         Command::Folder { op } => match op {
             FolderCmd::Clear { target } => send_action(api, &token, j, "folder_clear", &target, json!({})),
-            FolderCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "Klasör durumu alındı"),
+            FolderCmd::Status { target } => show_hosts(api, &token, j, &target, report::folder),
         },
         Command::Show { op } => match op {
-            ShowCmd::Start { low_bandwidth, target } => {
-                send_action(api, &token, j, "show_start", &target, json!({ "low_bandwidth": low_bandwidth }))
-            }
+            ShowCmd::Start { target } => send_action(api, &token, j, "show_start", &target, json!({})),
             ShowCmd::Stop => send_action(
                 api,
                 &token,
@@ -941,28 +1031,22 @@ fn run(cli: Cli) -> i32 {
                 &TargetArgs { all: true, ..Default::default() },
                 json!({}),
             ),
-            ShowCmd::Status => match http::request_json(api, "GET", "/api/info", &token, "elabctl", None) {
-                Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), "Yayın durumu alındı."),
-                Ok(r) => emit_err(j, EXIT_ERR, &format!("HTTP {}", r.status)),
-                Err(e) => emit_err(j, EXIT_ERR, &e),
-            },
+            ShowCmd::Status => show(api, &token, j, "/api/info", |v| {
+                if v["broadcast_active"] == true { "Ekran yayını açık." } else { "Ekran yayını yok." }.into()
+            }),
         },
         Command::Usb { op } => match op {
             UsbCmd::Block { target } => send_action(api, &token, j, "usb_block", &target, json!({})),
             UsbCmd::Unblock { target } => send_action(api, &token, j, "usb_unblock", &target, json!({})),
-            UsbCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "USB durumu alındı"),
+            UsbCmd::Status { target } => show_hosts(api, &token, j, &target, report::usb),
         },
         Command::Internet { op } => match op {
             InternetCmd::Off { target } => send_action(api, &token, j, "internet_off", &target, json!({})),
             InternetCmd::On { target } => send_action(api, &token, j, "internet_on", &target, json!({})),
-            InternetCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "İnternet durumu alındı"),
+            InternetCmd::Status { target } => show_hosts(api, &token, j, &target, report::internet),
         },
         Command::Sites { op } => match op {
-            SitesCmd::List => match http::request_json(api, "GET", "/api/sites", &token, "elabctl", None) {
-                Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), "Site listesi alındı."),
-                Ok(r) => http_err(j, &r),
-                Err(e) => emit_err(j, EXIT_ERR, &e),
-            },
+            SitesCmd::List => show(api, &token, j, "/api/sites", report::site_list),
             SitesCmd::Add { domains } => update_sites(api, &token, j, domains, true),
             SitesCmd::Remove { domains } => update_sites(api, &token, j, domains, false),
             SitesCmd::On { target } => send_action(api, &token, j, "sites_on", &target, json!({})),
@@ -970,7 +1054,7 @@ fn run(cli: Cli) -> i32 {
             SitesCmd::Check { target } => send_action(api, &token, j, "sites_check", &target, json!({})),
             SitesCmd::Import { file } => import_sites(api, &token, j, &file),
             SitesCmd::Export { file } => export_sites(api, &token, j, &file),
-            SitesCmd::Status { target } => fetch_filtered_hosts(api, &token, j, &target, "Site engel durumu alındı"),
+            SitesCmd::Status { target } => show_hosts(api, &token, j, &target, report::sites),
         },
         Command::EmergencyPassword { hotkey, password_env, password_stdin } => {
             let password = if password_stdin {
@@ -1017,7 +1101,22 @@ fn run(cli: Cli) -> i32 {
                     );
                 }
                 match http::request_json(api, "POST", "/api/files/send", &token, "elabctl", Some(&body)) {
-                    Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), "Dosya gönderimi başlatıldı."),
+                    Ok(r) if r.status == 200 => {
+                        let v = r.json().unwrap_or(Value::Null);
+                        let (dispatched, total) =
+                            (count(&v, "dispatched") as usize, v["targets"].as_array().map_or(0, Vec::len));
+                        let errors = report::send_errors(&v);
+                        let msg = format!(
+                            "{}/{} dosya {dispatched}/{total} PC'ye gönderiliyor.{errors}",
+                            count(&v, "sent_count"),
+                            count(&v, "requested_count"),
+                        );
+                        let _ = emit_ok(j, &v, &msg);
+                        match exit_code_for_share(dispatched, total) {
+                            EXIT_OK if !errors.is_empty() => EXIT_PARTIAL,
+                            code => code,
+                        }
+                    }
                     Ok(r) => http_err(j, &r),
                     Err(e) => emit_err(j, EXIT_ERR, &e),
                 }
@@ -1047,12 +1146,15 @@ fn run(cli: Cli) -> i32 {
                 match http::request_json(api, "POST", "/api/files/collect", &token, "elabctl", Some(&body)) {
                     Ok(r) if r.status == 200 => {
                         let v = r.json().unwrap_or(Value::Null);
+                        let (dispatched, total) =
+                            (count(&v, "dispatched") as usize, v["targets"].as_array().map_or(0, Vec::len));
                         let msg = format!(
-                            "Dosya toplama başlatıldı (iş: {}, hedef dizin: {}).",
+                            "{dispatched}/{total} PC'den dosya toplanıyor (iş: {}, hedef dizin: {}).",
                             v["job_id"].as_str().unwrap_or("?"),
                             v["out_dir"].as_str().unwrap_or("?")
                         );
-                        emit_ok(j, &v, &msg)
+                        let _ = emit_ok(j, &v, &msg);
+                        exit_code_for_share(dispatched, total)
                     }
                     Ok(r) => http_err(j, &r),
                     Err(e) => emit_err(j, EXIT_ERR, &e),
@@ -1069,23 +1171,27 @@ fn run(cli: Cli) -> i32 {
                 match http::request_json(api, "GET", &path, &token, "elabctl", None) {
                     Ok(r) if r.status == 200 => {
                         let v = r.json().unwrap_or(Value::Null);
-                        let saved = v["saved_count"].as_u64().unwrap_or(0);
-                        let failed = v["failed_count"].as_u64().unwrap_or(0);
-                        emit_ok(j, &v, &format!("Toplama durumu: {saved} kaydedildi, {failed} hata."))
+                        let (saved, failed) = (count(&v, "saved_count"), count(&v, "failed_count"));
+                        let failures = report::failed_files(&v);
+                        let _ =
+                            emit_ok(j, &v, &format!("Toplama durumu: {saved} kaydedildi, {failed} hata.{failures}"));
+                        exit_code_for_share(saved as usize, (saved + failed) as usize)
                     }
                     Ok(r) => http_err(j, &r),
                     Err(e) => emit_err(j, EXIT_ERR, &e),
                 }
             }
-            FilesCmd::Jobs => match http::request_json(api, "GET", "/api/audit", &token, "elabctl", None) {
-                Ok(r) if r.status == 200 => emit_ok(j, &r.json().unwrap_or(Value::Null), "İş kayıtları alındı."),
-                Ok(r) => http_err(j, &r),
-                Err(e) => emit_err(j, EXIT_ERR, &e),
+            FilesCmd::Jobs => match fetch(api, &token, j, "/api/audit") {
+                Ok(log) => {
+                    let jobs = report::file_jobs(log);
+                    emit_ok(j, &jobs, &report::audit(&jobs))
+                }
+                Err(code) => code,
             },
         },
         Command::Update { op } => {
             let (method, path, body, done) = match op {
-                UpdateCmd::Status => ("GET", "/api/update", None, "Güncelleme durumu alındı."),
+                UpdateCmd::Status => return show(api, &token, j, "/api/update", report::update_status),
                 UpdateCmd::Check => ("POST", "/api/update/check", None, "GitHub yoklandı."),
                 UpdateCmd::Restart => ("POST", "/api/update/restart", None, "ELab yeni sürümle yeniden başlatılıyor."),
                 UpdateCmd::Channel { channel } => (
@@ -1102,12 +1208,23 @@ fn run(cli: Cli) -> i32 {
                         "wake": !no_wake,
                         "dry_run": target.dry_run,
                     })),
-                    "İstemci güncellemesi başlatıldı.",
+                    if target.dry_run {
+                        "Önizleme (dry-run): güncelleme başlatılmadı."
+                    } else {
+                        "İstemci güncellemesi başlatıldı."
+                    },
                 ),
                 UpdateCmd::Cancel => ("DELETE", "/api/update/clients", None, "Güncelleme işi iptal edildi."),
             };
             match http::request_json(api, method, path, &token, "elabctl", body.as_ref()) {
-                Ok(r) if (200..300).contains(&r.status) => emit_ok(j, &r.json().unwrap_or(Value::Null), done),
+                Ok(r) if (200..300).contains(&r.status) => {
+                    let v = r.json().unwrap_or(Value::Null);
+                    // The updater can refuse inside a successful reply.
+                    if v["ok"] == false {
+                        return emit_err(j, EXIT_ERR, v["message"].as_str().unwrap_or("güncelleyici isteği reddetti"));
+                    }
+                    emit_ok(j, &v, done)
+                }
                 Ok(r) => http_err(j, &r),
                 Err(e) => emit_err(j, EXIT_ERR, &e),
             }
@@ -1198,11 +1315,16 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_exit_code_fails_when_all_targets_offline() {
-        assert_eq!(exit_code_for_dispatch(false, 2, 0), EXIT_OK);
-        assert_eq!(exit_code_for_dispatch(false, 2, 1), EXIT_PARTIAL);
-        assert_eq!(exit_code_for_dispatch(false, 0, 1), EXIT_ERR);
-        assert_eq!(exit_code_for_dispatch(true, 0, 3), EXIT_OK);
+    fn partial_results_are_not_reported_as_success() {
+        assert_eq!(exit_code_for_share(3, 3), EXIT_OK);
+        assert_eq!(exit_code_for_share(1, 3), EXIT_PARTIAL);
+        assert_eq!(exit_code_for_share(0, 3), EXIT_ERR);
+        assert_eq!(exit_code_for_share(0, 0), EXIT_OK, "nothing failed");
+
+        let hosts = json!([{ "id": "PC-01", "online": true }, { "id": "PC-02", "online": false }]);
+        let (online, missing) = split_online(&[json!("PC-01"), json!("PC-02"), json!("PC-03")], &hosts);
+        assert_eq!((online, missing), (vec![json!("PC-01")], vec![json!("PC-02"), json!("PC-03")]));
+        assert!(Cli::try_parse_from(["elabctl", "show", "start", "--all", "--low-bandwidth"]).is_err());
     }
 
     #[test]

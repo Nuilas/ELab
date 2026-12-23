@@ -586,6 +586,7 @@ New-ItemProperty -Path $k -Name NoDrives -PropertyType DWord -Value ($cur -bor $
             }
             FreezePlanStep::EnableUwfFeature => {
                 UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+                UWF_FAILED_ROUNDS.store(0, std::sync::atomic::Ordering::Relaxed);
                 if !inv.uwf_enabled {
                     run_bin_codes(
                         "dism.exe",
@@ -659,13 +660,14 @@ fn run_uwf_idempotent(args: &[&str]) -> Result<(), String> {
 /// caller (`ClientConfig::freeze_intent_next`) so the UI can flag unauthorized changes.
 pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     UWF_ABSENT_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    UWF_FAILED_ROUNDS.store(0, std::sync::atomic::Ordering::Relaxed);
     UWF_CAPABILITY_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
     if enabled {
         // Ensure C: and the client data exclusion exist before turning the filter on, otherwise
         // UWF boots with "Filter state: ON" and zero protected volumes (silent no-op freeze).
         if let Err(e) = run_uwf_idempotent(&["volume", "protect", "C:"]) {
-            if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
-                return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+            if is_uwf_missing(&e) {
+                return Err("UWF özelliği kapalı. Önce Ayarlar → Dondurma ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
             }
             return Err(e);
         }
@@ -673,8 +675,8 @@ pub fn set_uwf_enabled(enabled: bool, reboot: bool) -> Result<(), String> {
     }
     let verb = if enabled { "enable" } else { "disable" };
     if let Err(e) = run_bin("uwfmgr.exe", &["filter", verb]) {
-        if e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor") {
-            return Err("UWF özelliği kapalı. Önce Dondurma & O: ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
+        if is_uwf_missing(&e) {
+            return Err("UWF özelliği kapalı. Önce Ayarlar → Dondurma ekranından 'UWF Kur' (freeze setup) çalıştırın.".into());
         }
         return Err(e);
     }
@@ -822,15 +824,41 @@ pub fn apply_uwf_exclusion(add: bool, raw_path: &str) -> Result<String, String> 
     })
 }
 
+fn is_uwf_missing(e: &str) -> bool {
+    e.contains("program not found") || e.contains("cannot find the file") || e.contains("bulunamıyor")
+}
+
+/// What [`execute_freeze_teardown`] really undid, and every step that failed.
+pub struct TeardownOutcome {
+    pub internet_open: bool,
+    pub sites_open: bool,
+    pub usb_open: bool,
+    pub filter_off: bool,
+    pub errors: Vec<String>,
+}
+
 /// Full Phase 2 + Phase 3 teardown: clears WFP rules, restores original `hosts`, unblocks USB,
-/// restores `Winlogon\Shell`, and disables the UWF filter (plan.md §13).
-pub fn execute_freeze_teardown(store: &ClientStore) -> Result<String, String> {
-    let _ = remove_wan_block_rules();
-    let _ = restore_original_hosts(store);
-    let _ = set_usb_storage_blocked(false);
-    let _ = restore_winlogon_shell();
-    run_bin("uwfmgr.exe", &["filter", "disable"])?;
-    Ok("dondurma ve kısıtlamalar devre dışı bırakıldı (tam temizlik için yeniden başlatın)".into())
+/// restores `Winlogon\Shell`, and disables the UWF filter (plan.md §13). One failing step does
+/// not keep the others from running.
+pub fn execute_freeze_teardown(store: &ClientStore) -> TeardownOutcome {
+    let mut errors = Vec::new();
+    let mut step = |name: &str, res: Result<(), String>| {
+        if let Err(e) = &res {
+            errors.push(format!("{name}: {e}"));
+        }
+        res.is_ok()
+    };
+    let internet_open = step("internet", remove_wan_block_rules());
+    let sites_open = step("hosts", restore_original_hosts(store));
+    let usb_open = step("USB", set_usb_storage_blocked(false));
+    step("kabuk", restore_winlogon_shell());
+    let filter = match run_bin("uwfmgr.exe", &["filter", "disable"]) {
+        // No UWF on this PC: there is no filter to switch off.
+        Err(e) if !is_uwf_missing(&e) => Err(e),
+        _ => Ok(()),
+    };
+    let filter_off = step("UWF", filter);
+    TeardownOutcome { internet_open, sites_open, usb_open, filter_off, errors }
 }
 
 /// Re-enforces persisted Phase 3 restrictions (USB, WAN WFP, hosts) immediately at service start
@@ -948,6 +976,16 @@ fn parse_wmi_uwf_state(out: &str) -> Option<(bool, bool, Option<u32>, Option<u32
 /// so the 15-second telemetry loop does not spawn `powershell.exe` every 15 seconds. Reset on
 /// `FreezeSetup` / `FreezeSet`.
 static UWF_ABSENT_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Telemetry rounds in a row in which the UWF state could not be read.
+static UWF_FAILED_ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Windows editions without UWF can still ship `uwfmgr.exe` (it prints nothing), and every failed
+/// read costs a PowerShell start. After five minutes (a slow boot is over by then) ask only every
+/// five minutes instead of every 15 s.
+fn uwf_read_due(failed_rounds: u32) -> bool {
+    failed_rounds < 20 || failed_rounds.is_multiple_of(20)
+}
 
 /// 0 = unknown, 1 = unsupported (Pro/Home), 2 = supported but feature disabled (Education), 3 = enabled.
 static UWF_CAPABILITY_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1130,7 +1168,10 @@ pub fn canary_boot_check() {
 /// Queries live UWF status. `intent_next` is the teacher-requested next-boot state; a
 /// mismatch is reported as `authorized = false` (someone changed UWF outside ELab).
 pub fn query_freeze_summary(intent_next: Option<bool>) -> FreezeSummary {
-    let live = live_uwf_state();
+    let failed = UWF_FAILED_ROUNDS.load(std::sync::atomic::Ordering::Relaxed);
+    let live = if uwf_read_due(failed) { live_uwf_state() } else { None };
+    let failed = if live.is_some() { 0 } else { failed.saturating_add(1) };
+    UWF_FAILED_ROUNDS.store(failed, std::sync::atomic::Ordering::Relaxed);
     let (supported, uwf_enabled) = if live.is_some() {
         UWF_CAPABILITY_CACHE.store(3, std::sync::atomic::Ordering::Relaxed);
         (true, true)
@@ -1472,28 +1513,44 @@ fn create_dir_all_checked(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates and writes a received file atomically after system-path checks. The destination is
-/// resolved on disk (junctions, 8.3 aliases and symlinks only resolve there) and the canonical final
-/// path is re-checked against the canonical root before one byte is written.
-pub fn write_received_file(target_dir: &str, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+/// Validates and writes a received file atomically. `create_dir_all_checked` refuses links on the
+/// way; `win::safe_fs` then proves on the opened temp file, before one byte is written, that it
+/// really lies under `target_dir` even if a folder was swapped in the meantime.
+pub fn write_received_file(
+    target_dir: &str,
+    rel_path: &str,
+    bytes: &[u8],
+    policy: elab_proto::messages::OverwritePolicy,
+) -> Result<crate::files::WriteOutcome, String> {
     ensure_not_system_folder(target_dir).map_err(|e| e.to_string())?;
     elab_proto::validate::validate_relative_path(rel_path).map_err(|e| e.to_string())?;
-    let dest = Path::new(target_dir).join(rel_path);
+    // `components()` normalizes repeated and trailing separators for the comparison below.
+    let root: std::path::PathBuf = Path::new(target_dir).components().collect();
+    let dest = root.join(rel_path);
     let parent = dest.parent().ok_or_else(|| "hedef klasör yok".to_string())?;
+    let file_name = dest.file_name().and_then(|n| n.to_str()).ok_or_else(|| "hedef dosya adı yok".to_string())?;
     create_dir_all_checked(parent)?;
-    let real_parent = crate::files::canonicalize_and_verify(parent, Path::new(target_dir))
-        .map_err(|e| e.to_string())?;
-    let file_name = dest.file_name().ok_or_else(|| "hedef dosya adı yok".to_string())?;
-    let final_path = real_parent.join(file_name);
-    if final_path.exists() && crate::files::is_reparse_or_symlink(&final_path) {
-        return Err("hedef dosya reparse noktası".into());
+    #[cfg(windows)]
+    {
+        crate::win::safe_fs::write_under_root(parent, file_name, &root, bytes, policy)
     }
-    crate::state::write_atomic(&final_path, bytes).map_err(|e| e.to_string())
+    #[cfg(not(windows))]
+    {
+        let _ = (file_name, bytes, policy);
+        Err("yalnız Windows'ta desteklenir".into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_uwf_state_is_asked_for_less_often_but_never_given_up() {
+        assert!((0..20).all(uwf_read_due), "a slow boot must not delay the state");
+        let later: Vec<u32> = (20..=80).filter(|&n| uwf_read_due(n)).collect();
+        assert_eq!(later, [20, 40, 60, 80]);
+    }
 
     #[test]
     fn commit_target_rejects_traversal_and_credential_hives() {

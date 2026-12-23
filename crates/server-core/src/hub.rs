@@ -83,9 +83,18 @@ pub struct HostRecord {
     /// Outcome of the most recent non-update command executed on this student PC (AGENTS §5.6).
     #[serde(default)]
     pub last_result: Option<LastCommandResult>,
+    /// When the PC was last connected (Unix seconds); 0 = never.
+    #[serde(default)]
+    pub last_seen_unix: i64,
 }
 
 impl HostRecord {
+    /// Where to send the Wake-on-LAN packet; `None` while the PC has not told a usable MAC.
+    pub fn wol_target(&self) -> Option<crate::wol::WolTarget> {
+        let mac = crate::wol::parse_mac(&self.mac).ok()?;
+        Some((mac, self.ip.parse().ok()))
+    }
+
     /// Offline placeholder created at enrollment time, before the first `Hello`.
     pub fn enrolled(id: &str, hostname: &str, cert_serial: &str, cert_sha256: &str) -> Self {
         Self {
@@ -116,6 +125,7 @@ impl HostRecord {
             cert_sha256: cert_sha256.to_owned(),
             app_version: String::new(),
             last_result: None,
+            last_seen_unix: 0,
         }
     }
 }
@@ -142,7 +152,7 @@ pub struct TargetSelector {
 pub enum HubError {
     #[error("hedef belirtilmedi: --all, --room veya --host gerekli")]
     EmptyTarget,
-    #[error("bilinmeyen bilgisayar: {0}")]
+    #[error("bilinmeyen ya da birden çok bilgisayara uyan ad: {0}")]
     UnknownHost(String),
     #[error("doğrulama hatası: {0}")]
     Validation(#[from] ValidationError),
@@ -166,6 +176,9 @@ struct BackupPayload {
     client_secrets: BTreeMap<String, String>,
 }
 
+/// Name of a lab that nobody has named yet.
+pub const DEFAULT_LAB_NAME: &str = "BT Lab 1";
+
 pub struct ServerHub {
     pub lab_name: String,
     pub ca_sha256: String,
@@ -177,6 +190,8 @@ pub struct ServerHub {
     pub emergency_hotkey: String,
     pub emergency_hash: String,
     pub unlock_on_disconnect: bool,
+    pub broadcast_fps: u32,
+    pub broadcast_mode: crate::broadcast::BroadcastMode,
     pub hosts: BTreeMap<String, HostRecord>,
     pub layout: BTreeMap<String, LayoutPosition>,
     pub alerts: Vec<AlertRecord>,
@@ -191,6 +206,10 @@ pub struct ServerHub {
     /// Per-host secret derived from the enrollment SPAKE2 key (host_id -> hex). Used only to
     /// compute 10-minute offline uninstall codes; never exposed through REST/MCP.
     pub client_secrets: BTreeMap<String, String>,
+    /// Newest version whose release notes the teacher has closed. A new installation has
+    /// nothing to announce; empty = updated from a version that did not record it.
+    pub notes_seen_version: String,
+    pub prefs: crate::lesson::TeacherPrefs,
 }
 
 impl ServerHub {
@@ -208,6 +227,8 @@ impl ServerHub {
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
             unlock_on_disconnect: true,
+            broadcast_fps: 30,
+            broadcast_mode: crate::broadcast::BroadcastMode::Auto,
             hosts: BTreeMap::new(),
             layout: BTreeMap::new(),
             alerts: Vec::new(),
@@ -220,7 +241,15 @@ impl ServerHub {
             active_collect: None,
             broadcast_active: false,
             client_secrets: BTreeMap::new(),
+            notes_seen_version: env!("CARGO_PKG_VERSION").into(),
+            prefs: crate::lesson::TeacherPrefs::default(),
         }
+    }
+
+    /// Versions that did not ask for the name left no mark: a lab with PCs or with another name
+    /// than the default is not asked again.
+    pub fn lab_is_named(&self) -> bool {
+        self.prefs.lab_named || !self.hosts.is_empty() || self.lab_name != DEFAULT_LAB_NAME
     }
 
     /// Adds an alert, keeping the list bounded (`MAX_ALERTS`).
@@ -285,19 +314,23 @@ impl ServerHub {
         }
     }
 
-    /// Resolves a CLI/MCP host reference: exact id first, then case-insensitive id, hostname or alias.
+    /// Resolves a CLI/MCP host reference: the id, then the teacher's alias, then the hostname. A
+    /// name of several PCs is refused: hostnames are reported by the PCs themselves, so one could
+    /// otherwise draw commands meant for another (OWASP A01).
     fn find_host_id(&self, reference: &str) -> Option<String> {
         if self.hosts.contains_key(reference) {
             return Some(reference.to_owned());
         }
-        self.hosts
-            .values()
-            .find(|h| {
-                h.id.eq_ignore_ascii_case(reference)
-                    || h.hostname.eq_ignore_ascii_case(reference)
-                    || (!h.alias.is_empty() && h.alias.eq_ignore_ascii_case(reference))
-            })
-            .map(|h| h.id.clone())
+        let names: [fn(&HostRecord) -> &str; 3] =
+            [|h| h.id.as_str(), |h| h.alias.as_str(), |h| h.hostname.as_str()];
+        for name in names {
+            let mut hits =
+                self.hosts.values().filter(|h| !name(h).is_empty() && name(h).eq_ignore_ascii_case(reference));
+            if let Some(hit) = hits.next() {
+                return hits.next().is_none().then(|| hit.id.clone());
+            }
+        }
+        None
     }
 
     /// Resolves targets strictly: empty target selection is ALWAYS rejected (plan.md §9.1).
@@ -323,22 +356,6 @@ impl ServerHub {
         let mut list: Vec<String> = out.into_iter().collect();
         list.sort();
         Ok(list)
-    }
-
-    /// Idempotent lock/unlock across resolved targets with audit entry.
-    pub fn set_lock(&mut self, actor: &str, sel: &TargetSelector, locked: bool, dry_run: bool) -> Result<Vec<String>, HubError> {
-        let targets = self.resolve_targets(sel)?;
-        if !dry_run {
-            for id in &targets {
-                if let Some(h) = self.hosts.get_mut(id)
-                    && h.online
-                {
-                    h.locked = locked;
-                }
-            }
-            self.audit.record(actor, if locked { "lock" } else { "unlock" }, targets.clone(), "ok");
-        }
-        Ok(targets)
     }
 
     /// Records or clears sticky unauthorized freeze-disable alerts (plan.md §13).
@@ -509,6 +526,9 @@ mod tests {
             hub.replace_blocked_sites("admin", &too_many),
             Err(HubError::Validation(ValidationError::SiteListTooLarge(_)))
         ));
+        // The documented maximum itself is accepted (it travels in the frame payload).
+        assert!(hub.replace_blocked_sites("admin", &too_many[1..]).is_ok());
+        assert_eq!(hub.blocked_sites.len(), elab_proto::MAX_SITE_LIST_LEN);
 
         for i in 0..600 {
             let id = format!("PC-{i:03}");
@@ -527,6 +547,31 @@ mod tests {
             );
         }
         assert!(hub.alerts.len() <= 500);
+    }
+
+    #[test]
+    fn only_a_new_lab_is_asked_for_its_name() {
+        let mut hub = ServerHub::new(DEFAULT_LAB_NAME, "adm", "mcp");
+        assert!(!hub.lab_is_named());
+        hub.prefs.lab_named = true;
+        assert!(hub.lab_is_named(), "the default name can be the answer");
+        hub.prefs.lab_named = false;
+        hub.upsert_host(HostRecord::enrolled("PC-01", "PC-01", "01", "aabb"));
+        assert!(hub.lab_is_named());
+        assert!(ServerHub::new("Zemin Kat", "adm", "mcp").lab_is_named());
+    }
+
+    #[test]
+    fn a_pc_cannot_draw_commands_meant_for_another_by_its_hostname() {
+        let mut hub = ServerHub::new("BT Lab 1", "adm", "mcp");
+        for (id, hostname) in [("PC-01", "LAB-A"), ("PC-02", "pc-01"), ("PC-03", "LAB-C"), ("PC-04", "lab-c")] {
+            hub.upsert_host(HostRecord::enrolled(id, hostname, "01", &format!("{id:0>64}")));
+        }
+        hub.hosts.get_mut("PC-03").unwrap().alias = "lab-a".into();
+        assert_eq!(hub.find_host_id("pc-01").as_deref(), Some("PC-01"), "the id wins");
+        assert_eq!(hub.find_host_id("Lab-A").as_deref(), Some("PC-03"), "then the teacher's name");
+        assert_eq!(hub.find_host_id("LAB-C"), None, "two PCs claim it");
+        assert_eq!(hub.find_host_id(""), None);
     }
 
     #[test]

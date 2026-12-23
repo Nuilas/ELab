@@ -83,7 +83,7 @@ pub enum FreezePlanStep {
 pub enum FreezePlanError {
     #[error("UWF bu Windows baskısında desteklenmiyor (Pro / Pro Education)")]
     UnsupportedEdition,
-    #[error("karar verilmeyen ek birimler var: {0:?}")]
+    #[error("{prefix} {0:?}", prefix = elab_proto::messages::UNDECIDED_VOLUMES_PREFIX)]
     UndecidedVolumes(Vec<String>),
     #[error("C: birimi açık bırakılamaz")]
     CannotExcludeC,

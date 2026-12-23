@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ELab Phase 1b screen streaming: 64x64 lossless zstd tiles with
-//! AES-256-GCM authenticated encryption and sliding-window replay protection.
+//! AES-256-GCM authenticated encryption, sliding-window replay protection and the teacher's
+//! Ed25519 batch signature (`auth`).
 
 #![forbid(unsafe_code)]
 
-use std::io::Read;
+mod auth;
+pub mod pixels;
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
+pub use auth::{BatchSigner, MAX_BATCH, MAX_TRAILER_LEN};
+
 pub const TILE_SIZE: u16 = 64;
 pub const MAX_TILE_BGRA_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 4;
 /// Maximum compressed payload that still fits inside a single 1500-byte Ethernet/Wi-Fi
-/// UDP datagram without IP fragmentation: 12B nonce + 8B header + 1320B payload + 16B GCM tag = 1356B.
-pub const MAX_SINGLE_MTU_PAYLOAD: usize = 1320;
+/// UDP datagram without IP fragmentation: 12B nonce + 8B header + 1200B payload + 16B GCM tag +
+/// at most 146B signature trailer = 1382B.
+pub const MAX_SINGLE_MTU_PAYLOAD: usize = 1200;
 /// Magic `x` value in the 8-byte encrypted inner header marking an H.264 Annex-B video chunk.
 /// Real tile `x` coordinates are <= 3840, so `0xFFFF` can never collide with a valid tile.
 pub const H264_MAGIC_X: u16 = 0xFFFF;
 /// High bit of the `h` field in an H.264 chunk header indicating an IDR keyframe access unit.
 pub const H264_KEYFRAME_FLAG: u16 = 0x8000;
-/// Hard cap on chunks per H.264 access unit (~675 KB max, prevents OOM DoS on corrupted headers).
+/// Hard cap on chunks per H.264 access unit (~614 KB max, prevents OOM DoS on corrupted headers).
 pub const MAX_H264_CHUNKS_PER_FRAME: u16 = 512;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub enum StreamError {
     PacketTooShort,
     #[error("AES-GCM authentication failed — packet dropped before parsing")]
     AuthFailed,
+    #[error("packet is not signed by the teacher")]
+    SignatureInvalid,
     #[error("replayed or out-of-window sequence number: {0}")]
     ReplayDetected(u64),
     #[error("tile out of screen bounds")]
@@ -97,54 +104,53 @@ impl ReplayWindow {
     }
 }
 
-/// Seals a multicast datagram with AES-256-GCM: `4B session_tag | 8B seq (BE) | ciphertext+tag`.
-/// Returns an error instead of panicking: a network path must never take the broadcaster down.
-pub fn try_seal_packet(
-    key: &[u8; 32],
+/// Appends one sealed datagram to `out`: `4B session_tag | 8B seq (BE) | ciphertext | 16B tag`,
+/// where the plaintext is the four header fields followed by `payload`. Returns an error instead
+/// of panicking (a network path must never take the broadcaster down) and then leaves `out` as it was.
+fn seal_into(
+    cipher: &Aes256Gcm,
     session_tag: [u8; 4],
     seq: u64,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, StreamError> {
-    let cipher = Aes256Gcm::new(key.into());
+    header: [u16; 4],
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), StreamError> {
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[..4].copy_from_slice(&session_tag);
     nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-        .map_err(|_| StreamError::EncryptFailed)?;
-    let mut out = Vec::with_capacity(12 + ct.len());
+
+    let start = out.len();
+    out.reserve(12 + 8 + payload.len() + 16);
     out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    for v in header {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    match cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), b"", &mut out[start + 12..]) {
+        Ok(tag) => {
+            out.extend_from_slice(tag.as_slice());
+            Ok(())
+        }
+        Err(_) => {
+            out.truncate(start);
+            Err(StreamError::EncryptFailed)
+        }
+    }
 }
 
-/// Verifies AES-256-GCM tag FIRST and checks replay window BEFORE any inner payload parsing (OWASP).
-pub fn open_packet(
-    key: &[u8; 32],
-    expected_session_tag: [u8; 4],
-    replay: &mut ReplayWindow,
-    datagram: &[u8],
-) -> Result<(u64, Vec<u8>), StreamError> {
-    if datagram.len() < 12 + 16 {
-        return Err(StreamError::PacketTooShort);
+/// JPEG at quality 75, or 55 when that does not fit a single datagram. `false` = not encodable.
+fn encode_jpeg_tile(out: &mut Vec<u8>, bgra: &[u8], w: u16, h: u16) -> bool {
+    for quality in [75, 55] {
+        out.clear();
+        let encoder = jpeg_encoder::Encoder::new(&mut *out, quality);
+        if encoder.encode(bgra, w, h, jpeg_encoder::ColorType::Bgra).is_err() {
+            return false;
+        }
+        if out.len() <= MAX_SINGLE_MTU_PAYLOAD {
+            break;
+        }
     }
-    if datagram[..4] != expected_session_tag {
-        return Err(StreamError::AuthFailed);
-    }
-    // Fixed 8-byte slice (length already checked above): no `unwrap()` in a network path.
-    let mut seq_bytes = [0u8; 8];
-    seq_bytes.copy_from_slice(&datagram[4..12]);
-    let seq = u64::from_be_bytes(seq_bytes);
-    // Cheap read-only replay drop BEFORE decryption; the state change stays after the tag check.
-    if replay.is_rejected(seq) {
-        return Err(StreamError::ReplayDetected(seq));
-    }
-    let cipher = Aes256Gcm::new(key.into());
-    let pt = cipher
-        .decrypt(Nonce::from_slice(&datagram[..12]), &datagram[12..])
-        .map_err(|_| StreamError::AuthFailed)?;
-    replay.check_and_record(seq)?;
-    Ok((seq, pt))
+    true
 }
 
 /// Reusable teacher-side hybrid tile encoder + AES-256-GCM sealer.
@@ -194,84 +200,23 @@ impl StreamSealer {
             return Err(StreamError::TileOutOfBounds);
         }
 
-        let (use_jpeg, zstd_len) = if prefer_jpeg {
-            self.jpeg_buf.clear();
-            let ok_75 = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, 75)
-                .encode(bgra, w, h, jpeg_encoder::ColorType::Bgra)
-                .is_ok();
-            if ok_75 && self.jpeg_buf.len() > MAX_SINGLE_MTU_PAYLOAD {
-                self.jpeg_buf.clear();
-                let _ = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, 55)
-                    .encode(bgra, w, h, jpeg_encoder::ColorType::Bgra);
-            }
-            if !self.jpeg_buf.is_empty() && self.jpeg_buf.starts_with(&[0xFF, 0xD8]) {
-                (true, 0)
-            } else {
-                let z = self
-                    .compressor
-                    .compress_to_buffer(bgra, &mut self.zstd_buf)
-                    .map_err(|e| StreamError::Zstd(e.to_string()))?;
-                (false, z)
-            }
-        } else {
-            let zstd_len = self
+        let mut zstd_len = 0;
+        let mut use_jpeg = prefer_jpeg && encode_jpeg_tile(&mut self.jpeg_buf, bgra, w, h);
+        if !use_jpeg {
+            zstd_len = self
                 .compressor
                 .compress_to_buffer(bgra, &mut self.zstd_buf)
                 .map_err(|e| StreamError::Zstd(e.to_string()))?;
-            let use_jpeg = if zstd_len > MAX_SINGLE_MTU_PAYLOAD {
-                self.jpeg_buf.clear();
-                let ok_75 = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, 75)
-                    .encode(bgra, w, h, jpeg_encoder::ColorType::Bgra)
-                    .is_ok();
-                if ok_75 && self.jpeg_buf.len() > MAX_SINGLE_MTU_PAYLOAD {
-                    self.jpeg_buf.clear();
-                    let _ = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, 55)
-                        .encode(bgra, w, h, jpeg_encoder::ColorType::Bgra);
-                }
-                !self.jpeg_buf.is_empty()
-                    && self.jpeg_buf.starts_with(&[0xFF, 0xD8])
-                    && self.jpeg_buf.len() < zstd_len
-            } else {
-                false
-            };
-            (use_jpeg, zstd_len)
-        };
-        let payload: &[u8] = if use_jpeg {
-            self.jpeg_buf.as_slice()
-        } else {
-            &self.zstd_buf[..zstd_len]
-        };
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&self.session_tag);
-        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-
-        let start = out.len();
-        out.reserve(12 + 8 + payload.len() + 16);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&x.to_be_bytes());
-        out.extend_from_slice(&y.to_be_bytes());
-        out.extend_from_slice(&w.to_be_bytes());
-        out.extend_from_slice(&h.to_be_bytes());
-        out.extend_from_slice(payload);
-
-        match self.cipher.encrypt_in_place_detached(
-            Nonce::from_slice(&nonce_bytes),
-            b"",
-            &mut out[start + 12..],
-        ) {
-            Ok(tag) => {
-                out.extend_from_slice(tag.as_slice());
-                Ok(use_jpeg)
-            }
-            Err(_) => {
-                out.truncate(start);
-                Err(StreamError::EncryptFailed)
-            }
+            use_jpeg = zstd_len > MAX_SINGLE_MTU_PAYLOAD
+                && encode_jpeg_tile(&mut self.jpeg_buf, bgra, w, h)
+                && self.jpeg_buf.len() < zstd_len;
         }
+        let payload = if use_jpeg { &self.jpeg_buf[..] } else { &self.zstd_buf[..zstd_len] };
+        seal_into(&self.cipher, self.session_tag, seq, [x, y, w, h], payload, out)?;
+        Ok(use_jpeg)
     }
 
-    /// Compresses a single `w x h` BGRA tile (lossless zstd when <= 1320 B, else JPEG q=75/55
+    /// Compresses a single `w x h` BGRA tile (lossless zstd when it fits, else JPEG q=75/55
     /// so the datagram fits in a single MTU without IP fragmentation) and seals it with
     /// AES-256-GCM directly into `out` (`[12B nonce | ciphertext | 16B tag]`).
     #[allow(clippy::too_many_arguments)]
@@ -286,6 +231,35 @@ impl StreamSealer {
         out: &mut Vec<u8>,
     ) -> Result<(), StreamError> {
         self.seal_tile_into_hint(seq, x, y, w, h, bgra, false, out).map(|_| ())
+    }
+
+    /// Lossless-only variant of [`Self::seal_tile_into`]: returns `Ok(false)` and writes nothing if
+    /// the zstd payload does not fit a single MTU, so the caller can split the tile and retry.
+    /// A 16x16 tile (1 KiB raw) always fits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_seal_tile_lossless_into(
+        &mut self,
+        seq: u64,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        bgra: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, StreamError> {
+        let expected = (w as usize) * (h as usize) * 4;
+        if w == 0 || h == 0 || w > TILE_SIZE || h > TILE_SIZE || bgra.len() != expected {
+            return Err(StreamError::TileOutOfBounds);
+        }
+        let len = self
+            .compressor
+            .compress_to_buffer(bgra, &mut self.zstd_buf)
+            .map_err(|e| StreamError::Zstd(e.to_string()))?;
+        if len > MAX_SINGLE_MTU_PAYLOAD {
+            return Ok(false);
+        }
+        seal_into(&self.cipher, self.session_tag, seq, [x, y, w, h], &self.zstd_buf[..len], out)?;
+        Ok(true)
     }
 
     /// Seals one encrypted single-MTU H.264 Annex-B chunk directly into `out`.
@@ -309,83 +283,20 @@ impl StreamSealer {
         {
             return Err(StreamError::CorruptPayload);
         }
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&self.session_tag);
-        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-
         let flags_total = chunk_total | if is_keyframe { H264_KEYFRAME_FLAG } else { 0 };
-        let start = out.len();
-        out.reserve(12 + 8 + chunk.len() + 16);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&H264_MAGIC_X.to_be_bytes());
-        out.extend_from_slice(&frame_id.to_be_bytes());
-        out.extend_from_slice(&chunk_idx.to_be_bytes());
-        out.extend_from_slice(&flags_total.to_be_bytes());
-        out.extend_from_slice(chunk);
-
-        match self.cipher.encrypt_in_place_detached(
-            Nonce::from_slice(&nonce_bytes),
-            b"",
-            &mut out[start + 12..],
-        ) {
-            Ok(tag) => {
-                out.extend_from_slice(tag.as_slice());
-                Ok(())
-            }
-            Err(_) => {
-                out.truncate(start);
-                Err(StreamError::EncryptFailed)
-            }
-        }
+        let header = [H264_MAGIC_X, frame_id, chunk_idx, flags_total];
+        seal_into(&self.cipher, self.session_tag, seq, header, chunk, out)
     }
 
     /// Seals a 36-byte authenticated `EndOfFrame` marker (`x=0, y=0, w=0, h=0`, empty payload)
     /// directly into `out` so the student viewer swaps its staging framebuffer into the visible
     /// framebuffer atomically with zero mid-frame tearing.
     pub fn seal_eof_into(&mut self, seq: u64, out: &mut Vec<u8>) -> Result<(), StreamError> {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..4].copy_from_slice(&self.session_tag);
-        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-
-        let start = out.len();
-        out.reserve(12 + 8 + 16);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&[0u8; 8]);
-
-        match self.cipher.encrypt_in_place_detached(
-            Nonce::from_slice(&nonce_bytes),
-            b"",
-            &mut out[start + 12..],
-        ) {
-            Ok(tag) => {
-                out.extend_from_slice(tag.as_slice());
-                Ok(())
-            }
-            Err(_) => {
-                out.truncate(start);
-                Err(StreamError::EncryptFailed)
-            }
-        }
-    }
-
-    /// Compresses a single `w x h` BGRA tile (zstd level 1) and seals it with AES-256-GCM
-    /// using the exact wire format of `TilePacket::to_bytes()` + `try_seal_packet()`.
-    pub fn seal_tile(
-        &mut self,
-        seq: u64,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-        bgra: &[u8],
-    ) -> Result<Vec<u8>, StreamError> {
-        let mut out = Vec::with_capacity(12 + 8 + 16 + MAX_TILE_BGRA_BYTES / 2);
-        self.seal_tile_into(seq, x, y, w, h, bgra, &mut out)?;
-        Ok(out)
+        seal_into(&self.cipher, self.session_tag, seq, [0; 4], &[], out)
     }
 }
 
-/// Authenticated, bounds-checked, decompressed 64x64 BGRA tile from [`StreamOpener::open_tile`].
+/// Authenticated, bounds-checked, decompressed 64x64 BGRA tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedTile {
     pub seq: u64,
@@ -505,9 +416,24 @@ pub struct StreamOpener {
     expected_session_tag: [u8; 4],
     replay: ReplayWindow,
     decompressor: zstd::bulk::Decompressor<'static>,
+    /// `Some` for a real broadcast: packets without the teacher's signature are dropped.
+    verifier: Option<auth::BatchVerifier>,
 }
 
 impl StreamOpener {
+    /// Opener for a live broadcast. The session key is shared by the whole class, so only the
+    /// teacher's signature proves where a packet comes from.
+    pub fn new_signed(
+        key: &[u8; 32],
+        expected_session_tag: [u8; 4],
+        teacher_public_key: &[u8; 32],
+    ) -> Result<Self, StreamError> {
+        let mut opener = Self::new(key, expected_session_tag)?;
+        opener.verifier = Some(auth::BatchVerifier::new(teacher_public_key)?);
+        Ok(opener)
+    }
+
+    /// Opener without a signature check: proves only that the sender knows the session key.
     pub fn new(key: &[u8; 32], expected_session_tag: [u8; 4]) -> Result<Self, StreamError> {
         let decompressor = zstd::bulk::Decompressor::new()
             .map_err(|e| StreamError::Zstd(e.to_string()))?;
@@ -516,10 +442,11 @@ impl StreamOpener {
             expected_session_tag,
             replay: ReplayWindow::default(),
             decompressor,
+            verifier: None,
         })
     }
 
-    /// Verifies AES-256-GCM tag and replay window FIRST, then dispatches either an H.264 video
+    /// Verifies AES-256-GCM tag, signature and replay window FIRST, then dispatches either an H.264 video
     /// chunk (`x == 0xFFFF`), an `EndOfFrame` marker (`[0; 8]`), or a bounded hybrid tile.
     pub fn open_packet_event(
         &mut self,
@@ -527,6 +454,12 @@ impl StreamOpener {
         screen_w: u16,
         screen_h: u16,
     ) -> Result<StreamEvent, StreamError> {
+        let (datagram, trailer) = if self.verifier.is_some() {
+            let (sealed, trailer) = auth::split_trailer(datagram)?;
+            (sealed, Some(trailer))
+        } else {
+            (datagram, None)
+        };
         if datagram.len() < 12 + 16 {
             return Err(StreamError::PacketTooShort);
         }
@@ -543,6 +476,10 @@ impl StreamOpener {
             .cipher
             .decrypt(Nonce::from_slice(&datagram[..12]), &datagram[12..])
             .map_err(|_| StreamError::AuthFailed)?;
+        // Before the replay window: a student's packet must not use up the teacher's numbers.
+        if let (Some(verifier), Some(trailer)) = (&mut self.verifier, &trailer) {
+            verifier.verify(datagram, trailer)?;
+        }
         self.replay.check_and_record(seq)?;
 
         if plain.len() < 8 {
@@ -621,210 +558,125 @@ impl StreamOpener {
         }
         Ok(StreamEvent::Tile(DecodedTile { seq, x, y, w, h, bgra: out }))
     }
-
-    /// Verifies AES-256-GCM tag and replay window FIRST, then bounds-checks and decompresses
-    /// the 64x64 BGRA tile (anti-zip-bomb).
-    pub fn open_tile(
-        &mut self,
-        datagram: &[u8],
-        screen_w: u16,
-        screen_h: u16,
-    ) -> Result<DecodedTile, StreamError> {
-        match self.open_packet_event(datagram, screen_w, screen_h)? {
-            StreamEvent::Tile(t) => Ok(t),
-            StreamEvent::EndOfFrame { seq } => {
-                Ok(DecodedTile { seq, x: 0, y: 0, w: 0, h: 0, bgra: Vec::new() })
-            }
-            StreamEvent::H264Chunk { .. } => Err(StreamError::CorruptPayload),
-        }
-    }
-}
-
-/// Lossless 64x64 tile message with strict screen bounds and decompression-bomb checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TilePacket {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16,
-    pub zstd_bgra: Vec<u8>,
-}
-
-impl TilePacket {
-    pub fn encode_bgra(x: u16, y: u16, w: u16, h: u16, bgra: &[u8]) -> Result<Self, StreamError> {
-        let expected = (w as usize) * (h as usize) * 4;
-        if w == 0 || h == 0 || w > TILE_SIZE || h > TILE_SIZE || bgra.len() != expected {
-            return Err(StreamError::TileOutOfBounds);
-        }
-        let zstd_bgra = zstd::bulk::compress(bgra, 3).map_err(|e| StreamError::Zstd(e.to_string()))?;
-        Ok(Self { x, y, w, h, zstd_bgra })
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.zstd_bgra.len());
-        out.extend_from_slice(&self.x.to_be_bytes());
-        out.extend_from_slice(&self.y.to_be_bytes());
-        out.extend_from_slice(&self.w.to_be_bytes());
-        out.extend_from_slice(&self.h.to_be_bytes());
-        out.extend_from_slice(&self.zstd_bgra);
-        out
-    }
-
-    /// Parses and safely decompresses a tile, bounding output size to `w*h*4` (anti-zip-bomb).
-    pub fn decode_bounded(
-        bytes: &[u8],
-        screen_w: u16,
-        screen_h: u16,
-    ) -> Result<(u16, u16, u16, u16, Vec<u8>), StreamError> {
-        if bytes.len() < 8 {
-            return Err(StreamError::CorruptPayload);
-        }
-        let x = u16::from_be_bytes([bytes[0], bytes[1]]);
-        let y = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let w = u16::from_be_bytes([bytes[4], bytes[5]]);
-        let h = u16::from_be_bytes([bytes[6], bytes[7]]);
-        if w == 0
-            || h == 0
-            || w > TILE_SIZE
-            || h > TILE_SIZE
-            || usize::from(x) + usize::from(w) > usize::from(screen_w)
-            || usize::from(y) + usize::from(h) > usize::from(screen_h)
-        {
-            return Err(StreamError::TileOutOfBounds);
-        }
-        let expected_len = (w as usize) * (h as usize) * 4;
-        if expected_len > MAX_TILE_BGRA_BYTES {
-            return Err(StreamError::DecompressionBomb);
-        }
-        let mut decoder = zstd::stream::read::Decoder::new(&bytes[8..])
-            .map_err(|e| StreamError::Zstd(e.to_string()))?;
-        let mut limited = (&mut decoder).take((expected_len + 1) as u64);
-        let mut out = Vec::with_capacity(expected_len);
-        limited
-            .read_to_end(&mut out)
-            .map_err(|e| StreamError::Zstd(e.to_string()))?;
-        if out.len() > expected_len {
-            return Err(StreamError::DecompressionBomb);
-        }
-        if out.len() != expected_len {
-            return Err(StreamError::CorruptPayload);
-        }
-        Ok((x, y, w, h, out))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const KEY: [u8; 32] = [0x33; 32];
+    const TAG: [u8; 4] = [1, 2, 3, 4];
+
+    fn seal_tile(s: &mut StreamSealer, seq: u64, x: u16, bgra: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        s.seal_tile_into(seq, x, 0, 16, 16, bgra, &mut out).unwrap();
+        out
+    }
+
+    fn open_tile(o: &mut StreamOpener, datagram: &[u8], screen_w: u16) -> Result<DecodedTile, StreamError> {
+        match o.open_packet_event(datagram, screen_w, 1080)? {
+            StreamEvent::Tile(t) => Ok(t),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn is_rejected_is_read_only_and_guards_forged_high_sequences() {
-        let key = [0x5au8; 32];
-        let tag = [9, 9, 9, 9];
-        let good = try_seal_packet(&key, tag, 10, b"a").unwrap();
-        let mut replay = ReplayWindow::default();
-        assert!(!replay.is_rejected(10)); // fresh window accepts
-        let _ = open_packet(&key, tag, &mut replay, &good).unwrap();
+    fn forged_high_sequence_does_not_move_the_replay_window() {
+        let mut sealer = StreamSealer::new(&KEY, TAG).unwrap();
+        let mut opener = StreamOpener::new(&KEY, TAG).unwrap();
+        let bgra = vec![0x10u8; 16 * 16 * 4];
+        let good = seal_tile(&mut sealer, 10, 0, &bgra);
+        assert!(!opener.replay.is_rejected(10)); // fresh window accepts
+        open_tile(&mut opener, &good, 1920).unwrap();
         // Window now at 10 (64 slots): unseen older seqs are still acceptable, 10 itself is spent.
-        assert!(!replay.is_rejected(4));
-        assert!(replay.is_rejected(10));
+        assert!(!opener.replay.is_rejected(4));
+        assert!(opener.replay.is_rejected(10));
         // Read-only: looking ahead must not consume the slot.
-        assert!(!replay.is_rejected(11));
-        assert!(!replay.is_rejected(11));
-        let next = try_seal_packet(&key, tag, 11, b"b").unwrap();
-        assert!(open_packet(&key, tag, &mut replay, &next).is_ok());
-        // A forged datagram carrying a huge seq is dropped before decrypting and leaves the
-        // window untouched (otherwise an unauthenticated attacker could DoS the broadcast).
+        assert!(!opener.replay.is_rejected(11));
+        assert!(open_tile(&mut opener, &seal_tile(&mut sealer, 11, 0, &bgra), 1920).is_ok());
+        // A forged datagram carrying a huge seq fails authentication and leaves the window
+        // untouched (otherwise an attacker without the key could DoS the broadcast).
         let mut forged = good.clone();
         forged[4..12].copy_from_slice(&4_000_000_000u64.to_be_bytes());
-        assert_eq!(
-            open_packet(&key, tag, &mut replay, &forged),
-            Err(StreamError::AuthFailed)
-        );
-        assert_eq!(replay.highest_seq, 11);
+        assert_eq!(open_tile(&mut opener, &forged, 1920), Err(StreamError::AuthFailed));
+        assert_eq!(opener.replay.highest_seq, 11);
     }
 
     #[test]
-    fn rejects_corrupt_gcm_tag_and_replay_packets() {
-        let key = [0x11u8; 32];
-        let tag = [1, 2, 3, 4];
-        let mut pkt = try_seal_packet(&key, tag, 42, b"tile-payload").unwrap();
-        let mut replay = ReplayWindow::default();
-        let (seq, pt) = open_packet(&key, tag, &mut replay, &pkt).unwrap();
-        assert_eq!(seq, 42);
-        assert_eq!(pt, b"tile-payload");
+    fn classmate_with_the_session_key_cannot_forge_or_silence_the_broadcast() {
+        let teacher = BatchSigner::from_seed(&[1; 32]);
+        let student = BatchSigner::from_seed(&[2; 32]);
+        let mut sealer = StreamSealer::new(&KEY, TAG).unwrap();
+        let mut opener = StreamOpener::new_signed(&KEY, TAG, &teacher.public_key()).unwrap();
+        let bgra = vec![0x10u8; 16 * 16 * 4];
+        let sign = |s: &BatchSigner, pkt: &[u8]| [pkt, &s.sign_batch(&[pkt])[0]].concat();
 
-        // Replay rejected
-        assert_eq!(open_packet(&key, tag, &mut replay, &pkt), Err(StreamError::ReplayDetected(42)));
+        let first = seal_tile(&mut sealer, 1, 0, &bgra);
+        assert!(open_tile(&mut opener, &sign(&teacher, &first), 1920).is_ok());
 
-        // Corrupt tag rejected BEFORE parsing (fresh seq: a spent one is dropped as a replay first)
-        pkt = try_seal_packet(&key, tag, 43, b"tile-payload").unwrap();
-        let last = pkt.len() - 1;
-        pkt[last] ^= 0xFF;
-        assert_eq!(open_packet(&key, tag, &mut replay, &pkt), Err(StreamError::AuthFailed));
-    }
-
-    #[test]
-    fn rejects_out_of_bounds_tile_and_zstd_decompression_bomb() {
-        let bgra = vec![0xAAu8; 16 * 16 * 4];
-        let tile = TilePacket::encode_bgra(1910, 0, 16, 16, &bgra).unwrap();
-        // 1910 + 16 > 1920 -> out of bounds
+        // Correct AES key, highest possible number, but no or a wrong signature.
+        let fake = seal_tile(&mut sealer, u64::MAX, 0, &bgra);
+        assert!(open_tile(&mut opener, &fake, 1920).is_err());
         assert_eq!(
-            TilePacket::decode_bounded(&tile.to_bytes(), 1920, 1080),
-            Err(StreamError::TileOutOfBounds)
+            open_tile(&mut opener, &sign(&student, &fake), 1920),
+            Err(StreamError::SignatureInvalid)
         );
 
-        // Bomb: claim 4x4 tile (64 bytes) but compress 4096 bytes
-        let huge = vec![0u8; 4096];
-        let zstd_huge = zstd::bulk::compress(&huge, 3).unwrap();
-        let mut crafted = Vec::new();
-        crafted.extend_from_slice(&0u16.to_be_bytes());
-        crafted.extend_from_slice(&0u16.to_be_bytes());
-        crafted.extend_from_slice(&4u16.to_be_bytes());
-        crafted.extend_from_slice(&4u16.to_be_bytes());
-        crafted.extend_from_slice(&zstd_huge);
-        assert_eq!(
-            TilePacket::decode_bounded(&crafted, 1920, 1080),
-            Err(StreamError::DecompressionBomb)
-        );
+        // The forged number was not recorded, so the teacher's next packet still arrives.
+        let next = seal_tile(&mut sealer, 2, 0, &bgra);
+        assert!(open_tile(&mut opener, &sign(&teacher, &next), 1920).is_ok());
     }
 
     #[test]
     fn stream_sealer_and_opener_enforce_auth_replay_bounds_and_zip_bomb() {
-        let key = [0x33u8; 32];
-        let tag = [1, 2, 3, 4];
-        let mut sealer = StreamSealer::new(&key, tag).unwrap();
-        let mut opener = StreamOpener::new(&key, tag).unwrap();
+        let mut sealer = StreamSealer::new(&KEY, TAG).unwrap();
+        let mut opener = StreamOpener::new(&KEY, TAG).unwrap();
 
         let bgra = vec![0x77u8; 16 * 16 * 4];
-        let dgram = sealer.seal_tile(1, 0, 0, 16, 16, &bgra).unwrap();
-        let tile = opener.open_tile(&dgram, 1920, 1080).unwrap();
+        let dgram = seal_tile(&mut sealer, 1, 0, &bgra);
+        let tile = open_tile(&mut opener, &dgram, 1920).unwrap();
         assert_eq!((tile.seq, tile.x, tile.y, tile.w, tile.h), (1, 0, 0, 16, 16));
         assert_eq!(tile.bgra, bgra);
 
         // Replay must be rejected
-        assert_eq!(opener.open_tile(&dgram, 1920, 1080), Err(StreamError::ReplayDetected(1)));
+        assert_eq!(open_tile(&mut opener, &dgram, 1920), Err(StreamError::ReplayDetected(1)));
 
         // Corrupt GCM tag must be rejected (fresh seq: a spent one is dropped as a replay first)
-        let mut tampered = sealer.seal_tile(3, 0, 0, 16, 16, &bgra).unwrap();
+        let mut tampered = seal_tile(&mut sealer, 3, 0, &bgra);
         *tampered.last_mut().unwrap() ^= 0xFF;
-        assert_eq!(opener.open_tile(&tampered, 1920, 1080), Err(StreamError::AuthFailed));
+        assert_eq!(open_tile(&mut opener, &tampered, 1920), Err(StreamError::AuthFailed));
 
         // Near-u16::MAX bounds check must reject (x=65527, w=16, screen_w=65535). x=0xFFFF itself
         // is the H.264 chunk marker (H264_MAGIC_X), so it cannot be used as a tile coordinate.
-        let oob = sealer.seal_tile(2, u16::MAX - 8, 0, 16, 16, &bgra).unwrap();
-        assert_eq!(opener.open_tile(&oob, u16::MAX, 1080), Err(StreamError::TileOutOfBounds));
+        let oob = seal_tile(&mut sealer, 2, u16::MAX - 8, &bgra);
+        assert_eq!(open_tile(&mut opener, &oob, u16::MAX), Err(StreamError::TileOutOfBounds));
 
         // Zip bomb: 4x4 header (64B) with 4096B compressed payload
-        let huge = vec![0u8; 4096];
-        let zstd_huge = zstd::bulk::compress(&huge, 1).unwrap();
-        let mut crafted = Vec::new();
-        crafted.extend_from_slice(&0u16.to_be_bytes());
-        crafted.extend_from_slice(&0u16.to_be_bytes());
-        crafted.extend_from_slice(&4u16.to_be_bytes());
-        crafted.extend_from_slice(&4u16.to_be_bytes());
-        crafted.extend_from_slice(&zstd_huge);
-        let bomb = try_seal_packet(&key, tag, 3, &crafted).unwrap();
-        assert_eq!(opener.open_tile(&bomb, 1920, 1080), Err(StreamError::DecompressionBomb));
+        let zstd_huge = zstd::bulk::compress(&vec![0u8; 4096], 1).unwrap();
+        let mut bomb = Vec::new();
+        seal_into(&sealer.cipher, TAG, 3, [0, 0, 4, 4], &zstd_huge, &mut bomb).unwrap();
+        assert_eq!(open_tile(&mut opener, &bomb, 1920), Err(StreamError::DecompressionBomb));
+    }
+
+    #[test]
+    fn noisy_tile_is_sent_as_jpeg_unless_lossless_is_asked() {
+        let mut sealer = StreamSealer::new(&KEY, TAG).unwrap();
+        let mut state = 1u32;
+        let noise: Vec<u8> = (0..32 * 32 * 4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut out = Vec::new();
+        for prefer_jpeg in [false, true] {
+            assert_eq!(sealer.seal_tile_into_hint(1, 0, 0, 32, 32, &noise, prefer_jpeg, &mut out), Ok(true));
+        }
+        let before = out.len();
+        assert_eq!(sealer.try_seal_tile_lossless_into(3, 0, 0, 32, 32, &noise, &mut out), Ok(false));
+        assert_eq!(out.len(), before);
+        // A flat tile stays lossless.
+        let flat = vec![9u8; 32 * 32 * 4];
+        assert_eq!(sealer.seal_tile_into_hint(4, 0, 0, 32, 32, &flat, false, &mut out), Ok(false));
     }
 }

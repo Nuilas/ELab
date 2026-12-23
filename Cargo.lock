@@ -819,6 +819,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
 ]
 
@@ -884,8 +885,9 @@ dependencies = [
 
 [[package]]
 name = "elab-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "chrono",
  "clap",
  "elab-proto",
  "serde_json",
@@ -893,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "elab-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "chrono",
@@ -919,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "elab-netcheck"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "elab-proto",
@@ -929,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "elab-pki"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -939,7 +941,6 @@ dependencies = [
  "rand",
  "rcgen",
  "rustls",
- "rustls-pemfile",
  "serde",
  "sha2",
  "spake2",
@@ -950,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "elab-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "idna",
  "serde",
@@ -960,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "elab-server-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -985,14 +986,14 @@ dependencies = [
 
 [[package]]
 name = "elab-server-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "elab-pki",
  "elab-proto",
  "elab-server-core",
+ "elab-stream",
  "elab-update",
- "procwatch",
  "rune",
  "rune-kit-core",
  "serde_json",
@@ -1002,10 +1003,12 @@ dependencies = [
 
 [[package]]
 name = "elab-stream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
+ "ed25519-dalek",
  "jpeg-encoder",
+ "sha2",
  "thiserror 2.0.21",
  "zstd",
  "zune-core",
@@ -1014,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "elab-update"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1028,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "elab-updater"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "elab-update",
@@ -2542,6 +2545,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "percent-encoding",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2582,6 +2608,7 @@ dependencies = [
  "png",
  "procwatch",
  "raw-window-handle",
+ "rfd",
  "rune-a11y",
  "rune-core",
  "rune-edit",
@@ -3033,15 +3060,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

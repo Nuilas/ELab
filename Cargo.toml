@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Nuilas/ELab"
@@ -23,7 +23,6 @@ repository = "https://github.com/Nuilas/ELab"
 # Pinned anomalyco/rune dev commit (2026-12-15)
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1", default-features = false }
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -41,7 +40,6 @@ argon2 = "0.5"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2.2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 axum = "0.8"
@@ -55,10 +53,15 @@ jpeg-encoder = "0.6"
 zune-core = "0.5.5"
 zune-jpeg = "0.5.15"
 windows = { version = "0.59", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Environment",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
@@ -72,9 +75,12 @@ windows = { version = "0.59", features = [
     "Win32_System_Shutdown",
     "Win32_System_LibraryLoader",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_Registry",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_Networking_WinSock",
     "Win32_Networking_WinHttp",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
@@ -85,12 +91,15 @@ windows = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
 ] }
 
 # Cargo does not inherit [patch.crates-io] from git dependencies; keep aligned with Rune's Cargo.toml.
@@ -103,3 +112,11 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952
 lto = "thin"
 panic = "abort"
 strip = true
+
+# Hızlı yerel test derlemesi (`cargo build --profile dev-release -p elab-server-ui`):
+# thin-LTO olmadan ~15-25 sn'de derler; gerçek yayınlar `[profile.release]` kullanmaya devam eder.
+[profile.dev-release]
+inherits = "release"
+lto = false
+incremental = true
+strip = false

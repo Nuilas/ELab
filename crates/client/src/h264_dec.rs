@@ -138,7 +138,8 @@ mod win_impl {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
         D3D11_CPU_ACCESS_WRITE,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAP_WRITE_DISCARD,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
         D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -147,7 +148,8 @@ mod win_impl {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
         D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
         D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11CreateDevice,
-        D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11Texture2D,
         ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
         ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView,
@@ -165,13 +167,16 @@ mod win_impl {
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-        ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
+        ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFShutdown,
+        IMFTransform, MF_E_NO_MORE_TYPES,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video,
         MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET, MFStartup, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
         eAVEncH264VProfile_Base,
@@ -197,9 +202,24 @@ mod win_impl {
         ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
     }
 
+    fn shutdown_mft(mft: &IMFTransform) {
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                let _ = sh.Shutdown();
+            }
+        }
+    }
+
     /// Low-latency Windows Media Foundation H.264 Decoder MFT (`CLSID_CMSH264DecoderMFT`).
+    /// Attaches an `IMFDXGIDeviceManager` when hardware D3D11 is available so Windows enables
+    /// DXVA hardware decoding transparently, falling back to CPU decoding otherwise.
     pub struct MfH264Decoder {
         mft: IMFTransform,
+        using_dxva: bool,
+        dxva_lock_failures: u32,
+        _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+        _d3d_device: Option<ID3D11Device>,
         expected_w: usize,
         expected_h: usize,
         coded_w: usize,
@@ -216,13 +236,63 @@ mod win_impl {
     // SAFETY: Exclusively owned by the single helper pipe reader thread.
     unsafe impl Send for MfH264Decoder {}
 
+    impl Drop for MfH264Decoder {
+        fn drop(&mut self) {
+            shutdown_mft(&self.mft);
+        }
+    }
+
+    fn create_d3d11_dxgi_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .ok()?;
+            let device = device?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let mut reset_token = 0u32;
+            let mut mgr: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).ok()?;
+            let mgr = mgr?;
+            mgr.ResetDevice(&device, reset_token).ok()?;
+            Some((device, mgr))
+        }
+    }
+
     impl MfH264Decoder {
-        pub fn new(expected_w: u16, expected_h: u16) -> Option<Self> {
-            ensure_mf_started();
+        fn build_with_dxva(expected_w: u16, expected_h: u16, use_dxva: bool) -> Option<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let mft: IMFTransform =
                     CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER).ok()?;
+
+                let (d3d_device, dxgi_mgr) = if use_dxva {
+                    match create_d3d11_dxgi_manager() {
+                        Some((dev, mgr)) => {
+                            if mft
+                                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                                .is_ok()
+                            {
+                                (Some(dev), Some(mgr))
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
 
                 if let Ok(attrs) = mft.GetAttributes() {
                     let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -251,8 +321,13 @@ mod win_impl {
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
                 }
 
+                let using_dxva = dxgi_mgr.is_some();
                 let mut dec = Self {
                     mft,
+                    using_dxva,
+                    dxva_lock_failures: 0,
+                    _dxgi_mgr: dxgi_mgr,
+                    _d3d_device: d3d_device,
                     expected_w: usize::from(expected_w),
                     expected_h: usize::from(expected_h),
                     coded_w: usize::from(expected_w),
@@ -270,6 +345,30 @@ mod win_impl {
                 let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                 Some(dec)
             }
+        }
+
+        fn fallback_to_cpu(&mut self) -> bool {
+            if !self.using_dxva {
+                return false;
+            }
+            if let Some(cpu) =
+                Self::build_with_dxva(self.expected_w as u16, self.expected_h as u16, false)
+            {
+                // Dropping the old `self` calls `shutdown_mft` on the failing DXVA decoder.
+                *self = cpu;
+                true
+            } else {
+                false
+            }
+        }
+
+        pub fn new(expected_w: u16, expected_h: u16) -> Option<Self> {
+            ensure_mf_started();
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            Self::build_with_dxva(expected_w, expected_h, true)
+                .or_else(|| Self::build_with_dxva(expected_w, expected_h, false))
         }
 
         fn configure_nv12_output(&mut self) -> bool {
@@ -382,6 +481,7 @@ mod win_impl {
 
                     match hr {
                         Ok(()) => {
+                            let mut ok_this_sample = false;
                             if let Some(s) = returned_sample
                                 && let Ok(cbuf) = s.ConvertToContiguousBuffer()
                             {
@@ -401,8 +501,21 @@ mod win_impl {
                                         out_bgra,
                                     ) {
                                         decoded_dims = Some((self.display_w as u16, self.display_h as u16));
+                                        ok_this_sample = true;
                                     }
                                     let _ = cbuf.Unlock();
+                                }
+                            }
+                            if ok_this_sample {
+                                self.dxva_lock_failures = 0;
+                            } else if self.using_dxva {
+                                self.dxva_lock_failures = self.dxva_lock_failures.saturating_add(1);
+                                if self.dxva_lock_failures >= 5 && self.fallback_to_cpu() {
+                                    return if is_keyframe {
+                                        self.decode(annex_b, true, out_bgra)
+                                    } else {
+                                        None
+                                    };
                                 }
                             }
                         }
@@ -699,6 +812,8 @@ mod win_impl {
                 let src_rc = RECT { left: 0, top: 0, right: self.src_w as i32, bottom: self.src_h as i32 };
                 let (lx, ly, lw, lh) = letterbox;
                 let dst_rc = RECT { left: lx, top: ly, right: lx + lw, bottom: ly + lh };
+                // Driver "enhancements" (noise reduction, edge filters) smear text.
+                self.video_context.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
                 self.video_context.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rc));
                 self.video_context.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rc));
                 self.video_context.VideoProcessorSetOutputTargetRect(
@@ -735,8 +850,9 @@ mod win_impl {
     }
 
     /// DXGI Desktop Duplication capturer for Phase 1b remote control/view on student PCs.
-    /// Returns tear-free VSync-coherent frames with zero CPU cost on idle frames (`WAIT_TIMEOUT`);
-    /// callers automatically fall back to GDI if DXGI loses access (e.g. UAC secure desktop).
+    /// Returns tear-free VSync-coherent frames and copies nothing while the screen stands still or
+    /// only the mouse moves; callers automatically fall back to GDI if DXGI loses access (e.g. UAC
+    /// secure desktop).
     pub struct DxgiRemoteCapturer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -745,13 +861,15 @@ mod win_impl {
         last_w: u16,
         last_h: u16,
         last_bgra: Vec<u8>,
+        last_stamp: u64,
     }
 
     // SAFETY: Exclusively owned by the single remote capture thread in `win.rs`.
     unsafe impl Send for DxgiRemoteCapturer {}
 
     pub enum DxgiCaptureOutcome<'a> {
-        Frame(u16, u16, &'a [u8]),
+        /// Width, height, BGRA and the picture's stamp (`crate::remote::PreviousPicture`).
+        Frame(u16, u16, &'a [u8], u64),
         Pending,
         Lost,
     }
@@ -788,8 +906,13 @@ mod win_impl {
                     last_w: 0,
                     last_h: 0,
                     last_bgra: Vec::new(),
+                    last_stamp: 0,
                 })
             }
+        }
+
+        fn last_frame(&self) -> DxgiCaptureOutcome<'_> {
+            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, &self.last_bgra, self.last_stamp)
         }
 
         /// Captures the primary desktop as top-down BGRA (capped to `max_w x max_h`).
@@ -800,6 +923,11 @@ mod win_impl {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
                 match self.dupl.AcquireNextFrame(0, &mut info, &mut resource) {
+                    // Only the mouse pointer moved: the picture is still the last one.
+                    Ok(()) if info.LastPresentTime == 0 && !self.last_bgra.is_empty() => {
+                        let _ = self.dupl.ReleaseFrame();
+                        self.last_frame()
+                    }
                     Ok(()) => {
                         let ok = (|| -> Option<()> {
                             let tex: ID3D11Texture2D = resource?.cast().ok()?;
@@ -857,36 +985,31 @@ mod win_impl {
                                             .copy_from_slice(&src[y * pitch..y * pitch + rb]);
                                     }
                                 } else {
-                                    let sx = ((src_w as u64) << 16) / (dst_w as u64);
-                                    let sy = ((src_h as u64) << 16) / (dst_h as u64);
-                                    for dy in 0..dst_h {
-                                        let src_y = ((dy as u64 * sy) >> 16).min((src_h - 1) as u64) as usize;
-                                        let s_row = &src[src_y * pitch..];
-                                        let d_row = &mut self.last_bgra[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-                                        for dx in 0..dst_w {
-                                            let src_x = ((dx as u64 * sx) >> 16).min((src_w - 1) as u64) as usize;
-                                            let sp = src_x * 4;
-                                            let dp = dx * 4;
-                                            d_row[dp..dp + 4].copy_from_slice(&s_row[sp..sp + 4]);
-                                        }
-                                    }
+                                    crate::remote::downscale_bgra_area(
+                                        src,
+                                        pitch,
+                                        (src_w, src_h),
+                                        (dst_w, dst_h),
+                                        &mut self.last_bgra,
+                                    );
                                 }
                                 self.last_w = dst_w as u16;
                                 self.last_h = dst_h as u16;
+                                self.last_stamp = crate::remote::next_picture_stamp();
                             }
                             self.context.Unmap(s_tex, 0);
                             Some(())
                         })();
                         let _ = self.dupl.ReleaseFrame();
                         if ok.is_some() && !self.last_bgra.is_empty() {
-                            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, self.last_bgra.as_slice())
+                            self.last_frame()
                         } else {
                             DxgiCaptureOutcome::Lost
                         }
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         if !self.last_bgra.is_empty() {
-                            DxgiCaptureOutcome::Frame(self.last_w, self.last_h, self.last_bgra.as_slice())
+                            self.last_frame()
                         } else {
                             DxgiCaptureOutcome::Pending
                         }
@@ -894,43 +1017,6 @@ mod win_impl {
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => DxgiCaptureOutcome::Lost,
                     Err(_) => DxgiCaptureOutcome::Lost,
                 }
-            }
-        }
-    }
-
-    fn bgra_to_nv12(bgra: &[u8], src_stride_px: usize, w: usize, h: usize, nv12: &mut Vec<u8>) {
-        let y_len = w * h;
-        let total = y_len + y_len / 2;
-        if nv12.len() != total {
-            nv12.resize(total, 0);
-        }
-        let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
-        let stride = src_stride_px * 4;
-        for row in 0..h {
-            let src_row = &bgra[row * stride..row * stride + w * 4];
-            let y_row = &mut y_plane[row * w..(row + 1) * w];
-            for (y_out, px) in y_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
-                let b = i32::from(px[0]);
-                let g = i32::from(px[1]);
-                let r = i32::from(px[2]);
-                let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                *y_out = y.clamp(16, 235) as u8;
-            }
-        }
-        for row in (0..h).step_by(2) {
-            let r0 = &bgra[row * stride..row * stride + w * 4];
-            let r1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
-            let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
-            for col in (0..w).step_by(2) {
-                let p0 = col * 4;
-                let p1 = p0 + 4;
-                let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]) + 2) >> 2;
-                let g = (i32::from(r0[p0 + 1]) + i32::from(r0[p1 + 1]) + i32::from(r1[p0 + 1]) + i32::from(r1[p1 + 1]) + 2) >> 2;
-                let r = (i32::from(r0[p0 + 2]) + i32::from(r0[p1 + 2]) + i32::from(r1[p0 + 2]) + i32::from(r1[p1 + 2]) + 2) >> 2;
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_row[col] = u.clamp(16, 240) as u8;
-                uv_row[col + 1] = v.clamp(16, 240) as u8;
             }
         }
     }
@@ -949,7 +1035,6 @@ mod win_impl {
         height: usize,
         fps: u32,
         frame_idx: u64,
-        nv12_buf: Vec<u8>,
         mft_provides_samples: bool,
         out_buf_size: u32,
     }
@@ -1038,7 +1123,6 @@ mod win_impl {
                     height: h_even as usize,
                     fps: fps.max(15),
                     frame_idx: 0,
-                    nv12_buf: vec![0u8; (w_even as usize) * (h_even as usize) * 3 / 2],
                     mft_provides_samples,
                     out_buf_size,
                 })
@@ -1056,20 +1140,27 @@ mod win_impl {
             if src_w < self.width || bgra.len() < src_w * self.height * 4 {
                 return None;
             }
-            bgra_to_nv12(bgra, src_w, self.width, self.height, &mut self.nv12_buf);
+            let nv12_len = self.width * self.height * 3 / 2;
             unsafe {
                 if force_keyframe && let Some(api) = &self.codec_api {
                     let v_one = VARIANT::from(1u32);
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
                 }
-                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(self.nv12_buf.len() as u32).ok()?;
+                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(nv12_len as u32).ok()?;
                 let mut dst_ptr: *mut u8 = std::ptr::null_mut();
                 if buf.Lock(&mut dst_ptr, None, None).is_err() || dst_ptr.is_null() {
                     return None;
                 }
-                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                // SAFETY: the locked buffer holds the `nv12_len` bytes it was created with and
+                // nothing else refers to it before `Unlock`.
+                let nv12 = std::slice::from_raw_parts_mut(dst_ptr, nv12_len);
+                let converted =
+                    elab_stream::pixels::bgra_to_nv12(bgra, src_w * 4, self.width, self.height, nv12);
                 let _ = buf.Unlock();
-                buf.SetCurrentLength(self.nv12_buf.len() as u32).ok()?;
+                if !converted {
+                    return None;
+                }
+                buf.SetCurrentLength(nv12_len as u32).ok()?;
 
                 let sample: IMFSample = MFCreateSample().ok()?;
                 sample.AddBuffer(&buf).ok()?;

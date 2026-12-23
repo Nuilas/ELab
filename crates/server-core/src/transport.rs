@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use elab_pki::tls::{build_server_tls_config, cert_channel_binding_sha256};
 use elab_pki::{LabCa, SpakeSide};
 use elab_proto::messages::{
     ClientAction, CollectNaming, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply,
-    FgAppMsg, FreezeStateEvent, FxFileMeta, FxManifestHeader, FxPutHeader, HelloMsg,
-    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg,
+    FgAppMsg, FreezeStateEvent, FxFileMeta, FxListingHeader, FxManifestHeader, FxPutHeader, HelloMsg,
+    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg, decode_list_header,
+    encode_list_header,
 };
 use elab_proto::remote::{RemoteCtlMsg, RemoteFrameHeader, validate_ctl};
 use elab_proto::{
@@ -39,7 +41,7 @@ use uuid::Uuid;
 use crate::files::{ZONE_IDENTIFIER_ADS_CONTENT, zone_identifier_ads_path};
 use crate::hub::{AlertKind, AlertRecord, HostRecord, ServerHub};
 use crate::store::ServerStore;
-use crate::wol::{build_magic_packet, parse_mac};
+use crate::wol::{WolTarget, build_magic_packet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnrollClientStep1 {
@@ -81,11 +83,17 @@ const ENROLL_FAIL_PENALTY: Duration = Duration::from_secs(1);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for simultaneous TCP connections (lab size is ~40 PCs).
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Upper bound per address: a session, its successor after a lost connection and an enrollment. A
+/// single PC could otherwise take every connection and lock the others out (OWASP A04).
+const MAX_CONNECTIONS_PER_PEER: usize = 16;
 /// Upper bound for in-memory collected file retention when no `collect_dir` is configured (OWASP A04).
 pub const MAX_IN_MEMORY_COLLECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COLLECT_SAVED_RECORDS: usize = 10_000;
 /// Bounded per-PC `request_id -> action` history kept on an active mTLS session (OWASP A04).
 pub const MAX_PENDING_ACTIONS_PER_HOST: usize = 32;
+/// Client-triggered USB and tamper events written to `audit.log` per session and minute. The rest
+/// stay in memory only, so one PC cannot rotate real history out of the bounded log (OWASP A04/A09).
+const MAX_RESTRICT_AUDITS_PER_MIN: u32 = 20;
 
 /// Metadata record for a file received during an active Phase 4 `files collect` job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,13 +117,18 @@ pub struct ActiveBroadcast {
     /// `Some(host_id)` when rebroadcasting a student PC's screen to the rest of the lab;
     /// `None` when broadcasting the teacher's own screen.
     pub source_host_id: Option<String>,
+    /// Teacher monitor/window chosen in the UI (`None` = primary screen or a student PC).
+    pub source_label: Option<String>,
+    /// Teacher UI only; every new broadcast starts live.
+    pub freeze: Arc<crate::broadcast::BroadcastFreeze>,
 }
 
 /// Per-connected-client outbound priority channels, live JPEG thumbnails, and Phase 4 collect state.
 #[derive(Default)]
 pub struct LiveSessions {
     pub senders: HashMap<String, ClientTx>,
-    pub thumbs: HashMap<String, Vec<u8>>,
+    /// Shared, so that looking for new ones costs a pointer comparison.
+    pub thumbs: HashMap<String, Arc<Vec<u8>>>,
     pub collected_files: HashMap<(String, String), Vec<u8>>,
     pub collect_total_bytes: usize,
     pub collect_dir: Option<std::path::PathBuf>,
@@ -123,16 +136,35 @@ pub struct LiveSessions {
     pub collect_naming: Option<CollectNaming>,
     pub collect_job_id: Option<String>,
     pub collect_saved: Vec<CollectedFileRecord>,
+    /// Files go straight into `collect_dir` under free names: no run folder, no CSV
+    /// (picked in the file window of one PC).
+    pub collect_direct: bool,
+    pub collect_progress: crate::files::CollectProgress,
+    /// File distribution started in the teacher UI (kept after it ends for its result list).
+    pub send_job: Option<crate::files::SendJob>,
+    /// Open `FxList`/`FxOp` requests: `request_id -> (PC, waiter)`.
+    pub fx_waiters: HashMap<String, (String, tokio::sync::oneshot::Sender<FxListingHeader>)>,
+    /// Commands timed by `elabctl bench`.
+    pub probes: crate::bench::Probes,
+    /// When looking around on a PC was last audited.
+    pub browse_audited: HashMap<String, std::time::Instant>,
+    /// The window with the PC cards is minimized or in the tray ([`Self::set_grid_hidden`]).
+    grid_hidden: bool,
+    /// Refused PCs and when that was last audited ([`Self::refusal_audit_due`]).
+    refusals_audited: HashMap<String, std::time::Instant>,
     /// Open client update job (runtime only; the package is not persisted).
     pub client_update: Option<crate::update_job::ClientUpdateJob>,
     /// Signed client package bundled with this ELab version; older PCs get it on connect.
     pub bundled_client: Option<crate::update_job::BundledClientPackage>,
     /// Set by `POST /api/update/restart`; the teacher UI performs the restart.
     pub restart_for_update: bool,
+    pub timer: Option<crate::lesson::LessonTimer>,
     /// Active teacher screen broadcast (dropped/aborted on stop or replacement).
     pub broadcast: Option<ActiveBroadcast>,
     /// Optional platform screen capture callback registered by `ELab.exe`.
     pub frame_capturer: Option<crate::broadcast::FrameCapturer>,
+    /// Keeps the ELab tray menu out of broadcasts (registered by `ELab.exe`).
+    pub capture_hold: Option<crate::broadcast::CaptureHold>,
     /// Optional Media Foundation H.264 low-latency encoder factory registered by `ELab.exe`.
     pub h264_encoder_factory: Option<crate::broadcast::VideoEncoderFactory>,
     /// Remote view / control sessions (teacher UI only; no REST/MCP route).
@@ -141,15 +173,40 @@ pub struct LiveSessions {
 }
 
 impl LiveSessions {
-    /// Starts a new Phase 4 collect job, resetting previous in-memory buffers so memory never grows
-    /// unbounded across jobs (OWASP A04) and setting the verified destination directory.
-    pub fn begin_collect_job(&mut self, job_id: String, collect_dir: Option<std::path::PathBuf>) {
-        self.begin_collect_job_with_naming(job_id, collect_dir, CollectNaming::ByPc);
+    /// While nobody sees the PC cards, the PCs send their screen every 15 s instead of every 3 s.
+    pub fn set_grid_hidden(&mut self, hidden: bool) {
+        if self.grid_hidden != hidden {
+            self.grid_hidden = hidden;
+            for tx in self.senders.values() {
+                tx.offer_thumb_pace(!hidden);
+            }
+        }
     }
 
-    /// Starts a new Phase 4 collect job with an explicit naming policy (`ByPc` or `ByStudentFolder`)
-    /// and a human-readable timestamped run folder name (e.g. `2026-12-18_11-45-00`).
-    pub fn begin_collect_job_with_naming(
+    /// Audit text of a command that is about to be sent: it must not claim more than is known now.
+    pub fn reach_note(&self, targets: &[String]) -> String {
+        match targets.iter().filter(|id| !self.senders.contains_key(*id)).count() {
+            0 => "ok".to_owned(),
+            away => format!("{away}/{} bilgisayar çevrimdışı", targets.len()),
+        }
+    }
+
+    /// Whether this refusal goes to the audit log: once per PC and ten minutes. A refused PC tries
+    /// again every few seconds and would push the real history out of the bounded log (OWASP A09).
+    fn refusal_audit_due(&mut self, key: &str) -> bool {
+        const EVERY: Duration = Duration::from_secs(600);
+        self.refusals_audited.retain(|_, at| at.elapsed() < EVERY);
+        if self.refusals_audited.contains_key(key) {
+            return false;
+        }
+        self.refusals_audited.insert(key.to_owned(), std::time::Instant::now());
+        true
+    }
+
+    /// Starts a new Phase 4 collect job into the verified `collect_dir`, in a run folder named after
+    /// the time (e.g. `2026-12-18_11-45-00`). Previous in-memory buffers are dropped so memory never
+    /// grows unbounded across jobs (OWASP A04).
+    pub fn begin_collect_job(
         &mut self,
         job_id: String,
         collect_dir: Option<std::path::PathBuf>,
@@ -158,10 +215,38 @@ impl LiveSessions {
         self.collected_files.clear();
         self.collect_total_bytes = 0;
         self.collect_saved.clear();
+        self.collect_direct = false;
+        self.collect_progress = Default::default();
         self.collect_job_id = Some(job_id);
         self.collect_dir = collect_dir;
         self.collect_folder_name = Some(chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
         self.collect_naming = Some(naming);
+    }
+
+    /// Shows the teacher that a PC of the active collect job was not collected.
+    pub fn push_collect_failure(&mut self, host_id: &str, reason: &str) {
+        self.collect_progress.set(host_id, crate::files::TransferPhase::Failed, reason);
+        if self.collect_saved.len() < MAX_COLLECT_SAVED_RECORDS {
+            self.collect_saved.push(CollectedFileRecord {
+                host_id: host_id.to_owned(),
+                rel_path: "(toplanamadı)".into(),
+                bytes: 0,
+                disk_path: None,
+                write_error: Some(reason.to_owned()),
+                motw_warning: None,
+            });
+        }
+    }
+
+    /// The connection of this PC is gone: nothing it was doing will be answered.
+    pub(crate) fn fail_file_work(&mut self, host_id: &str) {
+        const LOST: &str = "bağlantı koptu";
+        if let Some(job) = &mut self.send_job {
+            job.stop_pc(host_id, LOST);
+        }
+        self.collect_progress.stop_pc(host_id, LOST);
+        self.fx_waiters.retain(|_, (pc, _)| pc != host_id);
+        self.probes.drop_pc(host_id);
     }
 
     /// Consumes the tracked short action name for `(host_id, request_id)` on the active session.
@@ -179,12 +264,10 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::Unlock => "unlock",
         ClientAction::Message { .. } => "message",
         ClientAction::Screenshot => "screenshot",
-        ClientAction::Stream { .. } => "stream",
         ClientAction::Power { kind } => match kind {
             PowerKind::Shutdown => "shutdown",
             PowerKind::Reboot => "reboot",
         },
-        ClientAction::WolRelay { .. } => "wol_relay",
         ClientAction::FreezeSetup { .. } => "freeze_setup",
         ClientAction::FreezeSet { enabled: true, .. } => "freeze_on",
         ClientAction::FreezeSet { enabled: false, .. } => "freeze_off",
@@ -203,8 +286,23 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::Update { .. } => "update",
         ClientAction::Uninstall { .. } => "uninstall",
         ClientAction::Config { .. } => "config",
+        ClientAction::OpenUrl { .. } => "open_url",
+        ClientAction::OpenApp { .. } => "open_app",
+        ClientAction::CloseApps => "close_apps",
+        ClientAction::Mute { on: true } => "mute",
+        ClientAction::Mute { on: false } => "unmute",
+        ClientAction::Timer { seconds: 0, .. } => "timer_stop",
+        ClientAction::Timer { .. } => "timer",
     }
 }
+
+/// How long a command waits for room in one PC's queue (64 frames).
+const CONTROL_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Longest time one frame may take on the wire before the connection counts as dead.
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `(request_id, short action name, results still expected)`.
+type PendingAction = (String, &'static str, usize);
 
 #[derive(Clone)]
 pub struct ClientTx {
@@ -218,8 +316,26 @@ pub struct ClientTx {
     pub server_local_ip: String,
     /// Student PC's observed IPv4 address from the accepted TLS socket (used for low-latency UDP unicast).
     pub peer_ip: Option<Ipv4Addr>,
-    /// Bounded `request_id -> short action name` ring for this session (dropped on disconnect).
-    pending_actions: Arc<std::sync::Mutex<VecDeque<(String, &'static str)>>>,
+    /// `Hello.list_payload`: long lists may be sent in the frame payload.
+    pub list_payload: bool,
+    /// `Hello.signed_stream`: the client can check broadcast packets and may be sent `ShowStart`.
+    pub signed_stream: bool,
+    /// `Hello.file_browser`: the client answers `FxList`/`FxOp` and honours the overwrite policy.
+    pub file_browser: bool,
+    /// `Hello.lesson_tools`: the client knows the commands of `ClientAction::needs_lesson_tools`.
+    pub lesson_tools: bool,
+    /// Bounded `request_id -> (short action name, expected results)` ring for this session
+    /// (dropped on disconnect). A file job answers once per file under one id.
+    pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
+}
+
+/// Outcome of `send_files_to_targets`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilesDispatch {
+    /// PCs that were sent every file.
+    pub dispatched: usize,
+    /// PCs skipped because their client is too old for a file list of this length.
+    pub outdated: usize,
 }
 
 pub(crate) fn collect_broadcast_peer_ips(
@@ -228,7 +344,7 @@ pub(crate) fn collect_broadcast_peer_ips(
 ) -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = senders
         .iter()
-        .filter(|(id, _)| !excluded.contains(*id))
+        .filter(|(id, tx)| tx.signed_stream && !excluded.contains(*id))
         .filter_map(|(_, tx)| tx.peer_ip)
         .collect();
     ips.sort_unstable();
@@ -274,16 +390,21 @@ pub fn start_live_broadcast_with_source(
         .unwrap_or_else(|| crate::broadcast::multicast_group_for_ca(&hub.ca_sha256))
         .to_string();
 
-    let effective_capturer = custom_capturer.or_else(|| sessions.frame_capturer.clone());
+    let freeze = Arc::new(crate::broadcast::BroadcastFreeze::default());
+    let effective_capturer = custom_capturer.or_else(|| sessions.frame_capturer.clone()).map(|c| {
+        crate::broadcast::freezable_capturer(c, freeze.clone(), sessions.capture_hold.clone())
+    });
     let (width, height) = effective_capturer
         .as_ref()
         .and_then(|cap| {
             let mut probe = crate::broadcast::CapturedFrame::default();
-            cap(&mut probe).then_some((probe.width.clamp(320, 3840), probe.height.clamp(240, 2160)))
+            cap(Some(&mut probe)).then_some((probe.width.clamp(320, 3840), probe.height.clamp(240, 2160)))
         })
         .unwrap_or((1920, 1080));
 
+    let signer = crate::broadcast::new_stream_signer();
     let msg = elab_proto::messages::ShowStartMsg {
+        sign_pub_b64: B64.encode(signer.public_key()),
         session_id: Uuid::new_v4().to_string(),
         multicast_group,
         udp_port: elab_proto::PORT_STREAM_UDP,
@@ -312,14 +433,27 @@ pub fn start_live_broadcast_with_source(
     }
     let initial_peers = collect_broadcast_peer_ips(&sessions.senders, &excluded_hosts);
     let h264_factory = sessions.h264_encoder_factory.clone();
+    let options = crate::broadcast::BroadcastOptions {
+        fps: hub.broadcast_fps,
+        mode: hub.broadcast_mode,
+    };
     let sender = effective_capturer.map(|capturer| {
-        crate::broadcast::start_broadcast_sender(msg.clone(), capturer, h264_factory, initial_peers)
+        crate::broadcast::start_broadcast_sender(
+            msg.clone(),
+            signer,
+            capturer,
+            h264_factory,
+            initial_peers,
+            options,
+        )
     });
     sessions.broadcast = Some(ActiveBroadcast {
         sender,
         start_msg: msg.clone(),
         excluded_hosts,
         source_host_id,
+        source_label: None,
+        freeze,
     });
     msg
 }
@@ -341,6 +475,74 @@ pub async fn broadcast_client_config(
     for (tx, action) in pairs {
         let _ = tx.send_action(action).await;
     }
+}
+
+/// Connected PCs that a newly started broadcast does not reach. If they were showing the previous
+/// one they need a `ShowStop`: the client has no timeout and would keep its last picture.
+pub fn show_dropouts(sessions: &LiveSessions, receiving: &[String]) -> Vec<ClientTx> {
+    sessions.senders.iter().filter(|(id, _)| !receiving.contains(id)).map(|(_, tx)| tx.clone()).collect()
+}
+
+/// Runs all sends at the same time: a PC that does not take its frame in time
+/// ([`CONTROL_QUEUE_WAIT`]) must not hold up the others. Returns how many worked.
+async fn send_together<F>(sends: impl Iterator<Item = F>) -> usize
+where
+    F: Future<Output = bool> + Send + 'static,
+{
+    let running: tokio::task::JoinSet<bool> = sends.collect();
+    running.join_all().await.into_iter().filter(|ok| *ok).count()
+}
+
+/// Sends each PC its command; returns how many took it.
+pub async fn send_actions(jobs: Vec<(ClientTx, ClientAction)>) -> usize {
+    send_together(jobs.into_iter().map(|(tx, action)| async move { tx.send_action(action).await.is_ok() })).await
+}
+
+/// Sends the same frame to many PCs; returns how many took it.
+pub async fn send_frame_to(targets: Vec<ClientTx>, frame: &Frame) -> usize {
+    send_together(targets.into_iter().map(|tx| {
+        let frame = frame.clone();
+        async move { tx.send_control(frame).await.is_ok() }
+    }))
+    .await
+}
+
+/// Ends the broadcast window on the given PCs.
+pub async fn send_show_stop(targets: Vec<ClientTx>) {
+    let frame = Frame { kind: FrameKind::ShowStop, header_json: "{}".into(), payload: Vec::new() };
+    send_frame_to(targets, &frame).await;
+}
+
+/// How far a changed blocked-sites list got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SitesPush {
+    pub dispatched: usize,
+    /// Not connected: they get the list when they reconnect.
+    pub offline: usize,
+    /// Connected, but the list could not be sent (connection closing or client too old).
+    pub failed: usize,
+}
+
+/// Sends the current blocked-sites list to every PC whose site block is on.
+pub async fn push_blocked_sites(hub: &Arc<Mutex<ServerHub>>, sessions: &Arc<Mutex<LiveSessions>>) -> SitesPush {
+    let mut push = SitesPush::default();
+    let pairs: Vec<(ClientTx, ClientAction)> = {
+        let h = hub.lock().await;
+        let s = sessions.lock().await;
+        h.hosts
+            .keys()
+            .filter_map(|id| h.build_client_sites_action(id).map(|action| (id, action)))
+            .filter_map(|(id, action)| {
+                let tx = s.senders.get(id).cloned();
+                push.offline += usize::from(tx.is_none());
+                Some((tx?, action))
+            })
+            .collect()
+    };
+    let connected = pairs.len();
+    push.dispatched = send_actions(pairs).await;
+    push.failed = connected - push.dispatched;
+    push
 }
 
 /// Stops any active screen broadcast task cleanly and returns the previous student `source_host_id`
@@ -394,7 +596,7 @@ pub async fn remote_start(
         return Err("beklenmeyen uzaktan oturum iletisi".into());
     };
     let sent = match remote_ctl_frame(&msg) {
-        Ok(frame) => tx.control.send(frame).await.is_ok(),
+        Ok(frame) => tx.send_control(frame).await.is_ok(),
         Err(_) => false,
     };
     if !sent {
@@ -422,7 +624,7 @@ pub async fn remote_stop(
     };
     let Some(msg) = msg else { return };
     if let (Some(tx), Ok(frame)) = (tx, remote_ctl_frame(&msg)) {
-        let _ = tx.control.send(frame).await;
+        let _ = tx.send_control(frame).await;
     }
     let mut h = hub.lock().await;
     audit_and_persist(&mut h, store, actor, "remote.stop", host_id, "öğretmen durdurdu");
@@ -446,7 +648,7 @@ pub async fn remote_input(
         header_json: serde_json::to_string(&input).map_err(|e| e.to_string())?,
         payload: Vec::new(),
     };
-    tx.control.send(frame).await.map_err(|_| "istemci bağlantısı kapalı".to_owned())
+    tx.send_control(frame).await
 }
 
 impl ClientTx {
@@ -475,28 +677,72 @@ impl ClientTx {
             generation,
             server_local_ip,
             peer_ip,
+            list_payload: false,
+            signed_stream: false,
+            file_browser: false,
+            lesson_tools: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
         }
     }
 
-    fn record_pending_action(&self, req_id: String, action: &'static str) {
+    /// Never waits: a PC whose queue is full merely keeps its pace.
+    fn offer_thumb_pace(&self, watched: bool) {
+        if let Ok(header_json) = serde_json::to_string(&elab_proto::messages::ThumbPaceMsg { watched }) {
+            let _ = self.control.try_send(Frame { kind: FrameKind::Thumb, header_json, payload: Vec::new() });
+        }
+    }
+
+    /// Queues a control frame. A PC that stopped reading fills its queue; waiting for it would hold
+    /// up the commands for every other PC, so its connection is closed instead (it reconnects).
+    pub async fn send_control(&self, frame: Frame) -> Result<(), String> {
+        if *self.shutdown.borrow() {
+            return Err("istemci bağlantısı kapalı".to_owned());
+        }
+        match tokio::time::timeout(CONTROL_QUEUE_WAIT, self.control.send(frame)).await {
+            Ok(sent) => sent.map_err(|_| "istemci bağlantısı kapalı".to_owned()),
+            Err(_) => {
+                self.shutdown.send_replace(true);
+                Err("istemci yanıt vermiyor; bağlantısı kapatıldı".to_owned())
+            }
+        }
+    }
+
+    /// Sends an `FxGet` and expects one `Result`, so a failed collection reaches the teacher.
+    /// (Clients before 0.1.1-beta.4 never answer; their entry simply ages out of the ring.)
+    pub async fn send_collect(&self, job_id: &str, fx_get: Frame) -> bool {
+        self.record_pending_action(job_id.to_owned(), "fx_get", 1);
+        let sent = self.send_control(fx_get).await.is_ok();
+        if !sent {
+            let _ = self.remove_pending_action(job_id);
+        }
+        sent
+    }
+
+    fn record_pending_action(&self, req_id: String, action: &'static str, results: usize) {
         if let Ok(mut q) = self.pending_actions.lock() {
             while q.len() >= MAX_PENDING_ACTIONS_PER_HOST {
                 q.pop_front();
             }
-            q.push_back((req_id, action));
+            q.push_back((req_id, action, results.max(1)));
         }
     }
 
     pub fn remove_pending_action(&self, req_id: &str) -> Option<&'static str> {
         let mut q = self.pending_actions.lock().ok()?;
-        let pos = q.iter().position(|(id, _)| id == req_id)?;
-        q.remove(pos).map(|(_, act)| act)
+        let pos = q.iter().position(|(id, _, _)| id == req_id)?;
+        let entry = q.get_mut(pos)?;
+        let action = entry.1;
+        entry.2 = entry.2.saturating_sub(1);
+        if entry.2 == 0 {
+            q.remove(pos);
+        }
+        Some(action)
     }
 
-    pub fn pending_action_count(&self) -> usize {
+    #[cfg(test)]
+    fn pending_action_count(&self) -> usize {
         self.pending_actions.lock().map_or(0, |q| q.len())
     }
 
@@ -508,24 +754,27 @@ impl ClientTx {
     /// (e.g. the update job) **before** the command can reach the client.
     pub async fn send_action_with_id(&self, req_id: String, action: ClientAction) -> Result<String, String> {
         let action_name = client_action_short_name(&action);
-        let header_json = serde_json::to_string(&CommandMsg {
+        if action.needs_lesson_tools() && !self.lesson_tools {
+            // It would drop the command without a word (AGENTS.md §4.6).
+            return Err("istemci sürümü bu komutu bilmiyor; istemciyi güncelleyin".to_owned());
+        }
+        let (header_json, payload) = encode_list_header(CommandMsg {
             request_id: req_id.clone(),
             action,
-        })
-        .map_err(|e| e.to_string())?;
-        if header_json.len() > elab_proto::MAX_HEADER_BYTES {
-            return Err("komut başlığı 16 KiB sınırını aşıyor".to_owned());
+        })?;
+        if !payload.is_empty() && !self.list_payload {
+            return Err("istemci sürümü bu uzunlukta listeyi desteklemiyor; istemciyi güncelleyin".to_owned());
         }
         let frame = Frame {
             kind: FrameKind::Cmd,
             header_json,
-            payload: Vec::new(),
+            payload,
         };
         // Register before queuing so a fast client Result never races ahead of lookup.
-        self.record_pending_action(req_id.clone(), action_name);
-        if self.control.send(frame).await.is_err() {
+        self.record_pending_action(req_id.clone(), action_name, 1);
+        if let Err(e) = self.send_control(frame).await {
             let _ = self.remove_pending_action(&req_id);
-            return Err("istemci bağlantısı kapalı".to_owned());
+            return Err(e);
         }
         Ok(req_id)
     }
@@ -591,24 +840,63 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     wr.flush().await
 }
 
-/// Sends a real Wake-on-LAN magic packet to both the subnet broadcast and `255.255.255.255` on UDP 9 & 7.
-pub async fn send_wol_packet(mac_str: &str, subnet_broadcast: Option<Ipv4Addr>) -> std::io::Result<()> {
-    let mac = parse_mac(mac_str)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+/// Sends a real Wake-on-LAN magic packet (`6x 0xFF + 16x MAC`) on UDP ports 9 & 7.
+/// When `peer_ip` (last known IPv4 of the target PC) is provided, probes the OS routing table
+/// to bind directly to the lab NIC's local IPv4 and transmits to both the directed `/24` subnet
+/// broadcast and `255.255.255.255` in 2 bursts (prevents multi-NIC Windows from sending WoL out
+/// the wrong virtual/Wi-Fi adapter).
+pub async fn send_wol_packet((mac, peer_ip): WolTarget) -> std::io::Result<()> {
     let pkt = build_magic_packet(mac);
-    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
-    sock.set_broadcast(true)?;
+
+    let mut bind_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut dest_ips: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
+
+    if let Some(ip) = peer_ip {
+        let o = ip.octets();
+        let bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
+        if !dest_ips.contains(&bcast) {
+            dest_ips.push(bcast);
+        }
+        if !dest_ips.contains(&ip) {
+            dest_ips.push(ip);
+        }
+        // Learn the exact local IPv4 of the NIC that routes to `ip` (0.05 ms, no shell/unsafe).
+        if let Ok(probe) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
+            && probe.connect(SocketAddrV4::new(ip, 9)).await.is_ok()
+            && let Ok(SocketAddr::V4(local)) = probe.local_addr()
+            && !local.ip().is_unspecified()
+            && !local.ip().is_loopback()
+        {
+            bind_ips.push(*local.ip());
+        }
+    }
+    bind_ips.push(Ipv4Addr::UNSPECIFIED);
+
     let mut sent_any = false;
     let mut last_err: Option<std::io::Error> = None;
-    for port in [9u16, 7u16] {
-        match sock.send_to(&pkt, SocketAddrV4::new(Ipv4Addr::BROADCAST, port)).await {
-            Ok(_) => sent_any = true,
-            Err(e) => last_err = Some(e),
+    for burst in 0..2 {
+        if burst > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(bcast) = subnet_broadcast {
-            match sock.send_to(&pkt, SocketAddrV4::new(bcast, port)).await {
-                Ok(_) => sent_any = true,
-                Err(e) => last_err = Some(e),
+        for &bind_ip in &bind_ips {
+            let sock = match UdpSocket::bind(SocketAddrV4::new(bind_ip, 0)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if let Err(e) = sock.set_broadcast(true) {
+                last_err = Some(e);
+                continue;
+            }
+            for &dst_ip in &dest_ips {
+                for port in [9u16, 7u16] {
+                    match sock.send_to(&pkt, SocketAddrV4::new(dst_ip, port)).await {
+                        Ok(_) => sent_any = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
             }
         }
     }
@@ -619,12 +907,18 @@ pub async fn send_wol_packet(mac_str: &str, subnet_broadcast: Option<Ipv4Addr>) 
     }
 }
 
+/// Wakes many PCs at once (each packet is repeated after a pause); returns how many were sent.
+pub async fn wake_all(targets: Vec<WolTarget>) -> usize {
+    send_together(targets.into_iter().map(|t| async move { send_wol_packet(t).await.is_ok() })).await
+}
+
 /// On (re)connect of a PC targeted by the open update job: sends the package if it is still on
 /// an older version, records "güncel" when it reports the target version, and powers it down
 /// again if the server woke it for the update (plan.md §8.1 step 8).
 pub async fn resume_client_update(
     hub: &Arc<Mutex<ServerHub>>,
     sessions: &Arc<Mutex<LiveSessions>>,
+    store: Option<&Arc<ServerStore>>,
     host_id: &str,
     installed_version: &str,
 ) {
@@ -647,7 +941,14 @@ pub async fn resume_client_update(
     };
     if let Some(ver) = auto_started {
         drop(s);
-        hub.lock().await.audit.record("server", "update.clients_auto", vec![host_id.to_owned()], ver);
+        audit_and_persist(
+            &mut *hub.lock().await,
+            store.map(Arc::as_ref),
+            "server",
+            "update.clients_auto",
+            host_id,
+            &ver,
+        );
         s = sessions.lock().await;
     }
     let Some(job) = s.client_update.as_mut() else {
@@ -660,6 +961,7 @@ pub async fn resume_client_update(
             let (job_id, manifest, payload) = (job.job_id.clone(), job.manifest.clone(), job.payload.clone());
             drop(s);
             let (hub, sessions, host_id) = (hub.clone(), sessions.clone(), host_id.to_owned());
+            let store = store.cloned();
             // Transfer runs in its own task: never block this session's reader or hold the lock.
             tokio::spawn(async move {
                 let mut cur_tx = tx;
@@ -668,7 +970,7 @@ pub async fn resume_client_update(
                     // Register the request_id before the command is queued: an immediate client
                     // `Result` (e.g. "update already in progress") must match the job.
                     let req_id = Uuid::new_v4().to_string();
-                    {
+                    let sent = {
                         let mut s = sessions.lock().await;
                         match s.client_update.as_mut() {
                             Some(j) if j.job_id == job_id => {
@@ -679,15 +981,15 @@ pub async fn resume_client_update(
                                 {
                                     return;
                                 }
-                                j.mark_sent(&host_id, req_id.clone(), now);
+                                j.mark_sent(&host_id, req_id.clone(), now)
                             }
                             _ => return, // cancelled/replaced meanwhile
                         }
-                    }
+                    };
                     let mut next_tx_if_reconnected: Option<ClientTx> = None;
                     let detail = match send_update_command(&cur_tx, req_id.clone(), &manifest, payload.len(), woken).await {
                         Ok(req_id) => {
-                            match send_update_payload(&cur_tx, &req_id, &payload).await {
+                            match send_update_payload(&cur_tx, &req_id, &payload, &sent).await {
                                 Ok(()) => format!("{} gönderildi ({} bayt)", manifest.version, payload.len()),
                                 Err(e) => {
                                     // Session closed mid-transfer: retry on the next Hello (only if still Gonderildi).
@@ -728,7 +1030,14 @@ pub async fn resume_client_update(
                             e
                         }
                     };
-                    hub.lock().await.audit.record("server", "update.client_sent", vec![host_id.clone()], detail);
+                    audit_and_persist(
+                        &mut *hub.lock().await,
+                        store.as_deref(),
+                        "server",
+                        "update.client_sent",
+                        &host_id,
+                        &detail,
+                    );
                     if let Some(newer_tx) = next_tx_if_reconnected {
                         cur_tx = newer_tx;
                         continue;
@@ -740,11 +1049,25 @@ pub async fn resume_client_update(
         HelloDecision::DoneShutdown => {
             drop(s);
             let _ = tx.send_action(ClientAction::Power { kind: elab_proto::messages::PowerKind::Shutdown }).await;
-            hub.lock().await.audit.record("server", "update.client_done_shutdown", vec![host_id.to_owned()], "WoL ile açılmıştı");
+            audit_and_persist(
+                &mut *hub.lock().await,
+                store.map(Arc::as_ref),
+                "server",
+                "update.client_done_shutdown",
+                host_id,
+                "WoL ile açılmıştı",
+            );
         }
         HelloDecision::Done => {
             drop(s);
-            hub.lock().await.audit.record("server", "update.client_done", vec![host_id.to_owned()], installed_version.to_owned());
+            audit_and_persist(
+                &mut *hub.lock().await,
+                store.map(Arc::as_ref),
+                "server",
+                "update.client_done",
+                host_id,
+                installed_version,
+            );
         }
         HelloDecision::NotTargeted | HelloDecision::Wait => {}
     }
@@ -782,6 +1105,20 @@ fn collect_dest_path(
             }
         }
     }
+}
+
+/// `path`, or the first free `name (2).ext` next to it.
+fn free_path(path: &std::path::Path) -> std::path::PathBuf {
+    let taken = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+    if !taken(path) {
+        return path.to_owned();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|p| !taken(p))
+        .unwrap_or_else(|| path.to_owned())
 }
 
 /// Appends one CSV-injection-safe row to `<run_dir>/_liste.csv` (creating it with UTF-8 BOM on first row).
@@ -822,8 +1159,9 @@ pub async fn send_files_to_targets(
     targets: &[String],
     job_id: &str,
     target_dir: &str,
+    policy: OverwritePolicy,
     files: Vec<(String, Vec<u8>)>,
-) -> usize {
+) -> FilesDispatch {
     let job_id_owned = job_id.to_owned();
     let (metas, prepared_files) = tokio::task::spawn_blocking(move || {
         let mut metas = Vec::with_capacity(files.len());
@@ -843,69 +1181,72 @@ pub async fn send_files_to_targets(
     .await
     .unwrap_or_default();
 
-    let put_frame = Frame {
-        kind: FrameKind::FxPut,
-        header_json: serde_json::to_string(&FxPutHeader {
-            job_id: job_id.to_owned(),
-            target_dir: target_dir.to_owned(),
-            overwrite: OverwritePolicy::Overwrite,
-            files: metas,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let Ok((header_json, payload)) = encode_list_header(FxPutHeader {
+        job_id: job_id.to_owned(),
+        target_dir: target_dir.to_owned(),
+        overwrite: policy,
+        files: metas,
+    }) else {
+        if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
+            for id in targets {
+                job.stop_pc(id, "dosya listesi gönderilemeyecek kadar uzun");
+            }
+        }
+        return FilesDispatch::default();
     };
-    if put_frame.header_json.len() > elab_proto::MAX_HEADER_BYTES {
-        return 0;
-    }
+    let needs_list_payload = !payload.is_empty();
+    let put_frame = Frame { kind: FrameKind::FxPut, header_json, payload };
 
-    let senders: Vec<ClientTx> = {
-        let s = sessions.lock().await;
-        targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+    // Older clients always overwrite, so any other choice would be silently ignored there.
+    let supported = |tx: &ClientTx| {
+        (tx.list_payload || !needs_list_payload) && (tx.file_browser || policy == OverwritePolicy::Overwrite)
     };
+    let mut senders: Vec<(String, ClientTx, Arc<AtomicU64>)> = Vec::new();
+    let mut outdated = 0usize;
+    {
+        let mut guard = sessions.lock().await;
+        let s = &mut *guard;
+        let mut job = s.send_job.as_mut().filter(|j| j.job_id == job_id);
+        for id in targets {
+            let refused = match s.senders.get(id) {
+                None => "çevrimdışı",
+                Some(tx) if !supported(tx) => {
+                    outdated += 1;
+                    "istemci sürümü eski; önce güncelleyin"
+                }
+                Some(tx) => {
+                    let queued = job.as_ref().and_then(|j| j.pcs.get(id)).map(|pc| pc.queued.clone());
+                    senders.push((id.clone(), tx.clone(), queued.unwrap_or_default()));
+                    continue;
+                }
+            };
+            if let Some(job) = job.as_mut() {
+                job.stop_pc(id, refused);
+            }
+        }
+    }
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let shared_files = Arc::new(prepared_files);
     let shared_put = Arc::new(put_frame);
     let mut handles = Vec::with_capacity(senders.len());
-    for tx in senders {
-        for _ in 0..shared_files.len().max(1) {
-            tx.record_pending_action(job_id.to_owned(), "fx_put");
-        }
+    for (pc_id, tx, queued) in senders {
+        tx.record_pending_action(job_id.to_owned(), "fx_put", shared_files.len());
         let permit = sem.clone().acquire_owned().await.ok();
         let files_ref = shared_files.clone();
         let put_ref = shared_put.clone();
+        let job_id = job_id.to_owned();
+        let sessions = sessions.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let chunk_timeout = Duration::from_secs(15);
-            if !matches!(
-                tokio::time::timeout(chunk_timeout, tx.bulk.send((*put_ref).clone())).await,
-                Ok(Ok(()))
-            ) {
-                return false;
-            }
-            for (hdr_json, bytes) in files_ref.iter() {
-                if bytes.is_empty() {
-                    let f = Frame {
-                        kind: FrameKind::FxData,
-                        header_json: hdr_json.clone(),
-                        payload: Vec::new(),
-                    };
-                    if !matches!(tokio::time::timeout(chunk_timeout, tx.bulk.send(f)).await, Ok(Ok(()))) {
-                        return false;
-                    }
+            let done = upload_to_pc(&tx, &put_ref, &files_ref, &queued).await;
+            if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
+                if done {
+                    job.uploaded(&pc_id);
                 } else {
-                    for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
-                        let f = Frame {
-                            kind: FrameKind::FxData,
-                            header_json: hdr_json.clone(),
-                            payload: chunk.to_vec(),
-                        };
-                        if !matches!(tokio::time::timeout(chunk_timeout, tx.bulk.send(f)).await, Ok(Ok(()))) {
-                            return false;
-                        }
-                    }
+                    job.stop_pc(&pc_id, "gönderim yarıda kaldı (bağlantı yavaş ya da koptu)");
                 }
             }
-            true
+            done
         }));
     }
     let mut dispatched = 0usize;
@@ -914,11 +1255,38 @@ pub async fn send_files_to_targets(
             dispatched += 1;
         }
     }
-    dispatched
+    FilesDispatch { dispatched, outdated }
 }
 
-/// Handles a single TLS 1.3 connection (works on both live `TcpStream` and in-memory `DuplexStream`).
-pub async fn handle_tls_connection<IO>(
+/// Queues the manifest and all file chunks for one PC; `false` when its connection stalls.
+async fn upload_to_pc(tx: &ClientTx, put: &Frame, files: &[(String, Vec<u8>)], queued: &AtomicU64) -> bool {
+    const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+    let send = |f: Frame| async move { matches!(tokio::time::timeout(CHUNK_TIMEOUT, tx.bulk.send(f)).await, Ok(Ok(()))) };
+    if !send(put.clone()).await {
+        return false;
+    }
+    for (header_json, bytes) in files {
+        let data = |payload: &[u8]| Frame {
+            kind: FrameKind::FxData,
+            header_json: header_json.clone(),
+            payload: payload.to_vec(),
+        };
+        if bytes.is_empty() && !send(data(&[])).await {
+            return false;
+        }
+        for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
+            if !send(data(chunk)).await {
+                return false;
+            }
+            queued.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// [`handle_tls_connection_with_addrs`] for an in-memory `DuplexStream` (no addresses).
+#[cfg(test)]
+async fn handle_tls_connection<IO>(
     stream: IO,
     acceptor: TlsAcceptor,
     server_cert_der: Arc<Vec<u8>>,
@@ -944,6 +1312,7 @@ where
     .await
 }
 
+/// Handles a single TLS 1.3 connection: enrollment or a session, chosen by ALPN.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_tls_connection_with_addrs<IO>(
     stream: IO,
@@ -1151,11 +1520,16 @@ where
         match h.certs.lookup(&client_cert_sha256).map(str::to_owned) {
             Some(id) => id,
             None => {
-                h.audit.record("mtls", "mtls.rejected_unknown_or_revoked_cert", vec![], &client_cert_sha256[..16]);
-                if let Some(st) = &store
-                    && let Some(last) = h.audit.recent(1).last()
-                {
-                    let _ = st.append_audit(last);
+                if sessions.lock().await.refusal_audit_due(&client_cert_sha256) {
+                    let entry = h.audit.record(
+                        "mtls",
+                        "mtls.rejected_unknown_or_revoked_cert",
+                        vec![],
+                        &client_cert_sha256[..16],
+                    );
+                    if let Some(st) = &store {
+                        let _ = st.append_audit(&entry);
+                    }
                 }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -1178,16 +1552,9 @@ where
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if hello.protocol_version != elab_proto::PROTOCOL_VERSION {
         let mut h = hub.lock().await;
-        h.audit.record(
-            &host_id,
-            "mtls.protocol_mismatch",
-            vec![host_id.clone()],
-            format!("client={} server={}", hello.protocol_version, elab_proto::PROTOCOL_VERSION),
-        );
-        if let Some(st) = &store
-            && let Some(last) = h.audit.recent(1).last()
-        {
-            let _ = st.append_audit(last);
+        if sessions.lock().await.refusal_audit_due(&client_cert_sha256) {
+            let versions = format!("client={} server={}", hello.protocol_version, elab_proto::PROTOCOL_VERSION);
+            audit_and_persist(&mut h, store.as_deref(), &host_id, "mtls.protocol_mismatch", &host_id, &versions);
         }
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "protokol sürümü uyuşmuyor"));
     }
@@ -1196,7 +1563,7 @@ where
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<Frame>(32);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let (generation, cfg_action, sites_action, auto_show_frame, session_tx) = {
+    let (generation, cfg_action, sites_action, timer_action, auto_show_frame, session_tx) = {
         let mut h = hub.lock().await;
         let mut s = sessions.lock().await;
         // Re-verify certificate registration under the combined lock so a host revoked while
@@ -1226,6 +1593,7 @@ where
         rec.os_edition = sanitize_display_text(&hello.os_edition, 48);
         rec.is_win10 = hello.is_win10;
         rec.online = true;
+        rec.last_seen_unix = chrono::Utc::now().timestamp();
         rec.locked = hello.locked;
         rec.mac = sanitize_display_text(&hello.mac, 32);
         rec.ip = sanitize_display_text(&hello.ip, 48);
@@ -1249,11 +1617,20 @@ where
 
         s.next_generation += 1;
         let g = s.next_generation;
-        let tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
+        let mut tx = ClientTx::with_shutdown(ctrl_tx, bulk_tx, shutdown_tx.clone(), g, server_local_ip, peer_ip);
+        tx.list_payload = hello.list_payload;
+        tx.signed_stream = hello.signed_stream;
+        tx.file_browser = hello.file_browser;
+        tx.lesson_tools = hello.lesson_tools;
+        let timer = s.timer.as_ref().filter(|_| tx.lesson_tools).and_then(|t| t.action_for(&host_id));
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
             let _ = prev.shutdown.send(true);
+            s.fail_file_work(&host_id);
+        }
+        if s.grid_hidden {
+            tx.offer_thumb_pace(false);
         }
         // Keep active broadcast's unicast peer list in sync when students connect/reconnect.
         if let Some(active) = s.broadcast.as_ref()
@@ -1270,6 +1647,7 @@ where
         // after `writer_handle` is spawned so the student has time to receive `ShowStart` and join
         // UDP multicast first.
         let show_frame = if let Some(active) = s.broadcast.as_ref()
+            && hello.signed_stream
             && !active.excluded_hosts.contains(&host_id)
             && let Ok(header_json) = serde_json::to_string(&active.start_msg)
         {
@@ -1284,22 +1662,27 @@ where
         } else {
             None
         };
-        (g, cfg, sites, show_frame, tx)
+        (g, cfg, sites, timer, show_frame, tx)
     };
     // Push authoritative server config (emergency Argon2id hash, hotkey, safety-net) on every Hello.
     let _ = session_tx.send_action(cfg_action).await;
     // Then the current blocked-sites list, so a PC that missed list edits while offline catches up.
-    if let Some(sites_action) = sites_action {
-        let _ = session_tx.send_action(sites_action).await;
+    if let Some(sites_action) = sites_action
+        && let Err(e) = session_tx.send_action(sites_action).await
+    {
+        audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
+    }
+    if let Some(timer) = timer_action {
+        let _ = session_tx.send_action(timer).await;
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
-        let _ = session_tx.control.send(show_frame).await;
+        let _ = session_tx.send_control(show_frame).await;
         Some(sid)
     } else {
         None
     };
     drop(session_tx);
-    resume_client_update(&hub, &sessions, &host_id, &hello.app_version).await;
+    resume_client_update(&hub, &sessions, store.as_ref(), &host_id, &hello.app_version).await;
 
     // Priority writer task: control frames strictly preempt bulk frames (plan.md §3)
     let writer_shutdown = shutdown_tx.clone();
@@ -1311,7 +1694,12 @@ where
                 Some(bulk) = bulk_rx.recv() => bulk,
                 else => break,
             };
-            if write_frame(&mut wr, &next, MAX_SESSION_FRAME_BYTES).await.is_err() {
+            let written = tokio::time::timeout(
+                FRAME_WRITE_TIMEOUT,
+                write_frame(&mut wr, &next, MAX_SESSION_FRAME_BYTES),
+            )
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
                 let _ = writer_shutdown.send(true);
                 break;
             }
@@ -1337,6 +1725,7 @@ where
 
     // Reader loop with 60s idle timeout + immediate termination on revoke/writer error (plan.md §3)
     let mut fx_partial: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    let mut restrict_audit_window = (tokio::time::Instant::now(), 0u32);
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -1411,7 +1800,7 @@ where
                         if ended {
                             let stop = RemoteCtlMsg::Stop { session_id: header.session_id.clone() };
                             if let (Some(tx), Ok(f)) = (tx, remote_ctl_frame(&stop)) {
-                                let _ = tx.control.send(f).await;
+                                let _ = tx.send_control(f).await;
                             }
                             let mut h = hub.lock().await;
                             let reason = sanitize_display_text(&e, 200);
@@ -1430,6 +1819,7 @@ where
                         host.service_ram_mb = finite(p.service_ram_mb);
                         host.helper_ram_mb = finite(p.helper_ram_mb);
                         host.cpu_percent = finite(p.cpu_percent);
+                        host.last_seen_unix = chrono::Utc::now().timestamp();
                         host.freeze.overlay_used_mb = p.overlay_used_mb;
                     }
                 }
@@ -1455,6 +1845,20 @@ where
                             .as_mut()
                             .is_some_and(|j| j.on_result(&host_id, &r.request_id, r.ok, &clean_msg, now));
                         let action = s.take_pending_action(&host_id, &r.request_id);
+                        if action.is_some() {
+                            s.probes.answer(&host_id, &r.request_id, r.ok, &clean_msg);
+                        }
+                        match action {
+                            Some("fx_put") => {
+                                if let Some(job) = s.send_job.as_mut().filter(|j| j.job_id == r.request_id) {
+                                    job.on_result(&host_id, r.ok, &r.message);
+                                }
+                            }
+                            Some("fx_get") if s.collect_job_id.as_deref() == Some(r.request_id.as_str()) => {
+                                s.collect_progress.finish(&host_id, r.ok, &clean_msg);
+                            }
+                            _ => {}
+                        }
                         (matched, action)
                     };
                     if matched_update {
@@ -1474,13 +1878,35 @@ where
                             continue;
                         }
                         let mut h = hub.lock().await;
+                        if action_label == "fx_get"
+                            && let Some(job) = h.active_collect.as_mut().filter(|j| j.job_id == r.request_id)
+                        {
+                            job.finish_pc(&host_id);
+                            if job.lock_after
+                                && r.ok
+                                && let Some(host) = h.hosts.get_mut(&host_id)
+                            {
+                                host.locked = true;
+                            }
+                        }
                         h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &clean_msg, now);
+                        // The client lifted its restrictions: otherwise the next `Hello` would answer
+                        // with the old flags and block everything again.
+                        let torn_down = action_label == "freeze_teardown" && r.ok;
+                        if torn_down
+                            && let Some(host) = h.hosts.get_mut(&host_id)
+                        {
+                            host.usb_blocked = false;
+                            host.internet_blocked = false;
+                            host.sites_enabled = false;
+                        }
                         // Persist to disk only on failure so normal ok traffic cannot hammer disk I/O (A04).
-                        if !r.ok
+                        if (!r.ok || torn_down)
                             && let Some(st) = &store
                         {
                             let _ = st.save_state(&h);
-                            if let Some(last) = h.audit.recent(1).last() {
+                            if !r.ok
+                                && let Some(last) = h.audit.recent(1).last() {
                                 let _ = st.append_audit(last);
                             }
                         }
@@ -1493,7 +1919,12 @@ where
                 const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
                 if frame.payload.len() <= MAX_THUMB_BYTES {
                     let mut s = sessions.lock().await;
-                    s.thumbs.insert(host_id.clone(), frame.payload);
+                    if frame.payload.is_empty() {
+                        s.thumbs.remove(&host_id); // Nobody is logged on any more.
+                    } else {
+                        s.probes.picture(&host_id);
+                        s.thumbs.insert(host_id.clone(), Arc::new(frame.payload));
+                    }
                 }
             }
             FrameKind::FreezeState => {
@@ -1523,6 +1954,12 @@ where
             FrameKind::RestrictEvent => {
                 if let Ok(ev) = serde_json::from_str::<RestrictEventMsg>(&frame.header_json) {
                     let mut h = hub.lock().await;
+                    if restrict_audit_window.0.elapsed() >= Duration::from_secs(60) {
+                        restrict_audit_window = (tokio::time::Instant::now(), 0);
+                    }
+                    restrict_audit_window.1 = restrict_audit_window.1.saturating_add(1);
+                    let audit_store =
+                        store.as_deref().filter(|_| restrict_audit_window.1 <= MAX_RESTRICT_AUDITS_PER_MIN);
                     match ev {
                         RestrictEventMsg::UsbTamperRestored => {
                             h.push_alert(AlertRecord {
@@ -1533,6 +1970,7 @@ where
                                 detail: "USB engeli kurcalandı ve geri uygulandı".into(),
                                 sticky: false,
                             });
+                            audit_and_persist(&mut h, audit_store, &host_id, "restrict.usb_tamper", &host_id, "geri uygulandı");
                         }
                         RestrictEventMsg::InternetTamperRestored => {
                             h.push_alert(AlertRecord {
@@ -1543,24 +1981,26 @@ where
                                 detail: "İnternet engeli kurcalandı ve geri uygulandı".into(),
                                 sticky: false,
                             });
-                        }
-                        RestrictEventMsg::UsbBlockedAttach { device_kind, vendor_model } => {
-                            h.audit.record(
-                                &host_id,
-                                "restrict.usb_attach_blocked",
-                                vec![host_id.clone()],
-                                format!(
-                                    "{}: {}",
-                                    sanitize_display_text(&device_kind, 32),
-                                    sanitize_display_text(&vendor_model, 48)
-                                ),
-                            );
+                            audit_and_persist(&mut h, audit_store, &host_id, "restrict.internet_tamper", &host_id, "geri uygulandı");
                         }
                     }
                 }
             }
+            FrameKind::FxListing => {
+                if let Ok(listing) = decode_list_header::<FxListingHeader>(&frame.header_json, &frame.payload) {
+                    let mut s = sessions.lock().await;
+                    // Only the PC that was asked may answer.
+                    if s.fx_waiters.get(&listing.request_id).is_some_and(|(pc, _)| pc == &host_id)
+                        && let Some((_, waiter)) = s.fx_waiters.remove(&listing.request_id)
+                    {
+                        let _ = waiter.send(listing);
+                    }
+                }
+            }
             FrameKind::FxManifest => {
-                let Ok(manifest) = serde_json::from_str::<FxManifestHeader>(&frame.header_json) else {
+                let Ok(manifest) = decode_list_header::<FxManifestHeader>(&frame.header_json, &frame.payload) else {
+                    let mut h = hub.lock().await;
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.bad_manifest", &host_id, "dropped");
                     break;
                 };
                 let mut h = hub.lock().await;
@@ -1571,8 +2011,13 @@ where
                     _ => false,
                 };
                 if !accepted {
-                    h.audit.record(&host_id, "fx.unsolicited_or_quota_drop", vec![host_id.clone()], "dropped");
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.unsolicited_or_quota_drop", &host_id, "dropped");
                     break; // Immediate disconnect on unsolicited/quota violation (plan.md §13)
+                }
+                let blocked = h.active_collect.as_ref().map_or(0, |j| j.ignored_count(&host_id));
+                if blocked > 0 {
+                    let detail = format!("{blocked} dosya türü nedeniyle alınmadı");
+                    audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.blocked_type", &host_id, &detail);
                 }
             }
             FrameKind::FxData => {
@@ -1587,6 +2032,12 @@ where
                 };
                 let (accepted, expected_size, job_id) = {
                     let mut h = hub.lock().await;
+                    if h.active_collect
+                        .as_mut()
+                        .is_some_and(|j| j.job_id == req_job_id && j.is_ignored(&host_id, rel_path))
+                    {
+                        continue;
+                    }
                     let res = match &mut h.active_collect {
                         Some(job) if job.job_id == req_job_id => {
                             let ok = job.accept_chunk(&host_id, rel_path, frame.payload.len() as u64).is_ok();
@@ -1596,7 +2047,8 @@ where
                         _ => (false, None, String::new()),
                     };
                     if !res.0 {
-                        h.audit.record(&host_id, "fx.unsolicited_data_drop", vec![host_id.clone(), rel_path.to_owned()], "dropped");
+                        let path = sanitize_display_text(rel_path, 200);
+                        audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.unsolicited_data_drop", &host_id, &path);
                     }
                     res
                 };
@@ -1608,7 +2060,7 @@ where
                 let buf = fx_partial.entry(partial_key.clone()).or_default();
                 buf.extend_from_slice(&frame.payload);
                 if expected_size.is_some_and(|sz| buf.len() as u64 >= sz) {
-                    let completed = fx_partial.remove(&partial_key).unwrap_or_default();
+                    let mut completed = fx_partial.remove(&partial_key).unwrap_or_default();
                     let verified = {
                         let h = hub.lock().await;
                         h.active_collect
@@ -1620,19 +2072,24 @@ where
                         let mut h = hub.lock().await;
                         let path = sanitize_display_text(rel_path, 200);
                         audit_and_persist(&mut h, store.as_deref(), &host_id, "fx.hash_mismatch", &host_id, &path);
+                        let mut s = sessions.lock().await;
+                        if s.collect_job_id.as_deref() == Some(job_id.as_str()) {
+                            s.collect_progress.note_file(&host_id, rel_path, Some("bozuk geldi"));
+                        }
                     }
                     if verified {
                         let byte_len = completed.len();
                         let mut write_err: Option<String> = None;
                         let mut motw_warn: Option<String> = None;
                         let mut disk_path: Option<String> = None;
-                        let (collect_dir, run_folder, naming) = {
+                        let (collect_dir, run_folder, naming, direct) = {
                             let s = sessions.lock().await;
                             if s.collect_job_id.as_deref() == Some(job_id.as_str()) {
                                 (
                                     s.collect_dir.clone(),
                                     s.collect_folder_name.clone().unwrap_or_else(|| job_id.clone()),
                                     s.collect_naming.unwrap_or(CollectNaming::ByPc),
+                                    s.collect_direct,
                                 )
                             } else {
                                 continue;
@@ -1643,21 +2100,26 @@ where
                             let run_folder_c = run_folder.clone();
                             let host_c = host_id.clone();
                             let rel_c = rel_path.to_owned();
-                            let bytes_for_disk = completed.clone();
+                            let bytes_for_disk = std::mem::take(&mut completed);
                             let (dp, we, mw) = tokio::task::spawn_blocking(move || {
-                                let dest = collect_dest_path(&dir_c, &run_folder_c, naming, &host_c, &rel_c);
+                                let dest = if direct {
+                                    free_path(&dir_c.join(&rel_c))
+                                } else {
+                                    collect_dest_path(&dir_c, &run_folder_c, naming, &host_c, &rel_c)
+                                };
                                 let run_dir = dir_c.join(&run_folder_c);
+                                let csv_row = |disk_path: &str, status: &str| {
+                                    if !direct {
+                                        append_collect_csv_row(&run_dir, &host_c, &rel_c, bytes_for_disk.len(), disk_path, status);
+                                    }
+                                };
                                 match crate::store::write_atomic(&dest, &bytes_for_disk) {
                                     Ok(()) => {
                                         let dest_str = dest.to_string_lossy().into_owned();
                                         let motw = write_zone_identifier_ads(&dest_str).err().map(|e| {
                                             format!("dosya kaydedildi ancak Zone.Identifier (MOTW) yazılamadı: {e}")
                                         });
-                                        append_collect_csv_row(
-                                            &run_dir,
-                                            &host_c,
-                                            &rel_c,
-                                            bytes_for_disk.len(),
+                                        csv_row(
                                             &dest_str,
                                             if motw.is_some() { "kaydedildi (MOTW uyarısı)" } else { "kaydedildi" },
                                         );
@@ -1665,14 +2127,7 @@ where
                                     }
                                     Err(e) => {
                                         let err_s = e.to_string();
-                                        append_collect_csv_row(
-                                            &run_dir,
-                                            &host_c,
-                                            &rel_c,
-                                            bytes_for_disk.len(),
-                                            "",
-                                            &format!("hata: {err_s}"),
-                                        );
+                                        csv_row("", &format!("hata: {err_s}"));
                                         (None, Some(err_s), None)
                                     }
                                 }
@@ -1716,6 +2171,7 @@ where
                         if s.collect_job_id.as_deref() != Some(job_id.as_str()) {
                             continue;
                         }
+                        s.collect_progress.note_file(&host_id, rel_path, write_err.as_deref());
                         if s.collect_saved.len() < MAX_COLLECT_SAVED_RECORDS {
                             s.collect_saved.push(CollectedFileRecord {
                                 host_id: host_id.clone(),
@@ -1750,39 +2206,38 @@ where
         let still_current = s.senders.get(&host_id).is_some_and(|t| t.generation == generation);
         if still_current {
             s.senders.remove(&host_id);
+            // Otherwise the card would show the screen from before a restart until someone logs on.
+            s.thumbs.remove(&host_id);
+            s.fail_file_work(&host_id);
             if let Some(active) = s.broadcast.as_ref()
                 && let Some(sender) = active.sender.as_ref()
             {
                 sender.set_unicast_peers(collect_broadcast_peer_ips(&s.senders, &active.excluded_hosts));
             }
             let mut stop_broadcast_targets: Vec<ClientTx> = Vec::new();
+            let mut stopped_student_broadcast = false;
             if s.broadcast
                 .as_ref()
                 .is_some_and(|b| b.source_host_id.as_deref() == Some(host_id.as_str()))
             {
                 let _ = s.broadcast.take();
                 h.broadcast_active = false;
+                stopped_student_broadcast = true;
                 stop_broadcast_targets = s.senders.values().cloned().collect();
             }
             let remote_ended = s.remote.on_disconnect(&host_id);
             if let Some(host) = h.hosts.get_mut(&host_id) {
                 host.online = false;
+                host.last_seen_unix = chrono::Utc::now().timestamp();
             }
             if let Some(e) = remote_ended {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "remote.ended", &host_id, &e.reason);
             }
-            if !stop_broadcast_targets.is_empty() {
+            if stopped_student_broadcast {
                 audit_and_persist(&mut h, store.as_deref(), &host_id, "broadcast.source_disconnected", &host_id, "stopped");
                 drop(s);
                 drop(h);
-                let stop_frame = Frame {
-                    kind: FrameKind::ShowStop,
-                    header_json: "{}".into(),
-                    payload: Vec::new(),
-                };
-                for tx in stop_broadcast_targets {
-                    let _ = tx.control.send(stop_frame.clone()).await;
-                }
+                send_show_stop(stop_broadcast_targets).await;
             }
         }
     }
@@ -1833,6 +2288,40 @@ pub async fn run_udp_discovery_responder(hub: Arc<Mutex<ServerHub>>, hostname: S
     }
 }
 
+/// Open connections per address.
+#[derive(Clone, Default)]
+struct PeerSlots(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>);
+
+/// One open connection; dropping it frees its place.
+struct PeerSlot {
+    slots: PeerSlots,
+    ip: std::net::IpAddr,
+}
+
+impl PeerSlots {
+    fn take(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let mut open = self.0.lock().ok()?;
+        let count = open.entry(ip).or_default();
+        if *count >= MAX_CONNECTIONS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot { slots: self.clone(), ip })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let Ok(mut open) = self.slots.0.lock() else { return };
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// Runs the live TCP 7443 TLS 1.3 server listener (only called in real server runtime at school).
 pub async fn run_tls_server(
     ca: Arc<LabCa>,
@@ -1843,6 +2332,7 @@ pub async fn run_tls_server(
     store: Option<Arc<ServerStore>>,
 ) -> std::io::Result<()> {
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let peers = PeerSlots::default();
     let (tls_cfg, server_cert_der) = build_server_tls_config(&ca.cert_pem, server_cert_pem, server_key_pem)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let acceptor = TlsAcceptor::from(tls_cfg);
@@ -1854,10 +2344,9 @@ pub async fn run_tls_server(
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
-            drop(tcp); // over the connection cap: refuse immediately
-            continue;
-        };
+        // Over a cap: refuse immediately (dropping `tcp` closes it).
+        let Some(slot) = peers.take(peer.ip()) else { continue };
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else { continue };
         let _ = tcp.set_nodelay(true);
         let local_ip = tcp.local_addr().ok().map(|a| a.ip().to_string()).unwrap_or_default();
         let peer_v4 = match peer.ip() {
@@ -1872,7 +2361,7 @@ pub async fn run_tls_server(
         let s = sessions.clone();
         tokio::spawn(async move {
             let _ = handle_tls_connection_with_addrs(tcp, local_ip, peer_v4, acc, cd, ca_c, h, s, st).await;
-            drop(permit);
+            drop((permit, slot));
         });
     }
 }
@@ -1931,6 +2420,40 @@ mod tests {
     use rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
+    #[tokio::test]
+    async fn an_old_client_is_not_sent_commands_it_would_drop() {
+        let (control, mut sent) = mpsc::channel(4);
+        let (bulk, _bulk) = mpsc::channel(4);
+        let mut old = ClientTx::new(control, bulk, 1, String::new());
+        assert!(old.send_action(ClientAction::Mute { on: true }).await.is_err());
+        assert!(sent.try_recv().is_err());
+        assert_eq!(old.pending_action_count(), 0);
+        old.lesson_tools = true;
+        assert!(old.send_action(ClientAction::Mute { on: true }).await.is_ok());
+        assert!(sent.try_recv().is_ok());
+    }
+
+    #[test]
+    fn one_pc_cannot_take_every_connection() {
+        let peers = PeerSlots::default();
+        let (greedy, other) = (Ipv4Addr::new(10, 0, 0, 5).into(), Ipv4Addr::new(10, 0, 0, 6).into());
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER).map(|_| peers.take(greedy).unwrap()).collect();
+        assert!(peers.take(greedy).is_none());
+        assert!(peers.take(other).is_some());
+        held.pop();
+        assert!(peers.take(greedy).is_some());
+        held.clear();
+        assert!(peers.0.lock().unwrap().is_empty(), "closed connections leave nothing behind");
+    }
+
+    #[test]
+    fn a_refused_pc_is_audited_once_not_on_every_retry() {
+        let mut s = LiveSessions::default();
+        assert!(s.refusal_audit_due("aa"));
+        assert!((0..100).all(|_| !s.refusal_audit_due("aa")));
+        assert!(s.refusal_audit_due("bb"));
+    }
+
     /// Pure in-memory `tokio::io::duplex` end-to-end test (ZERO OS sockets opened on dev PC):
     /// 1) ALPN `elab-enroll` channel-bound SPAKE2 -> CSR -> CA signs client cert
     /// 2) ALPN `elab-v1` mTLS handshake -> Hello -> Server dispatches Lock command
@@ -1946,7 +2469,7 @@ mod tests {
         let enroll_code = hub_inner.enroll.open();
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         // --- Phase 1: Enrollment over ALPN `elab-enroll` ---
@@ -2039,6 +2562,10 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 120,
             folder_total_mb: 1024,
+            list_payload: true,
+            signed_stream: true,
+            file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2084,7 +2611,7 @@ mod tests {
         hub_inner.active_collect = Some(crate::files::ActiveCollectJob::new("job-99", 1024 * 1024));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
@@ -2121,6 +2648,10 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
+            signed_stream: true,
+            file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,
@@ -2193,7 +2724,7 @@ mod tests {
         hub_inner.active_collect = Some(crate::files::ActiveCollectJob::new("job-disk", 1024 * 1024));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-disk".into(), Some(tmp_dir.clone()));
+        live.begin_collect_job("job-disk".into(), Some(tmp_dir.clone()), CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
@@ -2229,6 +2760,10 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
+            signed_stream: true,
+            file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,
@@ -2309,6 +2844,26 @@ mod tests {
         assert_eq!(tx_ring.pending_action_count(), MAX_PENDING_ACTIONS_PER_HOST);
         assert_eq!(tx_ring.remove_pending_action(&ids[0]), None, "oldest entry must be evicted");
         assert_eq!(tx_ring.remove_pending_action(ids.last().unwrap()), Some("unlock"));
+        // A file job answers once per file; it must take one slot and match exactly that often.
+        tx_ring.record_pending_action("job".into(), "fx_put", 100);
+        assert!(tx_ring.pending_action_count() <= MAX_PENDING_ACTIONS_PER_HOST);
+        for _ in 0..100 {
+            assert_eq!(tx_ring.remove_pending_action("job"), Some("fx_put"));
+        }
+        assert_eq!(tx_ring.remove_pending_action("job"), None);
+
+        // Old client: a list it would read as empty is refused, never sent.
+        let long = ClientAction::SitesSet {
+            enabled: true,
+            version: 1,
+            domains: (0..2000).map(|i| format!("site{i}.example.com")).collect(),
+        };
+        assert!(tx_ring.send_action(long.clone()).await.is_err());
+        assert!(ctrl_rx.try_recv().is_err());
+        let mut tx_new = tx_ring.clone();
+        tx_new.list_payload = true;
+        tx_new.send_action(long).await.unwrap();
+        assert!(!ctrl_rx.try_recv().unwrap().payload.is_empty());
 
         // 2. End-to-end mTLS: client Result updates HostRecord::last_result and logs cmd.result_error.
         let ca = Arc::new(LabCa::generate("BT Lab 1").unwrap());
@@ -2322,7 +2877,7 @@ mod tests {
         hub_inner.upsert_host(HostRecord::enrolled("PC-04", "PC-04", &signed.serial_hex, &signed.sha256_hex));
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
-        live.begin_collect_job("job-99".into(), None);
+        live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
         let sessions = Arc::new(Mutex::new(live));
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
@@ -2358,6 +2913,10 @@ mod tests {
             freeze: Default::default(),
             folder_used_mb: 10,
             folder_total_mb: 1024,
+            list_payload: true,
+            signed_stream: true,
+            file_browser: true,
+            lesson_tools: true,
         };
         write_frame(
             &mut cli,

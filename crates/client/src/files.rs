@@ -3,38 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
-
 use elab_proto::validate::{ValidationError, ensure_not_system_folder, split_profile_shortcut};
 
 use crate::win::is_forbidden_reparse_tag;
-
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Strips Windows `\\?\` verbatim prefix returned by `std::fs::canonicalize` before validation.
 fn strip_verbatim_prefix(p: &str) -> &str {
     p.strip_prefix(r"\\?\UNC\")
         .or_else(|| p.strip_prefix(r"\\?\"))
         .unwrap_or(p)
-}
-
-/// Returns `true` if `path` is a symlink or Windows reparse point (junction/mount point),
-/// or if metadata cannot be read safely.
-pub fn is_reparse_or_symlink(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }
-            #[cfg(not(windows))]
-            {
-                meta.file_type().is_symlink()
-            }
-        }
-        Err(_) => true,
-    }
 }
 
 /// Resolves teacher shortcuts (`Masaüstü`, `Belgeler`, `İndirilenler`) against the active
@@ -74,6 +51,39 @@ fn join_profile(root: &str, sub: &str, rest: &str) -> String {
     if rest.is_empty() { base } else { format!("{base}\\{rest}") }
 }
 
+/// How a received file ended up on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Written,
+    /// The name was taken and the teacher chose to keep the existing file.
+    Skipped,
+    /// The name was taken; stored under this one.
+    Renamed(String),
+}
+
+/// `rapor.docx` → `rapor (2).docx`
+pub fn numbered_name(name: &str, n: u32) -> String {
+    match name.rfind('.').filter(|&i| i > 0) {
+        Some(i) => format!("{} ({n}){}", &name[..i], &name[i..]),
+        None => format!("{name} ({n})"),
+    }
+}
+
+/// Paths the teacher may rename or delete: no drive roots, system folders, profile roots (or
+/// anything above them) and not the desktop, documents and downloads folders themselves.
+pub fn ensure_modifiable(profile_root: &str, path: &str) -> Result<(), ValidationError> {
+    ensure_not_system_folder(path)?;
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (target, profile) = (norm(path), norm(profile_root));
+    let users = profile.rsplit_once('\\').map_or("", |(dir, _)| dir);
+    let is_profile = target.rsplit_once('\\').is_some_and(|(dir, _)| dir == users);
+    let is_shortcut = ["desktop", "documents", "downloads"].iter().any(|d| target == format!("{profile}\\{d}"));
+    if !target.contains('\\') || is_profile || is_shortcut || format!("{profile}\\").starts_with(&format!("{target}\\")) {
+        return Err(ValidationError::ProtectedSystemFolder);
+    }
+    Ok(())
+}
+
 /// Validates a file handle's reparse tag and final canonical path against the expected root.
 pub fn verify_final_path(reparse_tag: Option<u32>, final_path: &str, expected_root: &str) -> Result<(), ValidationError> {
     if reparse_tag.is_some_and(is_forbidden_reparse_tag) {
@@ -82,8 +92,8 @@ pub fn verify_final_path(reparse_tag: Option<u32>, final_path: &str, expected_ro
     let fp_clean = strip_verbatim_prefix(final_path);
     let root_clean = strip_verbatim_prefix(expected_root);
     ensure_not_system_folder(fp_clean)?;
-    let fp = fp_clean.replace('/', "\\").to_ascii_lowercase();
-    let root = root_clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let fp = fp_clean.replace('/', "\\").to_lowercase();
+    let root = root_clean.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     if fp == root || fp.starts_with(&format!("{root}\\")) {
         Ok(())
     } else {
@@ -91,29 +101,24 @@ pub fn verify_final_path(reparse_tag: Option<u32>, final_path: &str, expected_ro
     }
 }
 
-/// Production-path reparse + canonicalization check used by both `write_received_file` (FxPut)
-/// and `handle_fx_get` (FxGet) so a SYSTEM-privileged client never escapes `expected_root`
-/// or touches protected Windows directories via junctions/symlinks (OWASP A01/A03).
-pub fn canonicalize_and_verify(path: &Path, expected_root: &Path) -> Result<PathBuf, ValidationError> {
-    if is_reparse_or_symlink(path) || is_reparse_or_symlink(expected_root) {
-        return Err(ValidationError::UnsafePath("symlink veya junction reddedildi".into()));
-    }
-    let canon_root = std::fs::canonicalize(expected_root)
-        .map_err(|_| ValidationError::UnsafePath("kök dizin çözümlenemedi".into()))?;
-    let canon_path = std::fs::canonicalize(path)
-        .map_err(|_| ValidationError::UnsafePath("hedef yol çözümlenemedi".into()))?;
-    verify_final_path(
-        None,
-        &canon_path.to_string_lossy(),
-        &canon_root.to_string_lossy(),
-    )?;
-    Ok(canon_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::win::IO_REPARSE_TAG_MOUNT_POINT;
+
+    #[test]
+    fn profile_and_drive_roots_cannot_be_renamed_or_deleted() {
+        let profile = r"C:\Users\LAB5-OGRENCI07";
+        for p in [r"C:\", r"D:\", r"C:\Users", profile, r"C:\Users\Baska", r"C:\Users\LAB5-OGRENCI07\Desktop\", r"C:\Windows\a"] {
+            assert!(ensure_modifiable(profile, p).is_err(), "{p}");
+        }
+        for p in [r"C:\Users\LAB5-OGRENCI07\Desktop\Sınav", r"D:\Ders", r"C:\Ders\a.txt"] {
+            assert!(ensure_modifiable(profile, p).is_ok(), "{p}");
+        }
+        assert_eq!(numbered_name("rapor.docx", 2), "rapor (2).docx");
+        assert_eq!(numbered_name("Ödev", 3), "Ödev (3)");
+        assert_eq!(numbered_name(".gizli", 2), ".gizli (2)");
+    }
 
     #[test]
     fn resolves_local_shortcuts_and_blocks_system_paths_and_junctions() {

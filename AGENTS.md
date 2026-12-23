@@ -45,6 +45,15 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 - Ajanlar yalnız `dev` (veya `feature/<ajan>-<konu>`) dalında çalışır. `main`'e push, PR birleştirme,
   etiket (`v*`) atma ve kararlı sürüm onayı (`release-stable` ortamı) **yalnız insan** yapar.
 - Commit: tek amaçlı, Conventional Commits; yalnız kendi dosyalarını `git add <yol>` ile ekle.
+- Commit başlığı **emir kipiyle bitmez** (`yap`, `ekle`, `düzelt`, `gider`, `kapat` yok). Yapılan değişiklik
+  geçmiş zamanla yazılır: `eklendi`, `düzeltildi`, `kaldırıldı`. Sürüm commit'i yalnız `chore(release): Sürüm X.Y.Z`
+  olur. Bu kural genel commit skill'indeki emir kipi kuralının yerine geçer. Ayrıntı ve örnekler:
+  `docs/GELISTIRME.md` "Commit mesajı".
+- **Sürüm notu zorunlu:** kullanıcının fark edeceği her değişiklik, aynı commit'te kökteki `CHANGELOG.md` →
+  `## [Yayınlanmadı]` altına, `### Eklendi` / `### Düzeltildi` / `### Çıkarıldı` bölümlerinden birine tek cümleyle
+  yazılır. Sürüm yükseltilirken bu başlık `## [X.Y.Z] - YYYY-AA-GG` olur ve üstüne boş `## [Yayınlanmadı]` açılır.
+  ELab güncellemeden sonra öğretmene bu metni gösterir; notu olmayan sürümde CI ve `release.yml` durur.
+  Ayrıntı: `docs/GELISTIRME.md` "Sürüm notu".
 - Kod/belge/commit'e parola, token, imza anahtarı, okul/kişi bilgisi, iç IP yazılmaz.
 - Testler CI'da koşar; sonucu `gh run view --log-failed` ile oku, yerelde `cargo test` çalıştırma.
 - Güncelleme yolunda (imza doğrulama, geri düşürme reddi, updater pipe'ının sabit komut kümesi,
@@ -56,15 +65,16 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 |---|---|
 | `crates/proto` | Çerçeve formatı, mesajlar, doğrulama, `remote` (uzaktan izleme/kontrol protokolü) |
 | `crates/pki` | CA/CSR, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları |
-| `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
-| `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `capture` (GDI yakalama), `remote_viewer` (ayrı izleme/kontrol penceresi), `icons` |
+| `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `browse` (tek PC diskinde gezinme; REST/MCP yolu yok), `lesson` (geri sayım, öğretmen tercihleri; REST/MCP yolu yok), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
+| `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `class` (hedef ve ders komutları), `shell` (komut çubuğu, menüler), `monitor` (kart/oda/liste), `details` (sağ panel), `tools` (küçük pencereler), `palette` (Ctrl+K), `views` (Ayarlar), `capture` (ana ekran yakalama), `source_capture` (seçilen ekran/pencere yayını, WGC), `remote_viewer` (ayrı izleme/kontrol penceresi), `file_manager` (Dosyalar penceresi), `release_notes` (güncelleme sonrası Yenilikler penceresi), `icons` |
 | `crates/elabctl` | CLI ve `elabctl mcp` |
-| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (servis/pipe/yardımcı, unsafe Win32), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
-| `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu; `src/bin/epkg.rs` imzalama aracı |
+| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, öğrenci pencereleri `paint`/`student_ui` ve ders araçları `lesson`; `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
+| `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu, `changelog` (`CHANGELOG.md` okuma); `src/bin/epkg.rs` imzalama ve sürüm notu aracı |
 | `crates/updater` | `elab-updater.exe`: öğretmen PC güncelleyici servisi `ELabGuncelleyici` (GitHub yoklama, kurulum) |
 | `crates/stream` | Ekran akışı paketleri (AES-256-GCM, tekrar penceresi) |
 | `tools/netcheck` | Aşama 0 ağ testi |
 | `installer/ELab.iss` | Inno Setup kurulum paketi |
 | `.github/workflows` | `ci.yml` (dev/main/PR), `release.yml` (etiket → imzalı `.epkg`, beta = ön sürüm) |
+| `CHANGELOG.md` | Sürüm notlarının tek kaynağı (ELab penceresi + GitHub Release) |
 | `docs/GELISTIRME.md` | Dallar, kanallar, sürüm çıkarma, ajan çalışma düzeni |
 | `dist/` | `build.ps1 -SkipTests` çıktısı + `SHA256SUMS` |

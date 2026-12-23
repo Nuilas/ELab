@@ -35,6 +35,9 @@ jobs:
         with:
           fetch-depth: 0 # kararlı etiketin main geçmişinde olduğunu doğrulamak için
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-win"
 
       # Etiket = gömülü sürüm = paket sürümü olmalı. Aksi halde istemci "yeni" paketi
       # kurar ama eski sürümü bildirir ve güncelleme döngüye girer (ya da indirme reddedilir).
@@ -70,6 +73,10 @@ jobs:
           $cargoVer = $m.Groups[1].Value
           if ($ver -ne $cargoVer) {
             throw "Etiket sürümü ($ver) Cargo.toml sürümüyle ($cargoVer) aynı olmalı."
+          }
+          # Tam denetimi testler ve `epkg notes` yapar; bu satır eksik notu derlemeden önce yakalar.
+          if (-not (Select-String -Path CHANGELOG.md -SimpleMatch "## [$ver] - " -Quiet)) {
+            throw "CHANGELOG.md içinde $ver sürümünün notu yok (docs/GELISTIRME.md, Sürüm notu)."
           }
           foreach ($pair in @(
             @('ELAB_UPDATE_PUBKEY_HEX', $env:ELAB_UPDATE_PUBKEY_HEX),
@@ -137,6 +144,14 @@ jobs:
           & $epkg verify --component server --current 0.0.0 --in "dist\ELab-${ver}.epkg"
           if ($LASTEXITCODE -ne 0) { throw "sunucu paketi kendi doğrulayıcımızdan geçmedi" }
 
+      # Release metni ile ELab'ın güncelleme sonrası penceresi aynı kaynaktan çıkar: CHANGELOG.md.
+      - name: Sürüm notunu hazırla
+        shell: pwsh
+        run: |
+          & .\target\release\epkg.exe notes --version $env:ELAB_VERSION --in CHANGELOG.md --out dist\surum-notu.md
+          if ($LASTEXITCODE -ne 0) { throw "sürüm notu hazırlanamadı" }
+          Get-Content -Encoding utf8 dist\surum-notu.md
+
       # .epkg dosyaları build.ps1'den sonra oluştuğu için özet burada yalnız yayınlanan dosyalar için üretilir.
       - name: SHA256SUMS (yalnız yayınlanan paketler)
         shell: pwsh
@@ -171,7 +186,7 @@ jobs:
         with:
           prerelease: ${{ env.ELAB_PRERELEASE == 'true' }}
           make_latest: ${{ env.ELAB_PRERELEASE == 'true' && 'false' || 'true' }}
-          generate_release_notes: true
+          body_path: dist/surum-notu.md
           files: |
             dist/ELab-Setup.exe
             dist/ELab-Client-*.epkg

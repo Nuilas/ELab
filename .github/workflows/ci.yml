@@ -66,3 +66,14 @@ jobs:
           $src = Get-Content -Raw $p
           if ($src -notmatch 'ELAB_UPDATE_SIGNING_KEY_HEX') { throw 'imza anahtarı yalnız ortam değişkeninden okunmalı' }
           Write-Output 'epkg imza anahtarı ortam değişkeninden okunuyor.'
+
+  # Bilinen açıklar, lisanslar ve kaynaklar (OWASP A06); politika: deny.toml
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --locked

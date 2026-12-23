@@ -231,7 +231,21 @@ pub enum PipeCommand {
     RemoteStart { control: bool, max_fps: u8 },
     RemoteStop,
     RemoteInput { event: elab_proto::messages::RemoteInputMsg },
+    /// Answered with `PipeReply::ToolResult`.
+    Tool { id: u64, tool: LessonTool },
+    /// Countdown on the screen; 0 seconds removes it.
+    Timer { seconds: u32, text: String },
     Ping,
+}
+
+/// What the helper does in the student's session on the teacher's behalf.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum LessonTool {
+    OpenUrl { url: String },
+    OpenApp { program: String },
+    CloseApps,
+    Mute { on: bool },
 }
 
 /// Replies or user-initiated emergency requests sent from UI helper back to Session 0 service.
@@ -258,6 +272,7 @@ pub enum PipeReply {
         keyframe: bool,
     },
     RemoteStatus { ok: bool, message: String },
+    ToolResult { id: u64, ok: bool, message: String },
     Error { message: String },
 }
 
@@ -284,6 +299,9 @@ mod tests {
         let j = serde_json::to_string(&cmd).unwrap();
         let dec: PipeCommand = serde_json::from_str(&j).unwrap();
         assert_eq!(cmd, dec);
+
+        let tool = PipeCommand::Tool { id: 3, tool: LessonTool::OpenUrl { url: "https://eba.gov.tr".into() } };
+        assert_eq!(serde_json::from_str::<PipeCommand>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
 
         let r_start = PipeCommand::RemoteStart { control: true, max_fps: 20 };
         let dec_start: PipeCommand = serde_json::from_str(&serde_json::to_string(&r_start).unwrap()).unwrap();

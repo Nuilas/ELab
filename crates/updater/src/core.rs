@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use elab_update::github::{Channel, ReleaseChoice};
+use elab_update::ipc::UpdaterState;
 use elab_update::{Component, MAX_PACKAGE_BYTES, embedded_release_pubkey, verify_package_file};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,7 @@ pub const FIRST_CHECK_DELAY_SECS: u64 = 30 * 60;
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// "Şimdi kontrol et" is throttled (unauthenticated GitHub API: 60 requests/hour per IP,
 /// shared by every PC behind the school NAT).
-pub const MIN_MANUAL_CHECK_GAP_SECS: i64 = 60;
+pub const MIN_MANUAL_CHECK_GAP_SECS: i64 = 10;
 
 /// Staging directory: `C:\Program Files\ELab\guncelleme\`. It lives under Program Files on
 /// purpose: standard users cannot write there, so nobody can swap the verified Setup.exe
@@ -166,6 +167,12 @@ pub fn plan_after_poll(choice: Option<ReleaseChoice>, staged_ok: impl Fn(&str) -
     }
 }
 
+/// State after a failed poll: a package that is already downloaded and verified stays installable
+/// (it is verified once more before Setup runs), so a school without internet can still install it.
+pub fn state_after_failed_check(ready_version: Option<&str>) -> UpdaterState {
+    if ready_version.is_some() { UpdaterState::Ready } else { UpdaterState::Error }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +194,12 @@ mod tests {
         assert_eq!(plan_after_poll(None, |_| true), Plan::UpToDate);
         assert_eq!(plan_after_poll(Some(choice("0.3.0")), |v| v == "0.3.0"), Plan::AlreadyStaged(choice("0.3.0")));
         assert_eq!(plan_after_poll(Some(choice("0.3.0")), |_| false), Plan::Download(choice("0.3.0")));
+    }
+
+    #[test]
+    fn failed_poll_keeps_the_staged_package_installable() {
+        assert_eq!(state_after_failed_check(Some("0.3.0")), UpdaterState::Ready);
+        assert_eq!(state_after_failed_check(None), UpdaterState::Error);
     }
 
     #[test]

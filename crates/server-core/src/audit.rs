@@ -50,6 +50,11 @@ impl AuditLog {
         let start = self.entries.len().saturating_sub(limit);
         &self.entries[start..]
     }
+
+    /// A copy of the last `limit` entries, for a view that shows only those.
+    pub fn tail(&self, limit: usize) -> Self {
+        Self { entries: self.recent(limit).to_vec() }
+    }
 }
 
 #[cfg(test)]
@@ -65,5 +70,8 @@ mod tests {
         assert!(log.entries.len() <= MAX_IN_MEMORY_AUDIT_ENTRIES);
         let last = log.recent(1).last().expect("latest entry present");
         assert_eq!(last.targets, vec![format!("PC-{}", MAX_IN_MEMORY_AUDIT_ENTRIES + 499)]);
+        let tail = log.tail(3);
+        assert_eq!(tail.entries.len(), 3);
+        assert_eq!(tail.recent(1)[0].targets, log.recent(1)[0].targets);
     }
 }

@@ -34,43 +34,9 @@ flowchart LR
 
 ---
 
-## 2. Rune Pro Arayüz ve Menü Gruplama Mimarisi (Referans Tasarım)
+## 2. Arayüz (Referans Tasarım)
 
-Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi (`rune_kit::shell` + OKLab `Kit::from_palette`, sistem Açık/Koyu temasına otomatik uyum, `ScrollBarStyle::windows`, `rune-motion` yay animasyonları — Reduce Motion uyumlu) üzerinde inşa edilir.
-
-### 2.1 Bilgi Mimarisi ve Menü Grupları
-
-- **Sol Gezinti Çubuğu (`Sidebar`, daraltılabilir — 4 mantıksal bölüm):**
-  1. **Sınıf**
-     - `İzleme` (ana küçük resim ızgarası + filtre çubuğu)
-     - `Oda Düzeni` (sürükle-bırak fiziksel masa yerleşimi)
-  2. **Koruma & Sistem**
-     - `Dondurma & O:` *(Aşama 2)* — Deep Freeze Enterprise benzeri KPI filtre kartları (`Donuk`, `İzinsiz kapatıldı`, `Çözük (öğretmen)`, `Pro / Yok`), birim/kanarya/overlay/`O:` tablosu
-     - `Kısıtlamalar` *(Aşama 3)* — USB depolama, yalnız WAN internet, `hosts` engelli site listesi ve PC başına uygulanan sürüm
-  3. **Ders İşlemleri**
-     - `Dosyalar` *(Aşama 4)* — Dosya Gönder, Topla, Aktif/Son İşler, Tek PC Çift Bölmeli `FileTree`
-  4. **Yönetim**
-     - `Kayıt Modu` — SPAKE2 6 haneli kod, 2 saat sayaç, yeni kaydolanlar, 5 yanlış deneme uyarısı
-     - `Ayarlar` — Genel & Ağ · Acil Durum Paneli · Güncelleme · Şifreli Yedek (`.lkb`) · Yönetim API / MCP · Denetim Kaydı (`audit.log`)
-
-- **Üst Kalıcı Uyarı Şeritleri (`Callout`):**
-  - Kapanmayan kırmızı **Dondurma İzinsiz Kapatıldı** şeridi (`Hepsini yeniden dondur`)
-  - Aktif **Ekran Yayını** şeridi *(1b — yayın sürerken öğretmen masaüstünde ayrıca `rune::overlay` ile `WS_EX_NOACTIVATE` yüzen mini kontrol çubuğu)*
-  - **Güncelleme hazır** şeridi (`Sürüm notları` · `Dosyadan güncelle` · `Tek tıkla güncelle`)
-  - **MCP Onay Bekliyor** göstergesi (60 sn geri sayımlı `Dialog`)
-
-- **Bağlamsal Üst Komut Çubuğu (`Toolbar` — hedef kapsamı + 4 kompakt grup):**
-  - **Kapsam etiketi:** `Seçili: N PC` veya `Tüm sınıf (15 PC)` + tek tık `Tümünü seç / Temizle`
-  - **Grup 1 — Dikkat & İletişim:** `Kilitle` · `Kilidi aç` · `Mesaj…`
-  - **Grup 2 — Yayın & İzleme (1b):** `Ekranımı göster ▾` *(Tüm ekran / Monitör / Tek pencere / Düşük bant)* · `İzle / Kontrol et`
-  - **Grup 3 — Kısıtla & Dosya (3–4):** `Kısıtla ▾` *(USB / İnternet WAN / Site engeli)* · `Dosya ▾` *(Gönder / Topla)*
-  - **Grup 4 — Güç:** `Güç ▾` *(Aç WoL / Yeniden başlat / Kapat / Oturumu kapat)*
-
-- **Merkez Alan & Yardımcı Paneller:**
-  - **Filtre & Arama Satırı:** Durum çipleri (`Tümü`, `Çevrimiçi`, `Kilitli`, `Kapalı`, `Alarm`) + anlık arama (`TextInput`) + hızlı komut paleti (`Ctrl+K`, `Combobox`/`PopupList`).
-  - **Sağ Ayrıntı Çekmecesi (katlanabilir):** Tek PC seçiliyken telemetri (`Overlay`, `O:`, RAM/CPU, Win10 güvenlik desteği uyarısı, USB 30 dk geçici izin, tek PC eylemleri); çoklu seçimde toplu işlem özeti.
-  - **Sağ Tık Bağlam Menüsü (`context_menu`) & Çift Tık:** Kart üzerinde anlık tek PC komutları; çift tıkta tam ekran anlık görüntü (1b'de canlı izleme/kontrol `media-viewer` / `zoom-pan`).
-  - **Alt Durum Çubuğu:** Lab adı · mTLS durumu · `procwatch` sunucu RAM · Görünüm seçici (`SegmentedControl`: `Izgara` / `Oda` / `Liste`) · Küçük resim boyutu `Slider` (15–40 PC uyumu).
+Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran; üstte hedef ve komutlar, altında süzgeç ve süren işler, ortada kart / oda / liste görünümü, sağda ayrıntı paneli. Aşağıdaki maddelerde geçen sol gezinti, dört gruplu araç çubuğu, alt durum çubuğu ve `Dondurma & O:` görünümü o tasarımdan öncesini anlatır; karşılıkları ana ekran ile **Ayarlar → Dondurma**'dır.
 
 ---
 
@@ -92,7 +58,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 
 #### 0b. Geliştirme PC'sinde Rune Windows Spike
 - [x] Kök `Cargo.toml` iskeletini kur: `resolver = "3"`, `anomalyco/rune` tam commit `rev` sabitleme ve `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) eşlemesi.
-- [x] `deny.toml` (`allow-git = ["https://github.com/anomalyco/rune"]`, GPLv3 uyumlu lisans izin listesi) ve CI için `check_rune_pins.py` doğrulama adımını ekle.
+- [x] `deny.toml` (`allow-git = ["https://github.com/anomalyco/rune"]`, GPLv3 uyumlu lisans izin listesi) ve CI'da Rune `rev` eşleşme denetimi (`ci.yml` içindeki adım).
 - [x] `server-ui` derleme profilinde `lto = "thin"`, `client`/`elabctl` için `lto = "fat"` yapılandır.
 - [ ] Aşağıdaki 5 teknik riski spike ile doğrula:
   1. **Sistem tepsisi + pencere gizleme:** Rune dahili `tray/` modülüyle ana pencere kapatıldığında uygulamanın çıkmadan tepside yaşaması ve tepsiden/arka plan `tokio` kanalından pencerenin yeniden uyandırılması.
@@ -123,12 +89,13 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [x] Hub, öncelikli yazma kuyruğu (kontrol > 16 KB toplu veri parçaları), `TCP_NODELAY`, 15 sn ping / 60 sn okuma zaman aşımı.
 - [x] Kalıcı depolama: `clients.json`, `layout.json`, `audit.log` (dönemlik saklama, JSON satırları), kalıcı uyarı deposu.
 - [x] Kayıt modu yöneticisi (6 haneli bellek içi kod, 2 saat zaman aşımı, 5 yanlışta yenileme + uyarı).
-- [x] Wake-on-LAN gönderici (UDP 9/7, alt ağ yayını + `255.255.255.255`, 30 sn sonra `wol_relay` yedeği).
-- [x] MCP onay kuyruğu (60 sn zaman aşımı; `power`, `freeze_set`, `show_start`, >3 PC toplu işlemler).
+- [x] Wake-on-LAN gönderici (UDP 9/7, alt ağ yayını + `255.255.255.255`).
+- [ ] Wake-on-LAN yedeği: 30 sn içinde bağlanmayan PC için çevrimiçi bir öğrenci PC'sinden `wol_relay`.
+- [x] MCP onay kuyruğu (60 sn zaman aşımı; `power`, `freeze_set`, `show_start`, kısıtlama kaldırma, 10 dakikada >3 PC).
 - [x] REST API (`axum`, `127.0.0.1:7080`): sabit zamanlı Bearer token, `Host` başlığı denetimi, 64 KB gövde sınırı, dar kapsamlı `mcp.token`.
 
 #### 3. İstemci (`crates/client`)
-- [x] **Session 0 Servis (`src/service/`):** bağlantı döngüsü (son IP → UDP keşif CA özetiyle → makine adı; 1–30 sn üstel bekleme), komut yürütme (idempotent), güç (`InitiateShutdownW` anında / `WTSLogoffSession`), `wol_relay`, Olay Günlüğü 7036/7034 kapanma tespiti.
+- [x] **Session 0 Servis (`src/service/`):** bağlantı döngüsü (son IP → UDP keşif CA özetiyle → makine adı; 1–30 sn üstel bekleme), komut yürütme (idempotent), güç (`InitiateShutdownW` anında / `WTSLogoffSession`), Olay Günlüğü 7036/7034 kapanma tespiti.
 - [x] **Kullanıcı Jetonlu Yardımcı (`src/ui/` + `src/ipc/`):**
   - Servis yardımcıyı **oturum kullanıcısının jetonuyla** (`WTSQueryUserToken` + `CreateProcessAsUser`) başlatır; SYSTEM GUI penceresi açılmaz (LPE önlemi).
   - Named pipe `\\.\pipe\elab-ui`: ACL SYSTEM + aktif oturum SID; servis `GetNamedPipeClientProcessId` ile yalnızca kendi başlattığı yardımcı PID'ini kabul eder.
@@ -147,26 +114,28 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - WoL denetimi (`--fix-wol` opsiyonel), tek kullanımlık imzalı kaldırma kodu (10 dk) ve uzaktan kaldırma.
 
 #### 4. Güncelleme Altyapısı (`crates/update` — `#![forbid(unsafe_code)]`)
-- [x] `minisign` (Ed25519) imza doğrulaması (gömülü `keys/elab.pub`), sürüm geri düşürme reddi.
-- [x] Sunucu: açılıştan 30 dk sonra GitHub Releases kontrolü, tek tık sessiz Inno Setup güncellemesi, "Dosyadan güncelle" desteği.
+- [x] Ed25519 imzalı `.epkg` doğrulaması (derlemede gömülen açık anahtar; `minisign` biçimi kullanılmaz), sürüm geri düşürme reddi.
+- [x] Sunucu: açılıştan 30 dk sonra GitHub Releases kontrolü, tek tık sessiz Inno Setup güncellemesi ("Dosyadan güncelle" 2026-12-20 kararıyla kaldırıldı, plan §0).
 - [x] İstemci güncelleme durum makinesi (`update.json`):
   - UWF kapalı PC'lerde doğrudan `C:\Program Files\ELab\` içinde `elab-client update-apply` + 2 dk sağlık kontrolü + geri alma.
   - UWF açık PC'lerde (Aşama 2 ile devreye girer) geçici `Winlogon\Shell` (`elab-client.exe ui --updating` → işlem/hata/zaman aşımında `explorer.exe` geri yükleme garantili) + UWF kapat → güncelle → doğrula → UWF aç + WoL ile açılanları sonunda kapat.
 
 #### 5. CLI & MCP (`crates/elabctl`)
-- [x] `clap` alt komutları: `hosts`, `lock`, `unlock`, `message`, `layout`, `screenshot`, `power`, `wake`, `bench`, `revoke`, `uninstall`, `uninstall-code`, `info`, `enroll`, `backup`, `update`, `mcp`.
+- [x] `clap` alt komutları: `hosts`, `lock`, `unlock`, `message`, `power`, `wake`, `bench`, `info`, `enroll`, `update`, `mcp`.
+- [ ] Eksik alt komutlar: `layout`, `screenshot`, `revoke`, `uninstall`, `uninstall-code`, `backup`, `freeze servicing`, `usb allow` (tam liste plan §9.1).
 - [x] `--json`, `--dry-run`, sabit çıkış kodları (`0/1/2/3/4`), `X-Lab-Actor` başlığı.
-- [x] `elabctl mcp` (`rmcp`, stdio): dar yetkili `mcp.token`, KVKK gereği `screenshot` varsayılan kapalı.
+- [x] `elabctl mcp` (stdio üzerinde kendi küçük JSON-RPC katmanımız; `rmcp` kullanılmıyor): dar yetkili `mcp.token`, KVKK gereği `screenshot` varsayılan kapalı.
 
 #### 6. Pro Rune Sunucu Arayüzü (`crates/server-ui`)
 - [x] `rune_kit::shell` kabuğu: daraltılabilir `Sidebar`, bağlamsal 4 gruplu `Toolbar`, katlanabilir sağ ayrıntı çekmecesi, alt durum çubuğu (`SegmentedControl` + küçük resim `Slider` + `procwatch` RAM).
 - [x] Izgara (`rune-image`), sürükle-bırak Oda Düzeni (`layout.json`), yoğun Liste (`Table` + `TableState`), sağ tık `context_menu`, çift tık tam ekran anlık görüntü.
-- [x] Kayıt Modu ekranı (büyük 6 haneli SPAKE2 kodu), İlk Açılış Sihirbazı (ağ/lab adı, ≥10 karakter acil parola, `.lkb` yedek, kayıt kodu), MCP 60 sn Onay `Dialog`, Ayarlar (Genel, Acil Panel, Güncelleme, Yedek, API/MCP, Audit).
+- [x] Kayıt Modu ekranı (büyük 6 haneli SPAKE2 kodu), ilk açılışta laboratuvar adı ve ardından kayıt kodu, MCP 60 sn Onay `Dialog`, Ayarlar (Genel, Acil Panel, Güncelleme, Yedek, API/MCP, Audit).
+- [ ] İlk açılışın kalanı: ağ arayüzü seçimi, ağda aynı adın denetimi, acil durum parolasının zorunlu sorulması (plan §10).
 - [x] Dahili `tray/` + `rune-notify` entegrasyonu.
 - [x] `rune-headless` altın PNG ve erişilebilirlik ağacı test paketi.
 
 #### 7. Paketleme & CI (`.github/workflows/`)
-- [x] `ci.yml`: `cargo test`, `clippy`, `cargo deny`, `cargo audit`, `check_rune_pins.py`, `rune-headless` testleri.
+- [x] `ci.yml`: `cargo test`, `clippy`, `cargo deny` (açıklar, lisanslar, kaynaklar; `cargo audit` ile aynı RustSec verisi), Rune `rev` denetimi, `rune-headless` testleri.
 - [x] `release.yml`: korumalı `release` ortamında `windows-latest` derleme, `ELab-Setup.exe` (Inno Setup: Öğretmen / Öğrenci seçimi, Win11 24H2+ & Win10 22H2 denetimi, sessiz parametreler), imzalı istemci paketi, `SHA256SUMS`, GitHub artifact attestation.
 
 **Aşama 1a Pilot & Kabul Ölçütleri (Okulda 3 PC → 15 PC):**
@@ -193,7 +162,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
     6. `LabVeri` içinde **yalnız kurulumda** sabit boyutlu VHDX oluştur (`--folder-size`, varsayılan 1 GB; sonradan canlı büyütme yok) → `O:` "Ödevlerim" + NTFS `FILE_EXECUTE` reddi + AppLocker yol reddi.
     7. `%ProgramData%\ELabIstemci\` UWF istisnası + **NTFS `FILE_EXECUTE` reddi + AppLocker yol reddi** + beklenmeyen dosya denetimi (güncelleme `C:\Program Files\ELab\`'dan çalıştığı için etkilenmez).
     8. `Client-UnifiedWriteFilter` etkinleştir → yeniden başlat (filtre kapalı başlar).
-  - `freeze on/off/servicing/commit/exclude/volumes/status/teardown` (8 GB disk overlay, %70/%90 eşik, kalıcı overlay kapalı, `NoAutoUpdate=1`/Store/tarayıcı güncelleyicileri kapalı, Defender tanımları açık).
+  - `freeze on/off/commit/exclude/volumes/status/teardown` (bakım modu `servicing` yapılmadı; 8 GB disk overlay, %70/%90 eşik, kalıcı overlay kapalı, `NoAutoUpdate=1`/Store/tarayıcı güncelleyicileri kapalı, Defender tanımları açık).
   - **Kanarya doğrulaması:** her donuk birime açılışta kanarya dosyası yazılır; sonraki açılışta hâlâ duruyorsa kırmızı `canary=fail` alarmı.
   - **Kurcalama tespiti:** 15 sn'de bir UWF şimdiki/sonraki açılış, birim listesi ve kalıcı overlay kontrolü; izinsiz değişiklikte anında `freeze_state` olayı.
 - [x] `crates/server-ui` **Dondurma & O:** görünümü (Deep Freeze Enterprise tarzı KPI kartları, birim/kanarya/overlay/`O:` tablosu, kapanmayan kırmızı şerit, tek tık `Yeniden dondur → Şimdi / Ders sonunda` `Dialog`, `freeze setup` birim seçici sihirbazı).
@@ -210,7 +179,9 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 **Amaç:** Metinde piksel keskinliği + videoda akıcı 30 fps; öğrenci sayısından bağımsız ağ yükü.
 
 #### İş Paketleri
-- [x] `crates/stream` (`#![forbid(unsafe_code)]` + `cargo fuzz`): yayın paket başlığı, 64×64 karo ve ayrı imleç mesajları, AES-256-GCM (yayın başına mTLS üzerinden taze anahtar, replay korumalı nonce), RaptorQ FEC (%5–20 dinamik yedek), kare içi pacing.
+- [x] `crates/stream` (`#![forbid(unsafe_code)]`): yayın paket başlığı, 64×64 karo ve ayrı imleç mesajları, AES-256-GCM (yayın başına mTLS üzerinden taze anahtar, replay korumalı nonce), kare içi pacing.
+- [ ] `crates/stream`: RaptorQ FEC (%5–20 dinamik yedek) — henüz yazılmadı.
+- [ ] `crates/stream`: paket/karo/imleç ayrıştırıcıları için `cargo fuzz` hedefleri.
 - [x] `crates/client/src/screen/`:
   - DXGI Desktop Duplication yakalama (değişen/taşınan dikdörtgenler; `DXGI_ERROR_ACCESS_LOST` toparlama).
   - Bölge sınıflandırma: az değişen karolar fark + `zstd` kayıpsız; çok değişen bölgeler kopyasız D3D11 Video Processor (BGRA→NV12) + `IMFDXGIDeviceManager` Media Foundation donanımsal H.264 (`CODECAPI_AVLowLatencyMode`, B-kare yok, kademeli yenileme/GDR; 0,5 sn durgunlukta kayıpsız netleştirme).
@@ -220,7 +191,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 - [ ] Ağ: çok noktaya yayın `7445/udp` (`239.255.x.y` CA özetinden türetilmiş, TTL=1); alamayan öğrenciye 3 sn içinde otomatik tek tek TLS yedeği; öğrenci ekranını sınıfa gösterirken sunucu yeniden kodlamadan aktarır.
 - [ ] Güncelleme akışına (Adım 4 — UWF kapalıyken) öğrenci PC'de yerel alt ağ `7445/udp` gelen kuralı eklenir.
 - [ ] `crates/server-ui`:
-  - `Ekranımı göster ▾` (tüm ekran / monitör / pencere / düşük bant) + yayın sırasında öğretmen masaüstünde `rune::overlay` (`WS_EX_NOACTIVATE`) yüzen kontrol ve ekran çizim (ok/kalem/vurgulayıcı) şeridi.
+  - `Ekranımı göster ▾` (kodda var, okulda denenmedi: `Yayın` düğmesi → ana ekran / pencere / monitör seçimi; düşük bant seçeneği yok) + yayın sırasında öğretmen masaüstünde `rune::overlay` (`WS_EX_NOACTIVATE`) yüzen kontrol ve ekran çizim (ok/kalem/vurgulayıcı) şeridi.
   - 1:1 canlı izleme/kontrol penceresi (`media-viewer` / `zoom-pan`, gecikme/kayıp telemetrisi), "Bu öğrencinin ekranını sınıfa göster", Hızlı Başlat, Ses Kapat, Çift Monitör.
 - [ ] Rune `dev` revizyon güncellemesi (`[patch.crates-io]` uyumuyla) + varsa Authenticode kod imzalama / MSI değerlendirmesi.
 
@@ -243,7 +214,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
     2. Yüksek (`BLOCK`): Tespit edilen veya elle girilen okul proxy `adres:port`'u.
     3. Orta (`PERMIT`): RFC1918 özel aralıklar, link-local, ULA, DHCP/yayın/multicast.
     4. En düşük (`BLOCK`): Kalan tüm giden IPv4/IPv6.
-    - `freeze servicing` sırasında geçici açılır; 15 sn kurcalama denetimi; kaldırma/`teardown`/acil panel `restrict-state.json` bozuk olsa bile sabit GUID ile WFP katmanını siler.
+    - 15 sn kurcalama denetimi; kaldırma/`teardown`/acil panel `restrict-state.json` bozuk olsa bile sabit GUID ile WFP katmanını siler.
   - **Site engelleme (`hosts.rs`):** İlk açılışta `hosts.orijinal` yedeği; her güncellemede özgün içerik + ELab bölümü (`0.0.0.0` / `::`, alan adı doğrulama + punycode, 5000 satır sınırı) baştan yazılır → UWF açıksa `UWF_Volume.CommitFile` + `DnsFlushResolverCache`. İsteğe bağlı "Kontrol et" komutu; proxy'li ağda uyarı.
   - **Web kamerası kapatma** (tasarımı Aşama 3 başında netleştirilir).
 - [x] `crates/server-ui` **Kısıtlamalar** görünümü (3 durum kartı, canlı doğrulamalı Engelli Siteler tablosu, `.txt` içe/dışa aktar, PC başına sürüm + `Kontrol et`, kart rozetleri).
@@ -261,7 +232,9 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 
 #### İş Paketleri
 - [x] `crates/proto` + `crates/stream`:
-  - `fx_put`, `fx_get`, `fx_manifest`, `fx_data`, `fx_result`, `fx_list`, `fx_listing`, `fx_op` (+ `cargo fuzz`).
+  - `fx_put`, `fx_get`, `fx_manifest`, `fx_data`, `fx_result`, `fx_list`, `fx_listing`, `fx_op`. 16 KiB başlığa sığmayan dosya ve site listeleri çerçeve gövdesinde taşınır.
+- [ ] Aşama 4'ten kalanlar (henüz yazılmadı):
+  - `fx_*` ayrıştırıcıları için `cargo fuzz` hedefleri.
   - **Blok bazlı güvenilir çok noktaya dosya gönderimi** (≥ 3 PC ve > 5 MB): 1–4 MB RaptorQ kaynak blokları, AES-256-GCM, blok bitmap NACK tamamlama (TLS), en yavaş PC diskine göre backpressure/pacing.
 - [x] `crates/client/src/files/`:
   - Yerel profil kısaltmaları (`Masaüstü`, `Belgeler`, `İndirilenler`) `WTSQueryUserToken` + `SHGetKnownFolderPath` ile çözülür (**OneDrive kapsam dışı**).
@@ -275,7 +248,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
   - Donuk birim uyarısı ve kapat/yeniden başlat öncesi "toplanmamış gönderim" uyarısı.
   - **MCP'ye tamamen kapalı.**
 - [x] `crates/server-ui` **Dosyalar** görünümü:
-  - Gönder / Topla (canlı klasör ağacı önizlemesi, 30 sn kaydet geri sayımı seçeneği) / Toplama Sonucu tablosu (CSV dışa aktar) / Tek PC çift bölmeli `FileTree` + `rune-transfer` sürükle-bırak penceresi.
+  - Tek pencere (`file_manager`), üç kip: sınıfa gönder, sınıftan topla, tek bilgisayar. Solda öğretmen diski ve gönderilecekler listesi (toplamada ne toplanacağı), sağda sınıf (hız, PC başına ilerleme ve sonuç, yalnız başarısızlara yeniden gönderme, 30 sn kaydet geri sayımı) ya da tek PC'nin diski (gezinme, yeni klasör, yeniden adlandırma, kalıcı silme, iki yönlü sürükle-bırak).
 
 **Aşama 4 Pilot & Kabul Ölçütleri:**
 - 15 PC'ye 500 MB gönderim tek akışta tamamlanır; multicast kapalı ağda TLS'ye düşer.
@@ -285,7 +258,7 @@ Tüm sunucu ekranları (`crates/server-ui`) tek bir profesyonel tasarım sistemi
 ---
 
 ### Aşama 5 — İleri Yönetim (Opsiyonel)
-- [ ] **Grup çalışması:** PC'leri gruplara ayırma, toplu komut/kısıtlamayı tek gruba uygulama.
+- [x] **Grup çalışması:** PC'leri gruplara ayırma, toplu komut/kısıtlamayı tek gruba uygulama (kodda, 2026-12-23; okulda denenmedi).
 - [ ] **Donanım/yazılım envanteri & teknik görünüm:** Süreçler/servisler, Defender/güvenlik duvarı durumu, kurulu yazılımlar (`Table` görünümü).
 - [ ] **Uzaktan komut:** Seçili PC'lerde PowerShell çalıştırma (yalnız öğretmen arayüzü/CLI, onaylı, audit'li; MCP'ye kapalı).
 
@@ -302,6 +275,6 @@ Her aşama kapanmadan önce şu kontrollerin tamamı yeşil olmalıdır:
 | **A03 Enjeksiyon** | İstemci metinleri kontrol karakterlerinden temizlenir, Rune `text(...)` ile işlenir (Markdown kapalı); `_liste.csv` `=+-@` kaçışlı; `hosts` yalnız doğrulanmış alan adı → `0.0.0.0`/`::` | 1a, 3, 4 |
 | **A04 Güvensiz Tasarım** | `Winlogon\Shell` güncelleme güvenlik ağı (elektrik kesintisinde `explorer.exe` geri yükleme); WFP sabit GUID temizliği; toplama disk kotası + 4 PC eşzamanlılık sınırı | 1a, 3, 4 |
 | **A05 Yanlış Yapılandırma** | REST yalnız `127.0.0.1:7080` + `Host` denetimi; `LimitBlankPasswordUse=1`; öğrenci PC'de yalnız 1b'de `7445/udp` (yerel alt ağ + AES-GCM) | 1a, 1b |
-| **A06 Bileşenler** | `cargo audit`, `cargo deny` (`allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, `check_rune_pins.py` ile `[patch.crates-io]` uyumu | 0b ve tüm aşamalar |
-| **A08 Bütünlük** | `minisign` Ed25519 güncelleme doğrulaması, sürüm geri düşürme reddi, `SHA256SUMS` + GitHub attestation, alınan dosyalarda `Zone.Identifier` ADS + SHA-256 | 1a, 4 |
+| **A06 Bileşenler** | `cargo deny` (RustSec açıkları dahil; `allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, CI'daki Rune `rev` denetimi ile `[patch.crates-io]` uyumu | 0b ve tüm aşamalar |
+| **A08 Bütünlük** | Ed25519 (`.epkg`) güncelleme doğrulaması, sürüm geri düşürme reddi, `SHA256SUMS` + GitHub attestation, alınan dosyalarda `Zone.Identifier` ADS + SHA-256 | 1a, 4 |
 | **A09 Loglama** | Tüm eylemler (`app`/`elabctl`/`mcp`), acil panel denemeleri, kurcalama olayları `audit.log`'a JSON satırı olarak yazılır (dönemlik saklama) | 1a ve sonrası |

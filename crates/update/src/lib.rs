@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod changelog;
 pub mod github;
 pub mod ipc;
 

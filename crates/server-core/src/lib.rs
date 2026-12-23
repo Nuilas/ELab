@@ -5,9 +5,12 @@
 
 pub mod approval;
 pub mod audit;
+pub mod bench;
 pub mod broadcast;
+pub mod browse;
 pub mod files;
 pub mod hub;
+pub mod lesson;
 pub mod remote;
 pub mod rest;
 pub mod store;
@@ -67,6 +70,7 @@ mod tests {
             cert_sha256: String::new(),
             app_version: String::new(),
             last_result: None,
+            last_seen_unix: 0,
         }
     }
 
@@ -76,9 +80,8 @@ mod tests {
         hub.upsert_host(sample_host("PC-01"));
         assert!(hub.resolve_targets(&TargetSelector::default()).is_err());
 
-        let targets = hub.set_lock("app", &TargetSelector { all: true, ..Default::default() }, true, false).unwrap();
+        let targets = hub.resolve_targets(&TargetSelector { all: true, ..Default::default() }).unwrap();
         assert_eq!(targets, vec!["PC-01"]);
-        assert!(hub.hosts["PC-01"].locked);
 
         // Unauthorized UWF disable raises sticky alert
         hub.update_freeze_state(
@@ -220,6 +223,182 @@ mod tests {
             crate::transport::ClientTx::new(ctrl_tx, bulk_tx, 1, "192.168.1.10".into()),
         );
         (ctrl_rx, bulk_rx)
+    }
+
+    #[tokio::test]
+    async fn lock_bench_unlocks_again_and_leaves_pcs_locked_by_the_teacher_alone() {
+        let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
+        for id in ["PC-01", "PC-02", "PC-03"] {
+            let mut host = sample_host(id);
+            host.locked = id == "PC-02";
+            hub.upsert_host(host);
+        }
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(hub)));
+        let (mut rx1, _b1) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-02");
+        let targets = ["PC-01", "PC-02", "PC-03"].map(String::from);
+        let (st, ids) = (shared.clone(), targets.clone());
+        let bench = tokio::spawn(async move { crate::bench::run(&st, "mcp", "lock", &ids).await });
+
+        let command = |f: elab_proto::Frame| {
+            serde_json::from_str::<elab_proto::messages::CommandMsg>(&f.header_json).unwrap()
+        };
+        let lock = command(rx1.recv().await.unwrap());
+        assert!(matches!(lock.action, elab_proto::messages::ClientAction::Lock { .. }));
+        shared.sessions.lock().await.probes.answer("PC-01", &lock.request_id, true, "kilitlendi");
+        let next = command(rx1.recv().await.unwrap());
+        assert_eq!(next.action, elab_proto::messages::ClientAction::Unlock);
+
+        let report = bench.await.unwrap();
+        assert_eq!((report["measured"].as_u64(), report["p50_ms"].is_u64()), (Some(1), true));
+        assert_eq!(report["results"].as_array().unwrap().len(), 3);
+        assert!(rx2.try_recv().is_err(), "a locked PC must not end up unlocked");
+        let log = shared.hub.lock().await;
+        assert!(log.audit.recent(1)[0].result.contains("1/3 PC"));
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_takes_nothing_holds_up_nobody_else() {
+        use elab_proto::messages::ClientAction::Unlock;
+        use std::time::Duration;
+        let mut s = crate::transport::LiveSessions::default();
+        let (_rx1, _b1) = attach_fake_session(&mut s, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut s, "PC-02");
+        let (stuck, other) = (s.senders["PC-01"].clone(), s.senders["PC-02"].clone());
+        // Nobody reads this queue: it fills up.
+        while tokio::time::timeout(Duration::from_millis(50), stuck.send_action(Unlock)).await.is_ok() {}
+
+        let sending = tokio::spawn(crate::transport::send_actions(vec![(stuck, Unlock), (other, Unlock)]));
+        let got = tokio::time::timeout(Duration::from_secs(1), rx2.recv()).await;
+        assert!(got.is_ok_and(|f| f.is_some()));
+        assert_eq!(sending.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn wake_reports_pcs_without_a_known_mac() {
+        let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
+        for (id, mac) in [("PC-01", "AA:BB:CC:11:22:33"), ("PC-02", "")] {
+            hub.upsert_host(HostRecord { mac: mac.into(), ..sample_host(id) });
+        }
+        assert!(hub.hosts["PC-01"].wol_target().is_some());
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(hub)));
+        let resp = build_router(shared.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/actions")
+                    .header(header::HOST, "127.0.0.1:7080")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"wake","targets":{"all":true}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let log = shared.hub.lock().await;
+        assert_eq!(log.audit.recent(1)[0].result, "1/2 bilgisayarın MAC adresi bilinmiyor");
+    }
+
+    #[tokio::test]
+    async fn pcs_are_told_once_when_the_window_is_hidden_or_shown() {
+        let mut s = crate::transport::LiveSessions::default();
+        let (mut rx, _bulk) = attach_fake_session(&mut s, "PC-01");
+        s.set_grid_hidden(false);
+        assert!(rx.try_recv().is_err(), "shown is what the PCs assume");
+        for hidden in [true, true, false] {
+            s.set_grid_hidden(hidden);
+        }
+        let told: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .inspect(|f| assert_eq!(f.kind, elab_proto::FrameKind::Thumb))
+            .map(|f| f.header_json)
+            .collect();
+        assert_eq!(told, [r#"{"watched":false}"#, r#"{"watched":true}"#]);
+    }
+
+    #[tokio::test]
+    async fn retry_serves_the_others_when_one_pcs_file_is_gone() {
+        let dir = std::env::temp_dir().join(format!("elab-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("var.txt"), b"abc").unwrap();
+        let paths = ["silindi.txt", "var.txt"].map(|n| dir.join(n).to_string_lossy().into_owned());
+
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(ServerHub::new("BT Lab 1", "adm", "mcp"))));
+        let mut job = crate::files::SendJob::new("eski".into(), "Masaüstü".into(), paths.to_vec(), elab_proto::messages::OverwritePolicy::Rename);
+        for (pc, file) in [("PC-01", "silindi.txt"), ("PC-02", "var.txt")] {
+            job.add_pc(pc, &[(file.into(), 3)]);
+            job.stop_pc(pc, "bağlantı koptu");
+        }
+        shared.sessions.lock().await.send_job = Some(job);
+
+        let left_out = crate::rest::retry_failed_send(&shared).await.unwrap();
+        assert_eq!(left_out.len(), 1);
+        let rows = shared.sessions.lock().await.send_job.as_ref().unwrap().rows();
+        assert_eq!(rows["PC-01"].text, "eksik dosyalar artık bu bilgisayarda yok");
+        assert_eq!(rows["PC-02"].text, "çevrimdışı", "it was tried again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn site_list_edit_reaches_only_pcs_with_the_block_on() {
+        let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
+        for id in ["PC-01", "PC-02", "PC-03"] {
+            let mut host = sample_host(id);
+            host.sites_enabled = id != "PC-02";
+            hub.upsert_host(host);
+        }
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(hub)));
+        let (mut rx1, _b1) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-02");
+        let resp = build_router(shared.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/sites")
+                    .header(header::HOST, "127.0.0.1:7080")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"domains":["oyun.com"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!((body["dispatched"].as_u64(), body["offline"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(body["failed"], 0);
+        assert!(rx1.try_recv().unwrap().header_json.contains("oyun.com"));
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pcs_left_out_of_a_new_broadcast_are_told_to_stop_the_old_one() {
+        let mut sessions = crate::transport::LiveSessions::default();
+        let (mut rx1, _b1) = attach_fake_session(&mut sessions, "PC-01");
+        let (mut rx2, _b2) = attach_fake_session(&mut sessions, "PC-02");
+        let out = crate::transport::show_dropouts(&sessions, &["PC-01".to_owned()]);
+        crate::transport::send_show_stop(out).await;
+        assert!(rx1.try_recv().is_err());
+        assert_eq!(rx2.try_recv().unwrap().kind, elab_proto::FrameKind::ShowStop);
+    }
+
+    #[tokio::test]
+    async fn pc_that_stops_reading_is_disconnected_instead_of_blocking_commands() {
+        let mut sessions = crate::transport::LiveSessions::default();
+        let (_rx, _bulk_rx) = attach_fake_session(&mut sessions, "PC-01");
+        let tx = sessions.senders["PC-01"].clone();
+        let unlock = || elab_proto::messages::ClientAction::Unlock;
+        for _ in 0..16 {
+            tx.send_action(unlock()).await.unwrap();
+        }
+        let mut closing = tx.shutdown.subscribe();
+        assert!(!*closing.borrow_and_update());
+        assert!(tx.send_action(unlock()).await.is_err());
+        assert!(*closing.borrow());
+        // Later commands do not wait for it again.
+        let started = std::time::Instant::now();
+        assert!(tx.send_action(unlock()).await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[tokio::test]

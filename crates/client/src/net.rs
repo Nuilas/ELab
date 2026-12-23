@@ -3,7 +3,8 @@
 //! - UDP `7444` discovery (enrollment listing & pinned-CA server lookup)
 //! - TLS 1.3 ALPN `elab-enroll` channel-bound SPAKE2 -> CSR -> CA pin
 //! - TLS 1.3 ALPN `elab-v1` mTLS persistent session with 1..30s exponential backoff,
-//!   15s telemetry (`Ping`, `FgApp`, `FreezeState`), and `Cmd` dispatch to OS & UI helper.
+//!   15s telemetry (`Ping`, `FgApp`, `FreezeState`), a screen picture every 3s when it changed,
+//!   and `Cmd` dispatch to OS & UI helper.
 
 #![forbid(unsafe_code)]
 
@@ -21,10 +22,12 @@ use elab_pki::tls::{
 use elab_pki::{SpakeSide, generate_client_csr, pem_cert_sha256_hex};
 use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
-    FreezeStateEvent, FxFileMeta, FxGetHeader, FxManifestHeader, FxPutHeader, HelloMsg, PingMsg,
-    RestrictEventMsg, ShowStartMsg,
+    FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
+    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
+    MAX_LISTING_ENTRIES, MAX_TIMER_SECS, NO_USER_ON_SCREEN, PingMsg,
+    RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
-use elab_proto::validate::ensure_not_system_folder;
+use elab_proto::validate::{ensure_not_system_folder, validate_lesson_url, validate_program};
 use elab_proto::{
     Frame, FrameKind, MAX_ENROLL_FRAME_BYTES, MAX_SESSION_FRAME_BYTES, PORT_DISCOVER_UDP,
     PORT_TLS_TCP, PROTOCOL_VERSION, decode_frame, encode_frame,
@@ -37,13 +40,16 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
+
+use crate::win::ScreenDelivery;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
+use crate::files::WriteOutcome;
 use crate::os_exec;
 use crate::reconnect_backoff_secs;
-use crate::state::{ClientConfig, ClientStore, PipeCommand};
+use crate::state::{ClientConfig, ClientStore, LessonTool, PipeCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EnrollClientStep1 {
@@ -238,23 +244,79 @@ pub async fn enroll_and_save(
     code: &str,
     explicit_server: Option<&str>,
 ) -> Result<ClientConfig, String> {
-    let target_addr: SocketAddr = if let Some(s) = explicit_server {
-        if s.contains(':') {
+    let trimmed_lab = lab_name.trim();
+    let (target_addr, resolved_lab): (SocketAddr, String) = if let Some(s) = explicit_server {
+        let addr: SocketAddr = if s.contains(':') {
             s.parse().map_err(|e| format!("geçersiz sunucu adresi: {e}"))?
         } else {
             format!("{s}:{PORT_TLS_TCP}")
                 .parse()
                 .map_err(|e| format!("geçersiz sunucu IP: {e}"))?
-        }
+        };
+        let lab = if !trimmed_lab.is_empty() {
+            trimmed_lab.to_owned()
+        } else {
+            // Try a quick UDP discovery to learn the server's lab name when only IP was given.
+            discover_servers(DiscoverQuery::EnrollOpen, Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|found| {
+                    found
+                        .into_iter()
+                        .find(|(peer, r)| peer.ip() == addr.ip() && !r.lab_name.trim().is_empty())
+                        .map(|(_, r)| r.lab_name)
+                })
+                .unwrap_or_else(|| "BT Lab 1".to_owned())
+        };
+        (addr, lab)
     } else {
         let found = discover_servers(DiscoverQuery::EnrollOpen, Duration::from_secs(3))
             .await
             .map_err(|e| format!("UDP keşif hatası: {e}"))?;
-        let (peer, rep) = found
+        let open: Vec<(SocketAddr, elab_proto::messages::DiscoverReply)> = found
             .into_iter()
-            .find(|(_, r)| r.enroll_open && r.lab_name.eq_ignore_ascii_case(lab_name))
-            .ok_or_else(|| format!("'{lab_name}' laboratuvarı ağda açık kayıt modunda bulunamadı"))?;
-        SocketAddr::new(peer.ip(), rep.tls_port)
+            .filter(|(_, r)| r.enroll_open)
+            .collect();
+        if trimmed_lab.is_empty() {
+            // Deduplicate by (ip, lab_name) in case multiple NICs answered for the same server.
+            let mut uniq: Vec<(SocketAddr, elab_proto::messages::DiscoverReply)> = Vec::new();
+            for (peer, rep) in open {
+                if !uniq
+                    .iter()
+                    .any(|(p, r)| p.ip() == peer.ip() && r.lab_name.eq_ignore_ascii_case(&rep.lab_name))
+                {
+                    uniq.push((peer, rep));
+                }
+            }
+            match uniq.len() {
+                0 => {
+                    return Err(
+                        "Ağda kayıt modu açık bir ELab sunucusu bulunamadı (UDP 7444). Öğretmen PC'de Kayıt Modunu açın veya IP adresini girin."
+                            .into(),
+                    );
+                }
+                1 => {
+                    let (peer, rep) = uniq.remove(0);
+                    (SocketAddr::new(peer.ip(), rep.tls_port), rep.lab_name)
+                }
+                _ => {
+                    let names: Vec<String> = uniq
+                        .iter()
+                        .map(|(p, r)| format!("{} ({})", r.lab_name, p.ip()))
+                        .collect();
+                    return Err(format!(
+                        "Birden fazla açık laboratuvar bulundu: {}. Lütfen laboratuvar adını yazın.",
+                        names.join(", ")
+                    ));
+                }
+            }
+        } else {
+            let (peer, rep) = open
+                .into_iter()
+                .find(|(_, r)| r.lab_name.eq_ignore_ascii_case(trimmed_lab))
+                .ok_or_else(|| format!("'{trimmed_lab}' laboratuvarı ağda açık kayıt modunda bulunamadı"))?;
+            (SocketAddr::new(peer.ip(), rep.tls_port), rep.lab_name)
+        }
     };
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "OGRENCI-PC".into());
@@ -265,7 +327,7 @@ pub async fn enroll_and_save(
 
     let creds = tokio::time::timeout(
         Duration::from_secs(60),
-        enroll_over_stream(tcp, "localhost", lab_name, code, &hostname),
+        enroll_over_stream(tcp, "localhost", &resolved_lab, code, &hostname),
     )
     .await
     .map_err(|_| "kayıt zaman aşımına uğradı".to_owned())??;
@@ -274,8 +336,8 @@ pub async fn enroll_and_save(
         .map_err(|e| format!("sertifikalar kaydedilemedi: {e}"))?;
 
     let cfg = ClientConfig {
-        lab_name: lab_name.to_owned(),
-        room: lab_name.to_owned(),
+        lab_name: resolved_lab.clone(),
+        room: resolved_lab,
         host_id: creds.host_id,
         ca_sha256: creds.ca_sha256,
         serial_hex: creds.serial_hex,
@@ -317,6 +379,12 @@ fn restriction_diff(old: RestrictionState, new: RestrictionState) -> Vec<Restric
     changed
 }
 
+/// Longest a lock or message waits for the screen helper (it is restarted every 2 s).
+const SCREEN_CONFIRM_WAIT: Duration = Duration::from_secs(5);
+
+/// Commands run one after another: a lesson tool that hangs may hold up a lock only this long.
+const TOOL_WAIT: Duration = Duration::from_secs(6);
+
 /// Dispatches an incoming `CommandMsg` from the teacher server to local OS/UI executors.
 pub fn execute_command(
     store: &ClientStore,
@@ -327,7 +395,13 @@ pub fn execute_command(
     let outcome: Result<String, String> = match cmd.action {
         ClientAction::Lock { text } => {
             ui_pipe.send(&PipeCommand::Lock { text });
-            Ok("kilitlendi".into())
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                ScreenDelivery::Delivered => Ok("kilitlendi".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; kullanıcı oturum açınca kilitlenecek")),
+                ScreenDelivery::NoHelper => {
+                    Err("kilit ekrana ulaşmadı: ekran yardımcısı bağlı değil (bağlanınca kilitlenecek)".into())
+                }
+            }
         }
         ClientAction::Unlock => {
             ui_pipe.send(&PipeCommand::Unlock);
@@ -335,16 +409,39 @@ pub fn execute_command(
         }
         ClientAction::Message { text, timeout_s } => {
             ui_pipe.send(&PipeCommand::ShowMessage { text, timeout_s });
-            Ok("mesaj gösterildi".into())
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                ScreenDelivery::Delivered => Ok("mesaj gösterildi".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; mesaj oturum açılınca gösterilecek")),
+                ScreenDelivery::NoHelper => Err("mesaj ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
+            }
+        }
+        ClientAction::OpenUrl { url } => validate_lesson_url(&url)
+            .map_err(|e| e.to_string())
+            .and_then(|url| ui_pipe.run_tool(LessonTool::OpenUrl { url }, TOOL_WAIT, crate::win::has_logged_on_user)),
+        ClientAction::OpenApp { program } => validate_program(&program).map_err(|e| e.to_string()).and_then(|program| {
+            ui_pipe.run_tool(LessonTool::OpenApp { program }, TOOL_WAIT, crate::win::has_logged_on_user)
+        }),
+        ClientAction::CloseApps => {
+            ui_pipe.run_tool(LessonTool::CloseApps, TOOL_WAIT, crate::win::has_logged_on_user)
+        }
+        ClientAction::Mute { on } => {
+            ui_pipe.run_tool(LessonTool::Mute { on }, TOOL_WAIT, crate::win::has_logged_on_user)
+        }
+        ClientAction::Timer { seconds, text } => {
+            let seconds = seconds.min(MAX_TIMER_SECS);
+            ui_pipe.send(&PipeCommand::Timer { seconds, text: text.chars().take(80).collect() });
+            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
+                _ if seconds == 0 => Ok("sayaç kaldırıldı".into()),
+                ScreenDelivery::Delivered => Ok("sayaç gösterildi".into()),
+                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; sayaç oturum açılınca gösterilecek")),
+                ScreenDelivery::NoHelper => Err("sayaç ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
+            }
         }
         ClientAction::Screenshot => {
-            ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 1920 });
+            ui_pipe.request_screenshot();
             Ok("ekran görüntüsü istendi".into())
         }
-        // Not implemented on the client: report it instead of a fake success (AGENTS.md §4.6).
-        ClientAction::Stream { .. } => Err("akış ayarı bu istemcide uygulanmıyor".into()),
         ClientAction::Power { kind } => crate::win::initiate_forced_power(kind).map(|()| "güç komutu uygulandı".into()),
-        ClientAction::WolRelay { .. } => Err("WOL yönlendirme bu istemcide uygulanmıyor".into()),
         ClientAction::FreezeSetup { volumes, folder_size_mb } => {
             os_exec::execute_freeze_setup(&volumes, folder_size_mb, &store.dir)
         }
@@ -368,21 +465,22 @@ pub fn execute_command(
         }
         ClientAction::FreezeExclude { add, path } => os_exec::apply_uwf_exclusion(add, &path),
         ClientAction::FreezeTeardown => {
-            let msg = os_exec::execute_freeze_teardown(store);
-            if let Ok(ref ok_msg) = msg {
+            let mut done = os_exec::execute_freeze_teardown(store);
+            // Only what was really undone is recorded as off (AGENTS.md §4.6).
+            if done.filter_off {
                 cfg.freeze_intent_next = Some(false);
-                cfg.usb_blocked = false;
-                cfg.internet_blocked = false;
-                cfg.sites_enabled = false;
-                if let Err(e) = store.save_config(cfg) {
-                    return CommandResultMsg {
-                        request_id: cmd.request_id,
-                        ok: false,
-                        message: format!("{ok_msg} fakat yapılandırma kaydedilemedi: {e}"),
-                    };
-                }
             }
-            msg
+            cfg.usb_blocked &= !done.usb_open;
+            cfg.internet_blocked &= !done.internet_open;
+            cfg.sites_enabled &= !done.sites_open;
+            if let Err(e) = store.save_config(cfg) {
+                done.errors.push(format!("yapılandırma kaydedilemedi: {e}"));
+            }
+            if done.errors.is_empty() {
+                Ok("dondurma ve kısıtlamalar devre dışı bırakıldı (tam temizlik için yeniden başlatın)".into())
+            } else {
+                Err(format!("geri alma eksik kaldı, yeniden deneyin: {}", done.errors.join("; ")))
+            }
         }
         ClientAction::FolderClear => os_exec::clear_student_folder().map(|()| "O: temizlendi".into()),
         ClientAction::UsbSet { blocked } => {
@@ -647,19 +745,154 @@ fn frame_of<T: Serialize>(kind: FrameKind, msg: &T) -> Frame {
     Frame { kind, header_json: serde_json::to_string(msg).unwrap_or_default(), payload: Vec::new() }
 }
 
-/// One telemetry round (all blocking OS queries): Ping, FgApp, Thumb, FreezeState and the
-/// tamper watchdogs. Runs on a blocking thread so it can never stall command handling.
-/// Deduplicates consecutive identical thumbnails within a session to avoid idle LAN traffic.
+/// Commands and the emergency panel hold this for reading while they change the OS state and the
+/// shared config; the tamper watchdog needs it exclusively. Otherwise the watchdog could judge by
+/// a config that a running command is just changing, and put a lifted block back.
+/// The watchdog only ever uses `try_write`, so a long command never blocks telemetry.
+static ENFORCE_GATE: std::sync::LazyLock<Arc<RwLock<()>>> = std::sync::LazyLock::new(Arc::default);
+
+/// Moves what a command changed (`base` -> `new`) into the shared config and leaves everything
+/// else as it is now: the emergency panel or a newer session may have changed it meanwhile.
+/// Returns `true` when `new`, which the command may have written to disk, is outdated.
+fn merge_command_config(
+    current: &mut ClientConfig,
+    base: &ClientConfig,
+    new: ClientConfig,
+    emergency_unblocked: bool,
+) -> bool {
+    let mut outdated = current.server_hint != base.server_hint
+        || current.emergency_lockout.consecutive_failures != base.emergency_lockout.consecutive_failures
+        || current.emergency_lockout.locked_until_unix != base.emergency_lockout.locked_until_unix;
+    macro_rules! merge {
+        ($($field:ident),+) => {$(
+            if new.$field != base.$field {
+                current.$field = new.$field;
+            } else if current.$field != base.$field {
+                outdated = true;
+            }
+        )+};
+    }
+    merge!(
+        emergency_hotkey, emergency_hash, unlock_on_disconnect, teacher_ip, proxy_addr, sites_version,
+        blocked_sites, freeze_intent_next
+    );
+    if emergency_unblocked {
+        outdated = true;
+    } else {
+        merge!(usb_blocked, internet_blocked, sites_enabled);
+    }
+    outdated
+}
+
+/// How often the teacher's screen grid gets a new picture of this PC (only if it changed).
+const PICTURE_EVERY: Duration = Duration::from_secs(3);
+/// Less than [`PICTURE_EVERY`]: a busy PC skips a picture instead of falling behind.
+const PICTURE_WAIT: Duration = Duration::from_secs(2);
+/// Covers the largest card of the grid (three per row on a 2560 px screen) pixel for pixel.
+const PICTURE_WIDTH: u16 = 960;
+const SCREENSHOT_WIDTH: u16 = 1920;
+
+/// Decides on every [`PICTURE_EVERY`] tick whether to take a picture, and how wide.
+#[derive(Default)]
+struct PicturePace {
+    screenshot_stays: u8,
+    slow_rest: u8,
+}
+
+impl PicturePace {
+    /// 15 seconds.
+    const SLOW_TICKS: u8 = 5;
+
+    /// `slow`: the line belongs to a broadcast (the students' screens show nothing else anyway),
+    /// or nobody looks at the pictures.
+    fn next(&mut self, screenshot_wanted: bool, slow: bool) -> Option<u16> {
+        if screenshot_wanted {
+            // `/api/hosts/{id}/thumb` hands it out: the next small picture must not replace it at once.
+            self.screenshot_stays = Self::SLOW_TICKS - 1;
+            return Some(SCREENSHOT_WIDTH);
+        }
+        if self.screenshot_stays > 0 {
+            self.screenshot_stays -= 1;
+            return None;
+        }
+        if !slow {
+            self.slow_rest = 0;
+        } else if self.slow_rest > 0 {
+            self.slow_rest -= 1;
+            return None;
+        } else {
+            self.slow_rest = Self::SLOW_TICKS - 1;
+        }
+        Some(PICTURE_WIDTH)
+    }
+}
+
+/// Sends the screen picture and the app in front, each only when it changed. A requested
+/// screenshot is sent at once and in any case: somebody waits for it.
+async fn picture_loop(ui_pipe: Arc<crate::win::UiPipeHandle>, out_tx: mpsc::Sender<Frame>) {
+    let mut tick = tokio::time::interval(PICTURE_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pace = PicturePace::default();
+    let mut sent_picture: Option<[u8; 32]> = None;
+    let mut sent_app = String::new();
+    loop {
+        let round = tokio::select! {
+            _ = tick.tick() => true,
+            () = ui_pipe.screenshot_asked() => false,
+        };
+        if !ui_pipe.is_helper_connected() {
+            // Nobody is logged on: an empty picture takes the last user's screen off the card.
+            if sent_picture.take().is_some() {
+                let f = Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: Vec::new() };
+                if out_tx.send(f).await.is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
+        let slow = ui_pipe.is_showing() || !ui_pipe.are_pictures_watched();
+        let asked = ui_pipe.take_screenshot_request();
+        if !round && !asked {
+            continue; // The round before has answered it.
+        }
+        let Some(width) = pace.next(asked, slow) else {
+            continue;
+        };
+        let ui = ui_pipe.clone();
+        let Ok(Some(jpg)) =
+            tokio::task::spawn_blocking(move || ui.fresh_picture(width, PICTURE_WAIT)).await
+        else {
+            continue;
+        };
+        if let Some(app) = ui_pipe.latest_fg_app().filter(|a| *a != sent_app) {
+            sent_app.clone_from(&app);
+            let f = frame_of(FrameKind::FgApp, &FgAppMsg { display_name: app, has_icon_png: false });
+            if out_tx.send(f).await.is_err() {
+                return;
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(&jpg).into();
+        if sent_picture == Some(digest) && !asked {
+            continue;
+        }
+        sent_picture = Some(digest);
+        let f = Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: jpg };
+        if out_tx.send(f).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One telemetry round (all blocking OS queries): Ping, FgApp, and separately FreezeState.
+/// Runs on a blocking thread so it can never stall command handling.
 fn collect_telemetry(
-    store: &ClientStore,
-    cfg: &ClientConfig,
+    freeze_intent_next: Option<bool>,
     ui_pipe: &crate::win::UiPipeHandle,
-    last_thumb_hash: &mut Option<[u8; 32]>,
-) -> Vec<Frame> {
+) -> (Vec<Frame>, Frame) {
     let mut out = Vec::new();
     let (service_ram_mb, helper_ram_mb, cpu_percent) =
         crate::win::sample_process_metrics(ui_pipe.expected_helper_pid());
-    let cur = os_exec::query_freeze_summary(cfg.freeze_intent_next);
+    let cur = os_exec::query_freeze_summary(freeze_intent_next);
     out.push(frame_of(
         FrameKind::Ping,
         &PingMsg {
@@ -671,19 +904,10 @@ fn collect_telemetry(
     ));
 
     ui_pipe.send(&PipeCommand::GetForegroundApp);
-    ui_pipe.send(&PipeCommand::CaptureThumb { max_width: 480 });
     let fg_name = ui_pipe.latest_fg_app().unwrap_or_else(crate::win::query_foreground_app_name);
     out.push(frame_of(FrameKind::FgApp, &FgAppMsg { display_name: fg_name, has_icon_png: false }));
-    if let Some(jpg) = ui_pipe.take_thumb_jpeg() {
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(&jpg));
-        if *last_thumb_hash != Some(digest) {
-            *last_thumb_hash = Some(digest);
-            out.push(Frame { kind: FrameKind::Thumb, header_json: "{}".into(), payload: jpg });
-        }
-    }
 
-    out.push(frame_of(
+    let freeze_state = frame_of(
         FrameKind::FreezeState,
         &FreezeStateEvent {
             supported: Some(cur.supported),
@@ -695,8 +919,13 @@ fn collect_telemetry(
             persistent_overlay: false,
             canary: cur.canary,
         },
-    ));
+    );
+    (out, freeze_state)
+}
 
+/// Tamper watchdogs. The caller holds [`ENFORCE_GATE`] exclusively and read `cfg` under it.
+fn restore_tampered_restrictions(store: &ClientStore, cfg: &ClientConfig) -> Vec<Frame> {
+    let mut out = Vec::new();
     let _ = os_exec::verify_and_restore_hosts_if_tampered(store, cfg);
     if !os_exec::verify_and_restore_usb_if_tampered(cfg) {
         out.push(frame_of(FrameKind::RestrictEvent, &RestrictEventMsg::UsbTamperRestored));
@@ -759,10 +988,18 @@ pub fn handle_emergency_request(
             cfg.usb_blocked = false;
             cfg.internet_blocked = false;
             cfg.sites_enabled = false;
-            let _ = store.save_config(cfg);
-            let _ = os_exec::set_usb_storage_blocked(false);
-            let _ = os_exec::remove_wan_block_rules();
-            let _ = os_exec::restore_original_hosts(store);
+            let steps = [
+                ("ayar kaydı", store.save_config(cfg).map_err(|e| e.to_string())),
+                ("USB", os_exec::set_usb_storage_blocked(false)),
+                ("internet", os_exec::remove_wan_block_rules()),
+                ("site engeli", os_exec::restore_original_hosts(store)),
+            ];
+            let failed: Vec<&str> = steps.iter().filter(|(_, r)| r.is_err()).map(|(name, _)| *name).collect();
+            if !failed.is_empty() {
+                let msg = format!("Kilit açıldı, ancak şunlar kaldırılamadı: {}. Yeniden deneyin.", failed.join(", "));
+                ui_pipe.send(&PipeCommand::EmergencyResult { ok: false, message: msg.clone() });
+                return (false, msg);
+            }
             "Kilit, USB, internet ve site kısıtlamaları kaldırıldı.".to_owned()
         }
         _ => {
@@ -780,6 +1017,7 @@ pub fn handle_emergency_request(
 /// - reader task: owns the read half, forwards frames to `in_rx`
 /// - command worker: executes `Cmd` frames one at a time on a blocking thread
 /// - telemetry task: 15 s round on a blocking thread
+/// - picture task: small screen picture every 3 s ([`picture_loop`])
 static EMERGENCY_UNBLOCK_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -816,17 +1054,14 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
                 tick.tick().await;
                 let reqs = emg_pipe.drain_emergency_requests();
                 for (password, action) in reqs {
-                    let snapshot = emg_cfg.lock().await.clone();
-                    let (st, ui) = (emg_store.clone(), emg_pipe.clone());
-                    let joined = tokio::task::spawn_blocking(move || {
-                        let mut c = snapshot;
+                    let gate = ENFORCE_GATE.clone().read_owned().await;
+                    let (st, ui, shared) = (emg_store.clone(), emg_pipe.clone(), emg_cfg.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _gate = gate;
+                        let mut updated = shared.blocking_lock().clone();
                         let now = chrono::Utc::now().timestamp();
-                        let _ = handle_emergency_request(&st, &mut c, &ui, password, &action, now);
-                        c
-                    })
-                    .await;
-                    if let Ok(updated) = joined {
-                        let mut g = emg_cfg.lock().await;
+                        let _ = handle_emergency_request(&st, &mut updated, &ui, password, &action, now);
+                        let mut g = shared.blocking_lock();
                         g.emergency_lockout = updated.emergency_lockout;
                         if g.usb_blocked != updated.usb_blocked
                             || g.internet_blocked != updated.internet_blocked
@@ -837,7 +1072,9 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
                         g.usb_blocked = updated.usb_blocked;
                         g.internet_blocked = updated.internet_blocked;
                         g.sites_enabled = updated.sites_enabled;
-                    }
+                        let _ = st.save_config(&g);
+                    })
+                    .await;
                 }
             }
         });
@@ -978,6 +1215,10 @@ async fn run_session<IO>(
         freeze,
         folder_used_mb: mb(inv.o_total - inv.o_free),
         folder_total_mb: mb(inv.o_total),
+        list_payload: true,
+        signed_stream: true,
+        file_browser: true,
+        lesson_tools: true,
     };
     if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
         return;
@@ -1001,27 +1242,27 @@ async fn run_session<IO>(
         let (store, cfg, ui_pipe, out_tx) = (store.clone(), cfg.clone(), ui_pipe.clone(), out_tx.clone());
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                let epoch_before = EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-                let snapshot = cfg.lock().await.clone();
-                let (st, ui) = (store.clone(), ui_pipe.clone());
+                let gate = ENFORCE_GATE.clone().read_owned().await;
+                let (st, ui, shared) = (store.clone(), ui_pipe.clone(), cfg.clone());
+                // The shared config is updated on the blocking thread: it finishes even when the
+                // connection drops and this task is aborted.
                 let joined = tokio::task::spawn_blocking(move || {
-                    let mut c = snapshot;
-                    let res = execute_command(&st, &mut c, cmd, &ui);
-                    (c, res)
+                    use std::sync::atomic::Ordering;
+                    let _gate = gate;
+                    let epoch_before = EMERGENCY_UNBLOCK_EPOCH.load(Ordering::Acquire);
+                    let uninstalling = matches!(cmd.action, ClientAction::Uninstall { .. });
+                    let base = shared.blocking_lock().clone();
+                    let mut new_cfg = base.clone();
+                    let res = execute_command(&st, &mut new_cfg, cmd, &ui);
+                    let mut g = shared.blocking_lock();
+                    let unblocked = EMERGENCY_UNBLOCK_EPOCH.load(Ordering::Acquire) != epoch_before;
+                    if merge_command_config(&mut g, &base, new_cfg, unblocked) && !uninstalling {
+                        let _ = st.save_config(&g);
+                    }
+                    res
                 })
                 .await;
-                let Ok((mut new_cfg, res)) = joined else { continue };
-                {
-                    // Preserve concurrent emergency-panel lockout and unblock updates (prevents race wipe).
-                    let mut g = cfg.lock().await;
-                    new_cfg.emergency_lockout = g.emergency_lockout.clone();
-                    if EMERGENCY_UNBLOCK_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch_before {
-                        new_cfg.usb_blocked = g.usb_blocked;
-                        new_cfg.internet_blocked = g.internet_blocked;
-                        new_cfg.sites_enabled = g.sites_enabled;
-                    }
-                    *g = new_cfg;
-                }
+                let Ok(res) = joined else { continue };
                 if out_tx.send(frame_of(FrameKind::Result, &res)).await.is_err() {
                     break;
                 }
@@ -1034,22 +1275,33 @@ async fn run_session<IO>(
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_thumb_hash: Option<[u8; 32]> = None;
             loop {
                 tick.tick().await;
-                let snapshot = cfg.lock().await.clone();
-                let (st, ui) = (store.clone(), ui_pipe.clone());
-                let prev_hash = last_thumb_hash;
-                let Ok((frames, next_hash)) = tokio::task::spawn_blocking(move || {
-                    let mut h = prev_hash;
-                    let frames = collect_telemetry(&st, &snapshot, &ui, &mut h);
-                    (frames, h)
-                })
-                .await
+                let intent = cfg.lock().await.freeze_intent_next;
+                let ui = ui_pipe.clone();
+                let Ok((mut frames, freeze_state)) =
+                    tokio::task::spawn_blocking(move || collect_telemetry(intent, &ui)).await
                 else {
                     continue;
                 };
-                last_thumb_hash = next_hash;
+                // While a command runs, the freeze state and the restrictions are in flux: judge
+                // them in the next round.
+                if let Ok(gate) = ENFORCE_GATE.clone().try_write_owned() {
+                    let (st, shared) = (store.clone(), cfg.clone());
+                    let checked = tokio::task::spawn_blocking(move || {
+                        let _gate = gate;
+                        let now = shared.blocking_lock().clone();
+                        (now.freeze_intent_next, restore_tampered_restrictions(&st, &now))
+                    })
+                    .await;
+                    if let Ok((intent_now, alerts)) = checked {
+                        // Otherwise the state was read before a freeze command and looks tampered.
+                        if intent_now == intent {
+                            frames.push(freeze_state);
+                        }
+                        frames.extend(alerts);
+                    }
+                }
                 for f in frames {
                     if out_tx.send(f).await.is_err() {
                         return;
@@ -1058,6 +1310,9 @@ async fn run_session<IO>(
             }
         })
     };
+    // Until told otherwise; older teacher versions never tell.
+    ui_pipe.set_pictures_watched(true);
+    let pictures = tokio::spawn(picture_loop(ui_pipe.clone(), out_tx.clone()));
     let fx_out_tx = out_tx.clone();
     drop(out_tx);
 
@@ -1074,6 +1329,8 @@ async fn run_session<IO>(
     remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stop_tick = tokio::time::interval(Duration::from_millis(250));
     stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // "Öğretmen dosyalarına erişiyor" stays visible for a while after the last request.
+    let mut browsing_until: Option<std::time::Instant> = None;
 
     loop {
         if crate::win::is_service_stopping() {
@@ -1084,6 +1341,10 @@ async fn run_session<IO>(
                 if crate::win::is_service_stopping() {
                     break;
                 }
+                if browsing_until.is_some_and(|t| t <= std::time::Instant::now()) {
+                    browsing_until = None;
+                    ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
+                }
             }
             Some(f) = out_rx.recv() => {
                 if write_frame(&mut wr, &f, MAX_SESSION_FRAME_BYTES).await.is_err() {
@@ -1093,7 +1354,7 @@ async fn run_session<IO>(
             _ = remote_tick.tick(), if remote_state.is_active() => {
                 let mut write_failed = false;
                 for out in remote_state.drain_outbound(ui_pipe) {
-                    if write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    if write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err() {
                         write_failed = true;
                         break;
                     }
@@ -1109,7 +1370,7 @@ async fn run_session<IO>(
                 };
                 match f.kind {
                     FrameKind::Cmd => {
-                        if let Ok(cmd) = serde_json::from_str::<CommandMsg>(&f.header_json) {
+                        if let Ok(cmd) = decode_list_header::<CommandMsg>(&f.header_json, &f.payload) {
                             if let ClientAction::Update {
                                 version,
                                 sha256,
@@ -1203,6 +1464,15 @@ async fn run_session<IO>(
                                 prev.abort();
                                 let _ = prev.await;
                             }
+                            // Without the teacher's key nothing could be verified: show nothing.
+                            let Some(teacher_key) = B64
+                                .decode(start.sign_pub_b64.as_bytes())
+                                .ok()
+                                .and_then(|k| <[u8; 32]>::try_from(k).ok())
+                            else {
+                                ui_pipe.send(&PipeCommand::ShowStop);
+                                continue;
+                            };
                             ui_pipe.send(&PipeCommand::ShowStart {
                                 width: start.width,
                                 height: start.height,
@@ -1214,6 +1484,7 @@ async fn run_session<IO>(
                             };
                             broadcast_task = Some(tokio::spawn(run_multicast_receiver(
                                 start,
+                                teacher_key,
                                 bind_v4,
                                 ui_pipe.clone(),
                             )));
@@ -1228,7 +1499,7 @@ async fn run_session<IO>(
                         ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                     }
                     FrameKind::FxPut => {
-                        if let Ok(hdr) = serde_json::from_str::<FxPutHeader>(&f.header_json) {
+                        if let Ok(hdr) = decode_list_header::<FxPutHeader>(&f.header_json, &f.payload) {
                             let profile_root = resolve_active_profile_root();
                             let resolved = crate::files::resolve_local_profile_path(&profile_root, &hdr.target_dir)
                                 .and_then(|p| ensure_not_system_folder(&p).map(|()| p));
@@ -1299,18 +1570,25 @@ async fn run_session<IO>(
                                 let tdir = target_dir.clone();
                                 let rel_owned = rel.to_owned();
                                 let job_id_owned = put.job_id.clone();
-                                let ok = tokio::task::spawn_blocking(move || {
+                                let policy = put.overwrite;
+                                let written = tokio::task::spawn_blocking(move || {
                                     let actual = hex::encode(Sha256::digest(&done));
-                                    done.len() as u64 == exp_size
-                                        && actual.eq_ignore_ascii_case(&exp_sha)
-                                        && os_exec::write_received_file(&tdir, &rel_owned, &done).is_ok()
+                                    if done.len() as u64 != exp_size || !actual.eq_ignore_ascii_case(&exp_sha) {
+                                        return Err("içerik doğrulanamadı".to_string());
+                                    }
+                                    os_exec::write_received_file(&tdir, &rel_owned, &done, policy)
                                 })
                                 .await
-                                .unwrap_or(false);
+                                .unwrap_or_else(|e| Err(e.to_string()));
                                 let res = CommandResultMsg {
                                     request_id: job_id_owned,
-                                    ok,
-                                    message: format!("fx_put:{rel}"),
+                                    ok: written.is_ok(),
+                                    message: match written {
+                                        Ok(WriteOutcome::Written) => format!("fx_put:{rel}"),
+                                        Ok(WriteOutcome::Skipped) => format!("fx_put:{rel}{FX_PUT_SKIPPED}"),
+                                        Ok(WriteOutcome::Renamed(n)) => format!("fx_put:{rel}: yeni ad {n}"),
+                                        Err(e) => format!("fx_put:{rel}: {e}"),
+                                    },
                                 };
                                 if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
                                     break;
@@ -1333,23 +1611,57 @@ async fn run_session<IO>(
                                     }
                                 }
                                 let req_c = req.clone();
-                                let sent_ok = tokio::task::spawn_blocking(move || {
-                                    stream_fx_get_frames(&req_c, &tx_c)
+                                let tx_files = tx_c.clone();
+                                let sent = tokio::task::spawn_blocking(move || {
+                                    stream_fx_get_frames(&req_c, &tx_files)
                                 })
                                 .await
-                                .unwrap_or(false);
-                                if sent_ok && req.lock_after {
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                                let res = CommandResultMsg {
+                                    request_id: req.job_id.clone(),
+                                    ok: sent.is_ok(),
+                                    message: match &sent {
+                                        Ok(summary) => summary.text(),
+                                        Err(e) => format!("fx_get: {e}"),
+                                    },
+                                };
+                                // The answer to a mere save countdown carries the id of the real request and
+                                // would be taken for its result.
+                                if req.max_files > 0 {
+                                    let _ = tx_c.send(frame_of(FrameKind::Result, &res)).await;
+                                }
+                                if sent.is_ok() && req.lock_after {
                                     ui_pipe_c.send(&PipeCommand::Lock { text: Some("Dosyalar toplandı.".into()) });
                                 }
                             }));
                         }
                     }
+                    FrameKind::FxList | FrameKind::FxOp => {
+                        fx_tasks.retain(|h| !h.is_finished());
+                        // Sent every time: the end of a broadcast clears the indicator.
+                        ui_pipe.send(&PipeCommand::SetKvkkOverlay {
+                            text: Some("Öğretmen dosyalarına erişiyor".into()),
+                        });
+                        browsing_until = Some(std::time::Instant::now() + Duration::from_secs(15));
+                        let tx_c = fx_out_tx.clone();
+                        fx_tasks.push(tokio::spawn(async move {
+                            let answer = tokio::task::spawn_blocking(move || answer_browse(&f)).await;
+                            if let Ok(Some(frame)) = answer {
+                                let _ = tx_c.send(frame).await;
+                            }
+                        }));
+                    }
                     FrameKind::RemoteCtl => {
                         if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
                             && let Some(out) = remote_state.handle_ctl(msg, ui_pipe)
-                            && write_frame(&mut wr, &out.frame, MAX_SESSION_FRAME_BYTES).await.is_err()
+                            && write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err()
                         {
                             break;
+                        }
+                    }
+                    FrameKind::Thumb => {
+                        if let Ok(m) = serde_json::from_str::<elab_proto::messages::ThumbPaceMsg>(&f.header_json) {
+                            ui_pipe.set_pictures_watched(m.watched);
                         }
                     }
                     FrameKind::Input => {
@@ -1366,10 +1678,14 @@ async fn run_session<IO>(
     reader.abort();
     worker.abort();
     telemetry.abort();
+    pictures.abort();
     for h in fx_tasks {
         h.abort();
     }
     remote_state.on_disconnect(ui_pipe);
+    if browsing_until.is_some() {
+        ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
+    }
     if let Some(prev) = active_update.take() {
         prev.cleanup();
     }
@@ -1432,27 +1748,120 @@ fn resolve_active_profile_root() -> String {
     std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())
 }
 
+/// Answers one `FxList` or `FxOp` of the teacher's file window.
+fn answer_browse(f: &Frame) -> Option<Frame> {
+    let (request_id, result) = if f.kind == FrameKind::FxList {
+        let req: FxListHeader = serde_json::from_str(&f.header_json).ok()?;
+        (req.request_id, list_for_teacher(&req.path))
+    } else {
+        let req: FxOpHeader = serde_json::from_str(&f.header_json).ok()?;
+        (req.request_id, change_for_teacher(&req.op).map(|()| FxListingHeader::default()))
+    };
+    let answer = match result {
+        Ok(listing) => FxListingHeader { request_id, ok: true, ..listing },
+        Err(error) => FxListingHeader { request_id, error, ..Default::default() },
+    };
+    let (header_json, payload) = encode_list_header(answer).ok()?;
+    Some(Frame { kind: FrameKind::FxListing, header_json, payload })
+}
+
+#[cfg(not(windows))]
+fn list_for_teacher(_path: &str) -> Result<FxListingHeader, String> {
+    Err("yalnız Windows'ta desteklenir".into())
+}
+
+#[cfg(windows)]
+fn list_for_teacher(path: &str) -> Result<FxListingHeader, String> {
+    if path.is_empty() {
+        let drives = ('C'..='Z').map(|d| format!("{d}:\\")).filter(|d| std::path::Path::new(d).is_dir());
+        let entries = ["Masaüstü", "Belgeler", "İndirilenler"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(drives)
+            .map(|name| FxEntry { name, is_dir: true, size: 0, modified: 0 })
+            .collect();
+        return Ok(FxListingHeader { entries, ..Default::default() });
+    }
+    let resolved = crate::files::resolve_local_profile_path(&resolve_active_profile_root(), path)
+        .map_err(|e| format!("klasör reddedildi: {e}"))?;
+    let (path, entries, truncated) =
+        crate::win::safe_fs::list_directory(std::path::Path::new(&resolved), MAX_LISTING_ENTRIES)?;
+    Ok(FxListingHeader { path, entries, truncated, ..Default::default() })
+}
+
+#[cfg(not(windows))]
+fn change_for_teacher(_op: &FxOp) -> Result<(), String> {
+    Err("yalnız Windows'ta desteklenir".into())
+}
+
+#[cfg(windows)]
+fn change_for_teacher(op: &FxOp) -> Result<(), String> {
+    use crate::win::safe_fs;
+    use elab_proto::validate::validate_file_name;
+
+    let modifiable = |path: &str| {
+        crate::files::ensure_modifiable(&resolve_active_profile_root(), path)
+            .map(|()| std::path::PathBuf::from(path))
+            .map_err(|e| e.to_string())
+    };
+    match op {
+        FxOp::NewFolder { parent, name } => {
+            ensure_not_system_folder(parent).and_then(|()| validate_file_name(name)).map_err(|e| e.to_string())?;
+            safe_fs::create_folder(std::path::Path::new(parent), name)
+        }
+        FxOp::Rename { path, new_name } => {
+            validate_file_name(new_name).map_err(|e| e.to_string())?;
+            safe_fs::rename_entry(&modifiable(path)?, new_name)
+        }
+        FxOp::Delete { path } => safe_fs::delete_entry(&modifiable(path)?),
+    }
+}
+
+/// Outcome of one `FxGet`.
+struct FxGetSummary {
+    sent: usize,
+    /// Files the teacher wanted but did not get.
+    skipped: usize,
+    /// Programs and shortcuts, which are never taken.
+    refused: usize,
+}
+
+impl FxGetSummary {
+    /// The teacher side splits this at `; ` and `, ` (`CollectProgress::finish`).
+    fn text(&self) -> String {
+        let mut text = format!("fx_get: {} dosya gönderildi", self.sent);
+        if self.skipped > 0 {
+            text.push_str(&format!(", {} alınamadı (boyut, sayı sınırı ya da açık dosya)", self.skipped));
+        }
+        if self.refused > 0 {
+            text.push_str(&format!("; {} program/kısayol atlandı", self.refused));
+        }
+        text
+    }
+}
+
+/// Windows keeps this hidden file in every desktop and documents folder; nobody misses it.
+fn is_folder_settings_file(name: &str) -> bool {
+    name.trim_end_matches(['.', ' ']).eq_ignore_ascii_case("desktop.ini")
+}
+
 /// Streams `FxManifest` + 16 KB `FxData` chunks directly into `tx` one file at a time,
 /// dropping each file's buffer immediately after chunking so peak RAM stays 1× instead of 2×.
-fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
+/// Returns what was sent, or the reason shown to the teacher.
+#[cfg(not(windows))]
+fn stream_fx_get_frames(_req: &FxGetHeader, _tx: &mpsc::Sender<Frame>) -> Result<FxGetSummary, String> {
+    Err("yalnız Windows'ta desteklenir".into())
+}
+
+#[cfg(windows)]
+fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<FxGetSummary, String> {
     use std::io::Read as _;
 
+    const DISCONNECTED: &str = "bağlantı kapandı";
     let profile_root = resolve_active_profile_root();
-    let Ok(root_str) = crate::files::resolve_local_profile_path(&profile_root, &req.source_dir) else {
-        return false;
-    };
-    if crate::files::is_reparse_or_symlink(std::path::Path::new(&root_str)) {
-        return false;
-    }
-    let Ok(root) = std::fs::canonicalize(&root_str) else {
-        return false;
-    };
-    if !root.is_dir()
-        || crate::files::verify_final_path(None, &root.to_string_lossy(), &root.to_string_lossy())
-            .is_err()
-    {
-        return false;
-    }
+    let root_str = crate::files::resolve_local_profile_path(&profile_root, &req.source_dir)
+        .map_err(|e| format!("kaynak klasör reddedildi: {e}"))?;
+    let root = crate::win::safe_fs::real_directory(std::path::Path::new(&root_str))?;
     let pattern = normalize_collect_pattern(&req.pattern);
 
     const MAX_GET_FILES: u32 = 500;
@@ -1461,65 +1870,75 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
     let max_bytes = req.max_bytes.min(MAX_GET_TOTAL_BYTES);
     let mut collected: Vec<(FxFileMeta, Vec<u8>)> = Vec::new();
     let mut total_bytes = 0u64;
-    let mut stack = vec![root.clone()];
-
-    'walk: while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            if collected.len() as u32 >= max_files {
-                break 'walk;
-            }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if crate::os_exec::is_reparse_point(&path) {
-                continue;
-            }
-            if meta.is_dir() {
-                let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else {
-                    continue;
-                };
-                stack.push(real);
-                continue;
-            }
-            if pattern_applies(&pattern)
-                && !path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| glob_matches(&pattern, name))
-            {
-                continue;
-            }
-            if !req.allow_executables
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(elab_proto::validate::is_blocked_collect_extension)
-            {
-                continue;
-            }
-            let Ok(real) = crate::files::canonicalize_and_verify(&path, &root) else { continue };
-            let rem = max_bytes.saturating_sub(total_bytes);
-            let Ok(file) = std::fs::File::open(&real) else { continue };
-            if file.metadata().map_or(true, |m| m.len() > rem) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            let sz = bytes.len() as u64;
-            if sz > rem || total_bytes.saturating_add(sz) > max_bytes {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(&root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('/', "\\");
-            if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
-                continue;
-            }
-            total_bytes += sz;
-            let sha = hex::encode(Sha256::digest(&bytes));
-            collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
+    let mut skipped = 0usize;
+    let mut refused = 0usize;
+    let children = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+    };
+    let mut stack = if max_files == 0 {
+        Vec::new() // Only the save countdown was asked for.
+    } else if req.names.is_empty() {
+        children(&root)
+    } else {
+        for name in &req.names {
+            elab_proto::validate::validate_file_name(name).map_err(|e| e.to_string())?;
         }
+        req.names.iter().map(|n| root.join(n)).collect()
+    };
+
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if crate::os_exec::is_reparse_point(&path) {
+            continue;
+        }
+        if meta.is_dir() {
+            // A folder swapped after this point is harmless: every file is checked on its
+            // own open handle before it is read.
+            stack.extend(children(&path));
+            continue;
+        }
+        if pattern_applies(&pattern)
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| glob_matches(&pattern, name))
+        {
+            continue;
+        }
+        if !req.allow_executables
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && elab_proto::validate::is_blocked_collect_extension(name)
+        {
+            refused += usize::from(!is_folder_settings_file(name));
+            continue;
+        }
+        // Cleared at the end once the file is really taken.
+        skipped += 1;
+        if collected.len() as u32 >= max_files {
+            continue;
+        }
+        let rem = max_bytes.saturating_sub(total_bytes);
+        let Ok(file) = crate::win::safe_fs::open_under_root(&path, &root) else { continue };
+        if file.metadata().map_or(true, |m| m.len() > rem) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take(rem.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let sz = bytes.len() as u64;
+        if sz > rem || total_bytes.saturating_add(sz) > max_bytes {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(&root) else { continue };
+        let rel_str = rel.to_string_lossy().replace('/', "\\");
+        if elab_proto::validate::validate_relative_path(&rel_str).is_err() {
+            continue;
+        }
+        skipped -= 1;
+        total_bytes += sz;
+        let sha = hex::encode(Sha256::digest(&bytes));
+        collected.push((FxFileMeta { rel_path: rel_str, size: sz, sha256: sha }, bytes));
     }
 
     let manifest = FxManifestHeader {
@@ -1527,16 +1946,10 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
         files: collected.iter().map(|(m, _)| m.clone()).collect(),
         total_bytes,
     };
-    if tx
-        .blocking_send(Frame {
-            kind: FrameKind::FxManifest,
-            header_json: serde_json::to_string(&manifest).unwrap_or_default(),
-            payload: Vec::new(),
-        })
-        .is_err()
-    {
-        return false;
-    }
+    let summary = FxGetSummary { sent: collected.len(), skipped, refused };
+    let (header_json, payload) = encode_list_header(manifest)?;
+    tx.blocking_send(Frame { kind: FrameKind::FxManifest, header_json, payload })
+        .map_err(|_| DISCONNECTED)?;
     for (meta, bytes) in collected {
         let hdr = serde_json::json!({
             "job_id": req.job_id,
@@ -1544,38 +1957,27 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> bool {
         })
         .to_string();
         if bytes.is_empty() {
-            if tx
-                .blocking_send(Frame {
-                    kind: FrameKind::FxData,
-                    header_json: hdr,
-                    payload: Vec::new(),
-                })
-                .is_err()
-            {
-                return false;
-            }
+            tx.blocking_send(Frame { kind: FrameKind::FxData, header_json: hdr, payload: Vec::new() })
+                .map_err(|_| DISCONNECTED)?;
         } else {
             for chunk in bytes.chunks(elab_proto::BULK_CHUNK_BYTES) {
-                if tx
-                    .blocking_send(Frame {
-                        kind: FrameKind::FxData,
-                        header_json: hdr.clone(),
-                        payload: chunk.to_vec(),
-                    })
-                    .is_err()
-                {
-                    return false;
-                }
+                tx.blocking_send(Frame {
+                    kind: FrameKind::FxData,
+                    header_json: hdr.clone(),
+                    payload: chunk.to_vec(),
+                })
+                .map_err(|_| DISCONNECTED)?;
             }
         }
     }
-    true
+    Ok(summary)
 }
 
 /// Phase 1b UDP `7445` multicast receiver decrypting AES-256-GCM + replay-checked stream packets
 /// and forwarding decoded 64x64 BGRA tiles to the user-session broadcast display window.
 async fn run_multicast_receiver(
     start: ShowStartMsg,
+    teacher_key: [u8; 32],
     local_v4: Ipv4Addr,
     ui_pipe: Arc<crate::win::UiPipeHandle>,
 ) {
@@ -1608,7 +2010,7 @@ async fn run_multicast_receiver(
         let _ = sock.join_multicast_v4(mcast, Ipv4Addr::UNSPECIFIED);
     }
 
-    let Ok(mut opener) = elab_stream::StreamOpener::new(&key, session_tag) else {
+    let Ok(mut opener) = elab_stream::StreamOpener::new_signed(&key, session_tag, &teacher_key) else {
         return;
     };
     let mut h264_reasm = elab_stream::H264Reassembler::new();
@@ -1670,6 +2072,21 @@ mod collect_pattern_tests {
     use super::*;
 
     #[test]
+    fn pictures_slow_down_when_unneeded_and_a_screenshot_stays_a_while() {
+        let mut p = PicturePace::default();
+        assert!((0..3).all(|_| p.next(false, false) == Some(PICTURE_WIDTH)));
+
+        let during: Vec<bool> = (0..10).map(|_| p.next(false, true).is_some()).collect();
+        assert_eq!(during.iter().filter(|taken| **taken).count(), 2, "15 s apart: {during:?}");
+        assert_eq!(p.next(false, false), Some(PICTURE_WIDTH), "at once when they are needed again");
+
+        assert_eq!(p.next(true, false), Some(SCREENSHOT_WIDTH));
+        assert!((0..4).all(|_| p.next(false, false).is_none()));
+        assert_eq!(p.next(false, false), Some(PICTURE_WIDTH));
+        assert_eq!(p.next(true, true), Some(SCREENSHOT_WIDTH), "also during a broadcast");
+    }
+
+    #[test]
     fn restriction_diff_reports_only_changed_flags() {
         let base = RestrictionState {
             usb_blocked: false,
@@ -1713,6 +2130,31 @@ mod collect_pattern_tests {
     }
 
     #[test]
+    fn command_merge_keeps_concurrent_changes() {
+        let base = ClientConfig { usb_blocked: true, ..ClientConfig::default() };
+
+        // A command that lifts the USB block, with nothing else going on.
+        let mut current = base.clone();
+        let new = ClientConfig { usb_blocked: false, ..base.clone() };
+        assert!(!merge_command_config(&mut current, &base, new, false));
+        assert!(!current.usb_blocked);
+
+        // A long command must not bring back what a newer session changed meanwhile.
+        let mut current = ClientConfig { usb_blocked: false, server_hint: Some("srv".into()), ..base.clone() };
+        let new = ClientConfig { freeze_intent_next: Some(true), ..base.clone() };
+        assert!(merge_command_config(&mut current, &base, new, false));
+        assert!(!current.usb_blocked);
+        assert_eq!(current.server_hint.as_deref(), Some("srv"));
+        assert_eq!(current.freeze_intent_next, Some(true));
+
+        // The emergency panel lifted everything while the command was blocking the internet.
+        let mut current = ClientConfig { usb_blocked: false, ..base.clone() };
+        let new = ClientConfig { internet_blocked: true, ..base.clone() };
+        assert!(merge_command_config(&mut current, &base, new, true));
+        assert!(!current.usb_blocked && !current.internet_blocked);
+    }
+
+    #[test]
     fn teacher_pattern_filter_is_case_insensitive_and_redos_free() {
         assert!(glob_matches("*.docx", "Sinav.DOCX"));
         assert!(glob_matches("*.docx", "sinav.docx"));
@@ -1727,6 +2169,13 @@ mod collect_pattern_tests {
         assert!(!pattern_applies("*"));
         assert!(!pattern_applies("*.*"));
         assert!(pattern_applies("*.docx"));
+
+        let text = |sent, skipped, refused| FxGetSummary { sent, skipped, refused }.text();
+        assert_eq!(text(3, 0, 0), "fx_get: 3 dosya gönderildi");
+        assert_eq!(text(3, 0, 2), "fx_get: 3 dosya gönderildi; 2 program/kısayol atlandı");
+        assert!(text(3, 1, 2).starts_with("fx_get: 3 dosya gönderildi, 1 alınamadı ("));
+        assert!(is_folder_settings_file("Desktop.ini"));
+        assert!(!is_folder_settings_file("ayar.ini"));
         assert_eq!(normalize_collect_pattern(r"..\..\Windows\*.docx"), "....Windows*.docx");
     }
 

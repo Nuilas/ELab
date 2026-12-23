@@ -7,15 +7,73 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use elab_proto::messages::ShowStartMsg;
-use elab_stream::{StreamSealer, TILE_SIZE, multicast_group_from_ca};
+use elab_stream::{BatchSigner, MAX_BATCH, MAX_TRAILER_LEN, StreamSealer, TILE_SIZE, multicast_group_from_ca};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
+
+/// Delivery mode for teacher screen broadcast (`7445/udp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BroadcastMode {
+    /// Unicast for 1..=MAX_UNICAST_PEERS (Wi-Fi/VM safe), multicast above that.
+    #[default]
+    Auto,
+    /// Always send a single multicast stream (`239.255.x.y`).
+    Multicast,
+    /// Always send unicast copies directly to each active target student PC.
+    Unicast,
+}
+
+impl BroadcastMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Multicast => 1,
+            Self::Unicast => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Multicast,
+            2 => Self::Unicast,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Multicast => "multicast",
+            Self::Unicast => "unicast",
+        }
+    }
+}
+
+/// Normalizes configured broadcast FPS to the supported values (`30` or `60`).
+pub const fn normalize_broadcast_fps(fps: u32) -> u32 {
+    if fps >= 60 { 60 } else { 30 }
+}
+
+/// Runtime options passed when starting a broadcast sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastOptions {
+    pub fps: u32,
+    pub mode: BroadcastMode,
+}
+
+impl Default for BroadcastOptions {
+    fn default() -> Self {
+        Self { fps: 30, mode: BroadcastMode::Auto }
+    }
+}
 
 /// Top-down 32-bit BGRA frame captured from the teacher display.
 #[derive(Clone, Debug, Default)]
@@ -23,12 +81,107 @@ pub struct CapturedFrame {
     pub width: u16,
     pub height: u16,
     pub bgra: Vec<u8>,
+    /// Equal non-zero stamps mean equal pictures, which saves copying and comparing 8 MB per
+    /// tick on a still screen. `0`: the source cannot tell.
+    pub stamp: u64,
+}
+
+impl CapturedFrame {
+    /// Takes over the picture `stamp` stands for; copies nothing if it is already here.
+    pub fn set(&mut self, width: u16, height: u16, stamp: u64, bgra: &[u8]) {
+        if stamp != 0 && stamp == self.stamp {
+            return;
+        }
+        (self.width, self.height, self.stamp) = (width, height, stamp);
+        self.bgra.clear();
+        self.bgra.extend_from_slice(bgra);
+    }
+}
+
+/// A [`CapturedFrame::stamp`] that no other picture of this process has.
+pub fn next_frame_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Pluggable screen capture callback (implemented via DXGI Desktop Duplication + GDI fallback in `server-ui`).
 /// Writes directly into the caller-owned `CapturedFrame` buffer so steady-state frames
-/// allocate zero heap memory.
-pub type FrameCapturer = Arc<dyn Fn(&mut CapturedFrame) -> bool + Send + Sync>;
+/// allocate zero heap memory. `None`: nobody needs the picture, only keep the source up to date.
+pub type FrameCapturer = Arc<dyn Fn(Option<&mut CapturedFrame>) -> bool + Send + Sync>;
+
+/// `true` while the screen shows something students must not see (the ELab tray menu).
+pub type CaptureHold = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Teacher-side "freeze" switch of one broadcast. The stream itself keeps running, so students who
+/// connect or reboot later get the frozen picture as well.
+#[derive(Debug, Default)]
+pub struct BroadcastFreeze {
+    frozen: AtomicBool,
+    want_frame: AtomicBool,
+}
+
+impl BroadcastFreeze {
+    /// Freezes on the next clean frame; until it arrives the last sent one stays.
+    pub fn freeze(&self) {
+        self.want_frame.store(true, Ordering::Release);
+        self.frozen.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.frozen.store(false, Ordering::Release);
+        self.want_frame.store(false, Ordering::Release);
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// A frame was asked for by [`Self::freeze`] but has not been captured yet.
+    pub fn is_pending(&self) -> bool {
+        self.want_frame.load(Ordering::Acquire)
+    }
+}
+
+/// Wraps a capturer so that it repeats the last sent frame while frozen or on hold.
+///
+/// The source is kept up to date on every tick even then: Windows queues captured frames, and an
+/// undrained queue would later hand out a picture from the moment of freezing instead of the
+/// current one.
+pub fn freezable_capturer(
+    inner: FrameCapturer,
+    freeze: Arc<BroadcastFreeze>,
+    hold: Option<CaptureHold>,
+) -> FrameCapturer {
+    let scratch = std::sync::Mutex::new(CapturedFrame::default());
+    Arc::new(move |out: Option<&mut CapturedFrame>| {
+        let Some(out) = out else {
+            return inner(None);
+        };
+        let Ok(mut fresh) = scratch.lock() else {
+            return false;
+        };
+        let held = || hold.as_ref().is_some_and(|h| h());
+        let pending = freeze.is_pending();
+        let empty = out.bgra.is_empty();
+        if freeze.is_frozen() && !pending && !empty {
+            inner(None);
+            return true;
+        }
+        // Checked on both sides: the menu may open while the screen is being copied.
+        let held_before = held();
+        let captured = inner(Some(&mut *fresh));
+        let on_hold = held_before || held();
+        let frozen = freeze.is_frozen();
+        if captured && !on_hold && (!frozen || pending || empty) {
+            std::mem::swap(out, &mut *fresh);
+            if frozen {
+                freeze.want_frame.store(false, Ordering::Release);
+            }
+            return true;
+        }
+        (frozen || on_hold) && !empty
+    })
+}
 
 /// Single H.264 Annex-B access unit emitted by a hardware/Media Foundation encoder.
 #[derive(Clone, Debug, Default)]
@@ -72,6 +225,15 @@ pub fn derive_stream_crypto(session_id: &str, session_key_b64: &str) -> Option<(
     Some((key, session_tag))
 }
 
+/// Fresh Ed25519 signing key for one broadcast. It never leaves this process; students receive the
+/// public half in `ShowStartMsg::sign_pub_b64`.
+pub fn new_stream_signer() -> BatchSigner {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    BatchSigner::from_seed(&seed)
+}
+
 /// Threshold below which the broadcaster sends UDP unicast directly to each target student PC
 /// instead of `239.255.x.y` multicast. Over Wi-Fi (802.11), multicast is throttled to the lowest
 /// basic rate (6-12 Mbps) with zero MAC-layer ACK/retransmit, whereas unicast runs at full link
@@ -83,6 +245,7 @@ pub struct BroadcastSender {
     stop: Arc<AtomicBool>,
     force_full_refresh: Arc<AtomicBool>,
     unicast_peers: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    mode: Arc<AtomicU8>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -99,6 +262,11 @@ impl BroadcastSender {
         if let Ok(mut g) = self.unicast_peers.lock() {
             *g = peers;
         }
+    }
+
+    /// Updates delivery mode (`Auto` / `Multicast` / `Unicast`) without restarting the stream.
+    pub fn set_mode(&self, mode: BroadcastMode) {
+        self.mode.store(mode.as_u8(), Ordering::Release);
     }
 }
 
@@ -137,6 +305,40 @@ pub fn extract_tile_bgra(
     }
     true
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H264Step {
+    Keyframe,
+    Delta,
+    /// Unchanged picture: 0 bytes.
+    Skip,
+    /// Unchanged picture sent once more as lossless tiles instead of H.264.
+    Lossless,
+}
+
+/// What to encode this tick; `still_ticks` counts ticks without a change since the last keyframe.
+///
+/// H.264 halves the colour resolution and has to fit a bit budget, which leaves small text hard to
+/// read. A picture that stands still (frozen, slide, document) therefore gets half a second of
+/// sharpening delta frames and after one second a lossless pass, repeated one second later and
+/// then every 10 s for PCs that lost packets. New PCs request their own keyframe. One second also
+/// keeps a blinking caret (~0.5 s) from triggering lossless passes.
+fn next_h264_step(unchanged: bool, still_ticks: u32, ticks_since_kf: u32, fps: u32) -> H264Step {
+    if !unchanged || still_ticks < fps / 2 {
+        return if ticks_since_kf >= fps { H264Step::Keyframe } else { H264Step::Delta };
+    }
+    let lossless = still_ticks == fps
+        || (still_ticks >= fps * 2 && (still_ticks - fps * 2).is_multiple_of(fps * 10));
+    if lossless { H264Step::Lossless } else { H264Step::Skip }
+}
+
+/// Packets of one lossless pass after which complex (photo-like) areas fall back to JPEG, so a
+/// pass stays below the students' 4 MiB receive buffer.
+const MAX_LOSSLESS_PACKETS: usize = 2_500;
+/// Pacing of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles and Wi-Fi
+/// drops large bursts.
+const STILL_BURST_PACKETS: usize = 64;
+const STILL_BURST_INTERVAL: Duration = Duration::from_millis(16);
 
 struct TileJob {
     seq: u64,
@@ -195,6 +397,68 @@ impl TileWorker {
             }
         }
     }
+
+    /// Queues the whole picture as tiles plus the end-of-frame marker (the wire format of the
+    /// non-H.264 fallback).
+    fn seal_still_frame(&mut self, frame: &CapturedFrame, seq: &mut u64, stop_flag: &AtomicBool) {
+        for y in (0..frame.height).step_by(usize::from(TILE_SIZE)) {
+            for x in (0..frame.width).step_by(usize::from(TILE_SIZE)) {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let w = TILE_SIZE.min(frame.width - x);
+                let h = TILE_SIZE.min(frame.height - y);
+                self.seal_still_tile(frame, seq, (x, y, w, h));
+            }
+        }
+        let start = self.pkt_buf.len();
+        if let Some(next) = seq.checked_add(1)
+            && self.sealer.seal_eof_into(*seq, &mut self.pkt_buf).is_ok()
+        {
+            self.pkt_ranges.push(start..self.pkt_buf.len());
+            *seq = next;
+        }
+    }
+
+    /// Splits a tile into quarters until each part fits one datagram without loss.
+    fn seal_still_tile(
+        &mut self,
+        frame: &CapturedFrame,
+        seq: &mut u64,
+        (x, y, w, h): (u16, u16, u16, u16),
+    ) {
+        let Some(next) = seq.checked_add(1) else { return };
+        if !extract_tile_bgra(frame, x, y, w, h, &mut self.tile_buf) {
+            return;
+        }
+        let start = self.pkt_buf.len();
+        let lossless = self
+            .sealer
+            .try_seal_tile_lossless_into(*seq, x, y, w, h, &self.tile_buf, &mut self.pkt_buf);
+        let sealed = match lossless {
+            Ok(true) => true,
+            Ok(false) if w > 32 || h > 32 || self.pkt_ranges.len() < MAX_LOSSLESS_PACKETS => {
+                let (lw, th) = (w.div_ceil(2), h.div_ceil(2));
+                for (py, ph) in [(y, th), (y + th, h - th)] {
+                    for (px, pw) in [(x, lw), (x + lw, w - lw)] {
+                        if pw > 0 && ph > 0 {
+                            self.seal_still_tile(frame, seq, (px, py, pw, ph));
+                        }
+                    }
+                }
+                return;
+            }
+            Ok(false) => self
+                .sealer
+                .seal_tile_into(*seq, x, y, w, h, &self.tile_buf, &mut self.pkt_buf)
+                .is_ok(),
+            Err(_) => false,
+        };
+        if sealed {
+            self.pkt_ranges.push(start..self.pkt_buf.len());
+            *seq = next;
+        }
+    }
 }
 
 /// Persistent blocking-thread encoder state for teacher screen broadcast.
@@ -207,11 +471,18 @@ struct BroadcastEncoderState {
     h264_frame: EncodedVideoFrame,
     h264_frame_id: u16,
     h264_ticks_since_kf: u32,
+    /// Ticks since the picture last changed or a keyframe reset its quality.
+    h264_still_ticks: u32,
+    /// This tick produced a lossless pass, which is sent paced instead of as one burst.
+    still_pass: bool,
+    target_fps: u32,
     max_w: u16,
     max_h: u16,
     seq: u64,
     frame_buf: CapturedFrame,
     prev_frame: Vec<u8>,
+    /// [`CapturedFrame::stamp`] of `prev_frame`.
+    prev_stamp: u64,
     prev_dims: (u16, u16),
     has_prev: bool,
     tile_prefer_jpeg: Vec<bool>,
@@ -220,6 +491,55 @@ struct BroadcastEncoderState {
 }
 
 impl BroadcastEncoderState {
+    fn new(
+        workers: Vec<TileWorker>,
+        h264_factory: Option<VideoEncoderFactory>,
+        target_fps: u32,
+        (max_w, max_h): (u16, u16),
+    ) -> Self {
+        Self {
+            workers,
+            h264_factory,
+            h264_enc: None,
+            h264_frame: EncodedVideoFrame::default(),
+            h264_frame_id: 1,
+            h264_ticks_since_kf: target_fps,
+            h264_still_ticks: 0,
+            still_pass: false,
+            target_fps,
+            max_w,
+            max_h,
+            seq: 1,
+            frame_buf: CapturedFrame::default(),
+            prev_frame: Vec::new(),
+            prev_stamp: 0,
+            prev_dims: (0, 0),
+            has_prev: false,
+            tile_prefer_jpeg: Vec::new(),
+            jobs: Vec::with_capacity(512),
+            tick_idx: 0,
+        }
+    }
+
+    /// Whether the captured picture is the one in `prev_frame`.
+    fn is_unchanged(&mut self) -> bool {
+        let stamp = self.frame_buf.stamp;
+        let same = self.has_prev
+            && ((stamp != 0 && stamp == self.prev_stamp) || self.frame_buf.bgra == self.prev_frame);
+        if same {
+            self.prev_stamp = stamp;
+        }
+        same
+    }
+
+    fn remember_frame(&mut self, unchanged: bool) {
+        if !unchanged {
+            self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
+            self.prev_stamp = self.frame_buf.stamp;
+        }
+        self.has_prev = true;
+    }
+
     fn encode_next_frame(
         &mut self,
         capturer: &FrameCapturer,
@@ -231,7 +551,8 @@ impl BroadcastEncoderState {
             w.pkt_ranges.clear();
         }
         self.jobs.clear();
-        if !capturer(&mut self.frame_buf) {
+        self.still_pass = false;
+        if !capturer(Some(&mut self.frame_buf)) {
             return;
         }
         let fw = self.frame_buf.width as usize;
@@ -264,16 +585,37 @@ impl BroadcastEncoderState {
                 self.h264_enc = None;
             }
             if self.h264_enc.is_none()
-                && let Some(enc) = factory(w, h, 30)
+                && let Some(enc) = factory(w, h, self.target_fps)
             {
                 self.h264_enc = Some((w, h, enc));
-                self.h264_ticks_since_kf = 30;
+                self.h264_ticks_since_kf = self.target_fps;
             }
+            let unchanged = self.is_unchanged();
             if let Some((_, _, enc)) = self.h264_enc.as_mut() {
-                let force_kf = force_full || !self.has_prev || self.h264_ticks_since_kf >= 30;
-                // Static desktop optimization: send 0 bytes when pixels did not change and no IDR is due.
-                if !force_kf && self.has_prev && self.frame_buf.bgra == self.prev_frame {
+                let step = if force_full || !self.has_prev {
+                    H264Step::Keyframe
+                } else {
+                    next_h264_step(
+                        unchanged,
+                        self.h264_still_ticks,
+                        self.h264_ticks_since_kf,
+                        self.target_fps,
+                    )
+                };
+                let force_kf = step == H264Step::Keyframe;
+                self.h264_still_ticks = if unchanged && !force_kf {
+                    self.h264_still_ticks.saturating_add(1)
+                } else {
+                    0
+                };
+                if matches!(step, H264Step::Skip | H264Step::Lossless) {
                     self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
+                    if step == H264Step::Lossless
+                        && let Some(worker) = self.workers.first_mut()
+                    {
+                        worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
+                        self.still_pass = true;
+                    }
                     return;
                 }
                 if enc(&self.frame_buf.bgra, force_kf, &mut self.h264_frame)
@@ -316,8 +658,7 @@ impl BroadcastEncoderState {
                                 self.seq = next_seq;
                             }
                         }
-                        self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
-                        self.has_prev = true;
+                        self.remember_frame(unchanged);
                         self.h264_ticks_since_kf = if is_kf {
                             0
                         } else {
@@ -327,8 +668,7 @@ impl BroadcastEncoderState {
                     } else if total_chunks > usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME) {
                         // Oversized keyframe exceeds UDP reassembly limit: mark `has_prev` and reset
                         // tick counter so we do not spin endlessly forcing keyframes every tick.
-                        self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
-                        self.has_prev = true;
+                        self.remember_frame(unchanged);
                         self.h264_ticks_since_kf = 0;
                         return;
                     }
@@ -338,6 +678,8 @@ impl BroadcastEncoderState {
                 return;
             }
         }
+        // Tiles are compared one by one below, so `prev_frame` may be a mix of two pictures.
+        self.prev_stamp = 0;
         let cols = (w as usize).div_ceil(TILE_SIZE as usize);
         let rows = (h as usize).div_ceil(TILE_SIZE as usize);
         let total_tiles = cols * rows;
@@ -358,8 +700,9 @@ impl BroadcastEncoderState {
             }
         }
         // Fast initial sweep (every 2 ticks for ~2s) so newly joined students converge quickly,
-        // then calm rolling refresh (every 8 ticks, ~4.5s full sweep at 30 FPS).
-        let refresh_stride = if self.tick_idx < 60 { 2 } else { 8 };
+        // then calm rolling refresh (every 8 ticks).
+        let fast_ticks = (self.target_fps as usize).saturating_mul(2);
+        let refresh_stride = if self.tick_idx < fast_ticks { 2 } else { 8 };
         let refresh_row = if rows > 0 && self.tick_idx.is_multiple_of(refresh_stride) {
             Some((self.tick_idx / refresh_stride) % rows)
         } else {
@@ -465,16 +808,17 @@ impl BroadcastEncoderState {
     }
 }
 
-/// Spawns the live `7445/udp` (TTL=1) encrypted tile broadcaster.
-/// Static screen regions send 0 bytes; changed 64x64 tiles are hybrid-compressed in parallel
-/// across 4 worker threads (lossless zstd when <= 1320 B, else JPEG so every datagram fits
-/// in a single MTU without IP fragmentation) and sealed with AES-256-GCM at up to 30 FPS.
-/// Uses UDP unicast for 1..=6 peers (full Wi-Fi link speed + MAC ACK) and multicast above that.
+/// Spawns the live `7445/udp` (TTL=1) encrypted broadcaster.
+/// Static screen regions send 0 bytes; prefers H.264 Low-Latency stream with 64x64 hybrid
+/// zstd/JPEG tile fallback sealed with AES-256-GCM at the configured FPS (30 or 60).
+/// `signer` proves to students that packets come from here and not from a classmate.
 pub fn start_broadcast_sender(
     msg: ShowStartMsg,
+    signer: BatchSigner,
     capturer: FrameCapturer,
     h264_factory: Option<VideoEncoderFactory>,
     initial_peers: Vec<Ipv4Addr>,
+    options: BroadcastOptions,
 ) -> BroadcastSender {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -482,6 +826,9 @@ pub fn start_broadcast_sender(
     let refresh_flag = force_full_refresh.clone();
     let unicast_peers = Arc::new(std::sync::Mutex::new(initial_peers));
     let peers_ref = unicast_peers.clone();
+    let mode = Arc::new(AtomicU8::new(options.mode.as_u8()));
+    let mode_ref = mode.clone();
+    let target_fps = normalize_broadcast_fps(options.fps);
 
     let task = tokio::spawn(async move {
         let Ok(mcast) = msg.multicast_group.parse::<Ipv4Addr>() else {
@@ -506,25 +853,13 @@ pub fn start_broadcast_sender(
         let _ = sock.set_multicast_ttl_v4(1);
         let mcast_dest = SocketAddrV4::new(mcast, msg.udp_port);
 
-        let mut encoder = Some(BroadcastEncoderState {
-            workers,
-            h264_factory,
-            h264_enc: None,
-            h264_frame: EncodedVideoFrame::default(),
-            h264_frame_id: 1,
-            h264_ticks_since_kf: 60,
-            max_w: msg.width,
-            max_h: msg.height,
-            seq: 1,
-            frame_buf: CapturedFrame::default(),
-            prev_frame: Vec::new(),
-            prev_dims: (0, 0),
-            has_prev: false,
-            tile_prefer_jpeg: Vec::new(),
-            jobs: Vec::with_capacity(512),
-            tick_idx: 0,
-        });
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        let mut wire = Vec::with_capacity(
+            12 + 8 + elab_stream::MAX_SINGLE_MTU_PAYLOAD + 16 + MAX_TRAILER_LEN,
+        );
+        let mut encoder =
+            Some(BroadcastEncoderState::new(workers, h264_factory, target_fps, (msg.width, msg.height)));
+        let tick_ms = if target_fps >= 60 { 16 } else { 33 };
+        let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -548,14 +883,29 @@ pub fn start_broadcast_sender(
             };
 
             let peers_snap: Vec<Ipv4Addr> = peers_ref.lock().map(|g| g.clone()).unwrap_or_default();
-            let use_unicast = !peers_snap.is_empty() && peers_snap.len() <= MAX_UNICAST_PEERS;
+            let use_unicast = match BroadcastMode::from_u8(mode_ref.load(Ordering::Acquire)) {
+                BroadcastMode::Auto => {
+                    !peers_snap.is_empty() && peers_snap.len() <= MAX_UNICAST_PEERS
+                }
+                BroadcastMode::Unicast => !peers_snap.is_empty(),
+                BroadcastMode::Multicast => false,
+            };
             let mut sent = 0usize;
-            for worker in &enc.workers {
-                for range in &worker.pkt_ranges {
+            let pass_start = tokio::time::Instant::now();
+            let packets: Vec<&[u8]> = enc
+                .workers
+                .iter()
+                .flat_map(|w| w.pkt_ranges.iter().map(|r| &w.pkt_buf[r.clone()]))
+                .collect();
+            for batch in packets.chunks(MAX_BATCH) {
+                for (sealed, trailer) in batch.iter().zip(signer.sign_batch(batch)) {
                     if stop_flag.load(Ordering::Relaxed) {
                         return;
                     }
-                    let pkt = &worker.pkt_buf[range.clone()];
+                    wire.clear();
+                    wire.extend_from_slice(sealed);
+                    wire.extend_from_slice(&trailer);
+                    let pkt = wire.as_slice();
                     let sent_ok = if use_unicast {
                         let mut any_ok = false;
                         for &ip in &peers_snap {
@@ -569,7 +919,10 @@ pub fn start_broadcast_sender(
                     };
                     if sent_ok {
                         sent += 1;
-                        if sent.is_multiple_of(64) {
+                        if enc.still_pass && sent.is_multiple_of(STILL_BURST_PACKETS) {
+                            let bursts = (sent / STILL_BURST_PACKETS) as u32;
+                            tokio::time::sleep_until(pass_start + STILL_BURST_INTERVAL * bursts).await;
+                        } else if sent.is_multiple_of(64) {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -583,6 +936,7 @@ pub fn start_broadcast_sender(
         stop,
         force_full_refresh,
         unicast_peers,
+        mode,
         task,
     }
 }
@@ -590,7 +944,7 @@ pub fn start_broadcast_sender(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elab_stream::{ReplayWindow, StreamOpener, TilePacket, open_packet, try_seal_packet};
+    use elab_stream::{StreamEvent, StreamOpener};
 
     #[test]
     fn ca_hex_multicast_group_is_deterministic_and_in_admin_scope() {
@@ -603,6 +957,196 @@ mod tests {
     }
 
     #[test]
+    fn frozen_capturer_repeats_its_frame_until_a_new_one_is_requested() {
+        // Each capture is a 1x1 picture whose value is the capture's number.
+        let count = Arc::new(AtomicU8::new(0));
+        let n = count.clone();
+        let unused = Arc::new(AtomicU8::new(0));
+        let u = unused.clone();
+        let source: FrameCapturer = Arc::new(move |out: Option<&mut CapturedFrame>| {
+            let v = n.fetch_add(1, Ordering::Relaxed) + 1;
+            match out {
+                Some(out) => *out = CapturedFrame { width: 1, height: 1, bgra: vec![v; 4], stamp: 0 },
+                None => _ = u.fetch_add(1, Ordering::Relaxed),
+            }
+            true
+        });
+        let menu = Arc::new(AtomicBool::new(false));
+        let m = menu.clone();
+        let freeze = Arc::new(BroadcastFreeze::default());
+        let cap = freezable_capturer(
+            source,
+            freeze.clone(),
+            Some(Arc::new(move || m.load(Ordering::Relaxed))),
+        );
+        let mut out = CapturedFrame::default();
+        let mut next = || {
+            assert!(cap(Some(&mut out)));
+            out.bgra[0]
+        };
+
+        assert_eq!((next(), next()), (1, 2));
+        // The tray menu is never captured, and a freeze picked from it waits until it is gone.
+        menu.store(true, Ordering::Relaxed);
+        assert_eq!(next(), 2);
+        freeze.freeze();
+        assert_eq!(next(), 2);
+        assert!(freeze.is_pending());
+        menu.store(false, Ordering::Relaxed);
+        assert_eq!((next(), next(), next()), (5, 5, 5));
+        assert!(!freeze.is_pending());
+        // "Yeni donuk kare" takes the current picture, not one queued since the freeze.
+        freeze.freeze();
+        assert_eq!((next(), next()), (8, 8));
+        // While frozen the source is only kept up to date: ticks 6, 7 and 9 made no picture.
+        assert_eq!(unused.load(Ordering::Relaxed), 3);
+        freeze.resume();
+        assert_eq!((next(), next()), (10, 11));
+    }
+
+    #[test]
+    fn frozen_picture_survives_a_lost_source() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let a = alive.clone();
+        let source: FrameCapturer = Arc::new(move |out: Option<&mut CapturedFrame>| {
+            if let Some(out) = out {
+                *out = CapturedFrame { width: 1, height: 1, bgra: vec![7; 4], stamp: 0 };
+            }
+            a.load(Ordering::Relaxed)
+        });
+        let freeze = Arc::new(BroadcastFreeze::default());
+        let cap = freezable_capturer(source, freeze.clone(), None);
+        let mut out = CapturedFrame::default();
+        assert!(cap(Some(&mut out)));
+        freeze.freeze();
+        assert!(cap(Some(&mut out)));
+        alive.store(false, Ordering::Relaxed);
+        freeze.freeze();
+        assert!(cap(Some(&mut out)));
+        assert_eq!(out.bgra, vec![7; 4]);
+        assert!(freeze.is_pending());
+        freeze.resume();
+        assert!(!cap(Some(&mut out)));
+    }
+
+    #[test]
+    fn stamped_picture_is_copied_once() {
+        let mut f = CapturedFrame::default();
+        f.set(1, 1, 5, &[1; 4]);
+        f.set(1, 1, 5, &[2; 4]);
+        assert_eq!(f.bgra, [1; 4]);
+        f.set(1, 1, 6, &[3; 4]);
+        assert_eq!(f.bgra, [3; 4]);
+        // Without a stamp nothing is assumed.
+        f.set(1, 1, 0, &[4; 4]);
+        f.set(1, 1, 0, &[5; 4]);
+        assert_eq!(f.bgra, [5; 4]);
+        assert_ne!(next_frame_stamp(), next_frame_stamp());
+    }
+
+    #[test]
+    fn every_new_picture_is_encoded_and_a_still_one_stops() {
+        let (key, tag) = derive_stream_crypto("sess-1", &crate::rest::new_show_session_key_b64()).unwrap();
+        let shown = Arc::new(std::sync::Mutex::new((1u64, 1u8)));
+        let s = shown.clone();
+        let source: FrameCapturer = Arc::new(move |out: Option<&mut CapturedFrame>| {
+            let (stamp, v) = *s.lock().unwrap();
+            if let Some(out) = out {
+                out.set(64, 64, stamp, &[v; 64 * 64 * 4]);
+            }
+            true
+        });
+        // The "video" of a picture is the value of its first pixel.
+        let factory: VideoEncoderFactory = Arc::new(|_, _, _| {
+            Some(Box::new(|bgra: &[u8], kf: bool, out: &mut EncodedVideoFrame| {
+                *out = EncodedVideoFrame { is_keyframe: kf, annex_b: vec![bgra[0]] };
+                true
+            }))
+        });
+        let worker = TileWorker::new(&key, tag).unwrap();
+        let mut enc = BroadcastEncoderState::new(vec![worker], Some(factory), 30, (64, 64));
+        let (stop, refresh) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut tick = || {
+            enc.h264_frame.annex_b.clear();
+            enc.encode_next_frame(&source, &stop, &refresh);
+            enc.h264_frame.annex_b.first().copied()
+        };
+
+        assert_eq!(tick(), Some(1));
+        let sharpening = (0..29).filter(|_| tick().is_some()).count();
+        assert_eq!(sharpening, 15);
+        assert_eq!(tick(), None);
+        *shown.lock().unwrap() = (2, 9);
+        assert_eq!(tick(), Some(9));
+        // A source without stamps is still compared pixel by pixel.
+        *shown.lock().unwrap() = (0, 9);
+        for _ in 0..19 {
+            tick();
+        }
+        assert_eq!(tick(), None);
+        *shown.lock().unwrap() = (0, 4);
+        assert_eq!(tick(), Some(4));
+    }
+
+    #[test]
+    fn unchanged_picture_is_sharpened_and_then_sent_lossless() {
+        let fps = 30;
+        // Keyframe just sent, picture never changes again.
+        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step(true, t, t, fps)).collect();
+        assert!(steps[..15].iter().all(|s| *s == H264Step::Delta));
+        let lossless: Vec<_> =
+            (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
+        assert_eq!(lossless, [30, 60, 360]);
+        assert!(!steps.contains(&H264Step::Keyframe));
+        // Moving pictures keep the one-second recovery interval.
+        assert_eq!(next_h264_step(false, 0, fps - 1, fps), H264Step::Delta);
+        assert_eq!(next_h264_step(false, 0, fps, fps), H264Step::Keyframe);
+    }
+
+    #[test]
+    fn still_frame_reaches_the_student_pixel_for_pixel() {
+        let key_b64 = crate::rest::new_show_session_key_b64();
+        let (key, tag) = derive_stream_crypto("sess-1", &key_b64).unwrap();
+        let (w, h) = (150u16, 90u16);
+        // Left half flat, right half incompressible noise that needs 16x16 parts.
+        let mut state = 1u32;
+        let mut bgra = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                for _ in 0..4 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bgra.push(if x < 75 { 40 } else { (state >> 24) as u8 });
+                }
+            }
+        }
+        let frame = CapturedFrame { width: w, height: h, bgra, stamp: 0 };
+        let mut worker = TileWorker::new(&key, tag).unwrap();
+        let mut seq = 1;
+        worker.seal_still_frame(&frame, &mut seq, &AtomicBool::new(false));
+        assert_eq!(seq as usize, worker.pkt_ranges.len() + 1);
+
+        let mut opener = StreamOpener::new(&key, tag).unwrap();
+        let mut seen = vec![0u8; frame.bgra.len()];
+        let mut finished = false;
+        for r in &worker.pkt_ranges {
+            assert!(r.len() <= 12 + 8 + elab_stream::MAX_SINGLE_MTU_PAYLOAD + 16);
+            match opener.open_packet_event(&worker.pkt_buf[r.clone()], w, h).unwrap() {
+                StreamEvent::Tile(t) => {
+                    let row = usize::from(t.w) * 4;
+                    for (i, line) in t.bgra.chunks_exact(row).enumerate() {
+                        let at = ((usize::from(t.y) + i) * usize::from(w) + usize::from(t.x)) * 4;
+                        seen[at..at + row].copy_from_slice(line);
+                    }
+                }
+                StreamEvent::EndOfFrame { .. } => finished = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(finished);
+        assert!(seen == frame.bgra);
+    }
+
+    #[test]
     fn broadcast_tile_roundtrip_matches_client_receiver_crypto() {
         let key_b64 = crate::rest::new_show_session_key_b64();
         let (key, tag) = derive_stream_crypto("sess-1", &key_b64).unwrap();
@@ -610,23 +1154,17 @@ mod tests {
             width: 80,
             height: 70,
             bgra: vec![0x42; 80 * 70 * 4],
+            stamp: 0,
         };
         let mut tile = Vec::new();
         assert!(extract_tile_bgra(&frame, 64, 64, 16, 6, &mut tile));
-        let pkt = TilePacket::encode_bgra(64, 64, 16, 6, &tile).unwrap();
-        let sealed = try_seal_packet(&key, tag, 7, &pkt.to_bytes()).unwrap();
-
-        let mut replay = ReplayWindow::default();
-        let (seq, plain) = open_packet(&key, tag, &mut replay, &sealed).unwrap();
-        assert_eq!(seq, 7);
-        let (x, y, w, h, decoded) = TilePacket::decode_bounded(&plain, 80, 70).unwrap();
-        assert_eq!((x, y, w, h), (64, 64, 16, 6));
-        assert_eq!(decoded, tile);
-
         let mut sealer = StreamSealer::new(&key, tag).unwrap();
         let mut opener = StreamOpener::new(&key, tag).unwrap();
-        let fast_sealed = sealer.seal_tile(8, 64, 64, 16, 6, &tile).unwrap();
-        let dt = opener.open_tile(&fast_sealed, 80, 70).unwrap();
+        let mut sealed = Vec::new();
+        sealer.seal_tile_into(8, 64, 64, 16, 6, &tile, &mut sealed).unwrap();
+        let StreamEvent::Tile(dt) = opener.open_packet_event(&sealed, 80, 70).unwrap() else {
+            panic!("karo bekleniyordu");
+        };
         assert_eq!((dt.seq, dt.x, dt.y, dt.w, dt.h), (8, 64, 64, 16, 6));
         assert_eq!(dt.bgra, tile);
     }

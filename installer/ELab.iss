@@ -5,11 +5,11 @@
 #define MyAppName "ELab"
 #ifndef MyAppVersion
   ; Varsayılan; release.yml `ISCC /DMyAppVersion=<etiket sürümü>` ile ezer.
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #ifndef MyAppNumVersion
   ; Dosya sürüm bilgisi yalnız sayısal olabilir; beta etiketinde (0.3.0-beta.1) "0.3.0" geçirilir.
-  #define MyAppNumVersion "0.1.0"
+  #define MyAppNumVersion "0.2.0"
 #endif
 #define MyAppURL "https://github.com/Nuilas/ELab"
 
@@ -68,7 +68,10 @@ Name: "{autodesktop}\ELab"; Filename: "{app}\ELab.exe"; Components: teacher
 ; öncesinde tek seferde sıkılaştırılır. Sunucu klasörü için devralma önce SYSTEM + Administrators ile
 ; kesilir, öğretmen hesabı ayrı komutta eklenir.
 Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"; Components: teacher; Flags: runhidden waituntilterminated; StatusMsg: "Sunucu klasörü izinleri sıkılaştırılıyor..."
-Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /grant ""{username}:(OI)(CI)F"""; Components: teacher; Flags: runhidden waituntilterminated
+; Bilgisayar adı ile kullanıcı adı aynı olduğunda (ör. LAB5-OGRETMEN\LAB5-OGRETMEN) yalın
+; `{username}` icacls tarafından bilgisayar domain SID'si olarak çözümlenip kullanıcıyı dışarıda
+; bırakabilir; `domain\kullanıcı` biçimi bu çakışmayı önler.
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\ELab"" /grant ""{%USERDOMAIN|{computername}}\{username}:(OI)(CI)F"""; Components: teacher; Flags: runhidden waituntilterminated
 ; Güncelleyici servisini (yeniden) kaydet ve başlat; staging klasörü {app}\guncelleme
 ; Program Files altında kalır (standart kullanıcı yazamaz).
 Filename: "{app}\elab-updater.exe"; Parameters: "install"; Components: teacher; Flags: runhidden waituntilterminated; StatusMsg: "Güncelleme servisi kuruluyor..."
@@ -120,15 +123,15 @@ begin
   EnrollPage := CreateInputQueryPage(
     wpSelectComponents,
     'Öğrenci Bilgisayarı Laboratuvar Kaydı',
-    'Öğretmen bilgisayarındaki Kayıt Modu ekranından aldığınız bilgileri girin.',
-    'Bu adım öğrenci bilgisayarını laboratuvara SPAKE2 ile güvenli biçimde kaydeder ve ELabIstemci servisini başlatır. Sessiz kurulum için /TYPE=student /COMPONENTS=student /LAB=, /CODE= ve isteğe bağlı /SERVER= parametrelerini kullanabilirsiniz.'
+    'Öğretmen bilgisayarındaki Kayıt Modu ekranından aldığınız 6 haneli kodu girin.',
+    'Laboratuvar adı ve IP boş bırakılırsa ağda Kayıt Modu açık olan öğretmen bilgisayarı otomatik bulunur. Sessiz kurulum: /TYPE=student /COMPONENTS=student /CODE=... (isteğe bağlı /LAB= /SERVER=).'
   );
-  EnrollPage.Add('Laboratuvar adı (ör. BT Lab 1):', False);
   EnrollPage.Add('6 haneli kayıt kodu:', False);
-  EnrollPage.Add('Öğretmen PC IP adresi (isteğe bağlı — boş bırakılırsa UDP keşif kullanılır):', False);
+  EnrollPage.Add('Laboratuvar adı (isteğe bağlı — boş bırakılırsa otomatik bulunur):', False);
+  EnrollPage.Add('Öğretmen PC IP adresi (isteğe bağlı — boş bırakılırsa otomatik bulunur):', False);
 
-  EnrollPage.Values[0] := ExpandConstant('{param:LAB|BT Lab 1}');
-  EnrollPage.Values[1] := ExpandConstant('{param:CODE|}');
+  EnrollPage.Values[0] := ExpandConstant('{param:CODE|}');
+  EnrollPage.Values[1] := ExpandConstant('{param:LAB|}');
   EnrollPage.Values[2] := ExpandConstant('{param:SERVER|}');
 end;
 
@@ -144,7 +147,7 @@ begin
   if PageID = EnrollPage.ID then begin
     if not WizardIsComponentSelected('student') then
       Result := True
-    else if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[1]) = '') then
+    else if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[0]) = '') then
       Result := True;
   end;
 end;
@@ -166,10 +169,10 @@ var
 begin
   Result := True;
   if (CurPageID = EnrollPage.ID) and WizardIsComponentSelected('student') then begin
-    if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[1]) = '') then
+    if IsStudentAlreadyEnrolled() and (Trim(EnrollPage.Values[0]) = '') then
       Exit;
-    if (Trim(EnrollPage.Values[0]) = '') or (Trim(EnrollPage.Values[1]) = '') then begin
-      SuppressibleMsgBox('Öğrenci kurulumu için laboratuvar adı ve 6 haneli kayıt kodu gereklidir.', mbError, MB_OK, IDOK);
+    if Trim(EnrollPage.Values[0]) = '' then begin
+      SuppressibleMsgBox('Öğrenci kurulumu için 6 haneli kayıt kodu gereklidir.', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -188,25 +191,27 @@ end;
 
 function HasStudentEnrollParams(): Boolean;
 begin
-  Result := (Trim(EnrollPage.Values[0]) <> '') and (Trim(EnrollPage.Values[1]) <> '');
+  Result := Trim(EnrollPage.Values[0]) <> '';
 end;
 
 function GetStudentInstallArgs(Param: String): String;
 var
-  Lab, Code, Server: String;
+  Code, Lab, Server: String;
 begin
-  Lab := Trim(EnrollPage.Values[0]);
-  Code := Trim(EnrollPage.Values[1]);
+  Code := Trim(EnrollPage.Values[0]);
+  Lab := Trim(EnrollPage.Values[1]);
   Server := Trim(EnrollPage.Values[2]);
-  StringChangeEx(Lab, '"', '', True);
-  while (Length(Lab) > 0) and (Lab[Length(Lab)] = '\') do
-    Delete(Lab, Length(Lab), 1);
   StringChangeEx(Code, '"', '', True);
   StringChangeEx(Code, '\', '', True);
   StringChangeEx(Code, ' ', '', True);
+  StringChangeEx(Lab, '"', '', True);
+  while (Length(Lab) > 0) and (Lab[Length(Lab)] = '\') do
+    Delete(Lab, Length(Lab), 1);
   StringChangeEx(Server, '"', '', True);
   StringChangeEx(Server, '\', '', True);
-  Result := 'install --lab "' + Lab + '" --code "' + Code + '"';
+  Result := 'install --code "' + Code + '"';
+  if Lab <> '' then
+    Result := Result + ' --lab "' + Lab + '"';
   if Server <> '' then
     Result := Result + ' --server "' + Server + '"';
 end;
@@ -293,7 +298,7 @@ begin
       end else if (not Ok) or (ResultCode <> 0) then begin
         SuppressibleMsgBox(
           'UWF ve O: öğrenci bölümü kurulumu tamamlanamadı (çıkış kodu: ' + IntToStr(ResultCode) +
-          '). Kurulum sonrası öğretmen konsolundan Dondurma & O: ekranından tekrar deneyebilirsiniz.',
+          '). Kurulum sonrası öğretmen konsolundan Ayarlar > Dondurma ekranından tekrar deneyebilirsiniz.',
           mbInformation,
           MB_OK,
           IDOK

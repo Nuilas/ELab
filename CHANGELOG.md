@@ -1,0 +1,82 @@
+# Sürüm notları
+
+ELab güncellenip yeniden açıldığında öğretmene bu notlar gösterilir; GitHub Release metni de buradan çıkar.
+Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
+
+## [Yayınlanmadı]
+
+## [0.2.0] - 2026-12-23
+
+### Eklendi
+
+- Ana ekran baştan tasarlandı: komutlar üstte, sınıf ortada, seçilen bilgisayarın bilgileri sağda.
+- Bilgisayar seçilmediğinde komutlar tüm sınıfa gider; kime gideceği sol üstte her zaman yazar.
+- Kartlar fare tekerleğiyle ya da eksi ve artı düğmeleriyle büyütülüp küçültülüyor; Shift ile tekerlek sayfayı kaydırıyor.
+- Ana ekrandaki öğrenci ekranları 3 saniyede bir yenileniyor ve daha net görünüyor.
+- Sınıf, masaların gerçek yerine göre dizilebiliyor; bilgisayarlar sürüklenerek yerleştiriliyor.
+- Web sayfası ya da program tüm sınıfta tek tıkla açılıyor; sık kullanılanlar listeye kaydediliyor.
+- Öğrencilerin açık programları tek komutla kapatılabiliyor.
+- Öğrenci ekranlarında görünen geri sayım başlatılabiliyor.
+- Öğrenci bilgisayarlarının sesi topluca kapatılıp açılabiliyor.
+- Kilit ekranına özel yazı eklenebiliyor; sık kullanılan yazılar ve mesajlar kaydediliyor.
+- Kilit ekranı ve öğretmen mesajı yenilendi: büyük yazı, okunaklı kart ve bağlantı için ayrı düğme.
+- Bilgisayarlara ad verilebiliyor, seçilenler grup olarak kaydedilip yeniden seçilebiliyor.
+- Rastgele öğrenci seçiliyor ve ekranı istenirse sınıfa gösteriliyor.
+- Öğrenci ekranının görüntüsü Belgeler'deki ELab Ekran Görüntüleri klasörüne kaydedilebiliyor.
+- Sınıfı normale döndür komutu yayını, süreyi, kilidi, internet engelini ve sessizi birlikte kaldırıyor.
+- Ctrl+K ile komut, bilgisayar ve kayıtlı öğe aranıyor; F1 bütün kısayolları gösteriyor.
+- Yayın düğmesi üç seçenek sunuyor: Yayınla, Uygulamayı göster ve Ekranı göster.
+- Yayın dondurulabiliyor: tepsi menüsünden ya da Ctrl+Shift+F8 ile.
+- Ayarlar'a yayın seçenekleri geldi: 30 veya 60 kare ve gönderim yöntemi.
+- Yayın, destekleyen bilgisayarlarda ekran kartıyla kodlanıp çözülüyor.
+- Öğrenci bilgisayarları yalnız kendi öğretmeninin imzaladığı yayını gösteriyor.
+- Dosyalar penceresi: sınıfa dosya gönderme, sınıftan toplama ve tek bilgisayarın klasörlerinde gezinme.
+- Sınıfa gönderirken klasörler pencerede geziliyor; farklı klasörlerden seçilenler tek listede birikiyor.
+- Dosya gönderirken hız, kalan süre ve her bilgisayarın sonucu görünüyor.
+- Toplanan dosyaların kaydedileceği klasör, Windows'un klasör penceresinden seçiliyor.
+- ELab ilk açıldığında laboratuvarın adı soruluyor; ad sonradan Ayarlar'dan değiştirilebiliyor.
+- Öğrenci kurulumu, ağdaki açık laboratuvarı kendiliğinden buluyor.
+- Kullanılmayan bilgisayarın kaydı ana ekrandan silinebiliyor.
+- Dondurma kurulumunda D: gibi ek disklerin dondurulup dondurulmayacağı arayüzden soruluyor.
+- Yapay zekâ aracının kısıtlama kaldıran işlemleri öğretmen onayı istiyor.
+- Güncellemeden sonra yeni sürümün notları bir kez gösteriliyor; Ayarlar → Güncelleme ve yedek'ten yeniden açılabiliyor.
+- Öğrenci güncelleme kartı, her bilgisayarın hangi aşamada olduğunu ve gerçek ilerlemeyi gösteriyor.
+- Sürüm kartı sadeleşti; Güncelle düğmesi güncellemenin durumuna göre değişiyor.
+- elabctl komutları sonucu bilgisayar bilgisayar yazıyor; wake --wait bilgisayarlar açılana kadar bekliyor.
+
+### Düzeltildi
+
+- Yayında ve uzaktan izlemede ELab'ın işlemci ve bellek kullanımı azaltıldı.
+- Hareketsiz görüntüdeki yazılar öğrenci ekranında net görünüyor; uzaktan izleme penceresindeki yazılar okunuyor.
+- Yanıt vermeyen bir bilgisayar, diğerlerine giden kilit, mesaj ve güç komutlarını bekletmiyor.
+- Ekran kilitliyken yazılanlar arkadaki programa gitmiyor.
+- Kilit ve mesajın öğrenci ekranında gerçekten göründüğü doğrulanıyor.
+- Öğrenciye gönderilen mesaj, seçilen süre dolunca gerçekten kendiliğinden kapanıyor.
+- Acil durum paneli tam ekran yayın sırasında da açılıyor.
+- Yeni yayına alınmayan bilgisayarda eski yayın ekranda kalmıyor.
+- Kaydı iptal edilen öğrencinin ekranı yayınlanıyorsa yayın duruyor.
+- Bilgisayar yeniden başlayınca kartta eski ekran görüntüsü kalmıyor.
+- Bilgisayarlar her zaman ad sırasıyla diziliyor; PC-2 artık PC-10'dan önce geliyor.
+- "Toplayınca kilitle" seçeneğinden sonra bilgisayarlar kartta kilitli görünüyor.
+- Dosya toplamaya bilgisayar ve boyut sınırı kondu.
+- Uzun dosya ve site listeleri eksiksiz gidiyor, hatalar ekranda gösteriliyor.
+- Engelli site listesindeki değişiklik açık bilgisayarlara hemen uygulanıyor.
+- Ayarlar'daki site engeli anahtarı gerçek durumu gösteriyor; engeli eksik bilgisayarlar adıyla yazılıyor.
+- Dondurma, çözme ve ödev klasörünü temizleme artık önce onay istiyor.
+- Yapay zekâ aracının onay isteği, ne yapılacağını Türkçe yazıyor.
+- Güncelleme indirilirken yüzde ilerliyor; Güncelle düğmesi kurulum durumunu anında gösteriyor.
+- Başarısız güncellemeden sonra öğrenci ekranı güncelleme ekranında takılı kalmıyor.
+- Uzaktan açma, birden çok ağ bağdaştırıcısı olan öğretmen bilgisayarında da çalışıyor.
+- Uyandırılamayan bilgisayarlar adıyla bildiriliyor.
+- Kaldırma kodu, süresi dolana kadar ekranda kalıyor.
+- Sunucu başlatılamazsa nedeni ekranda gösteriliyor.
+- Denetim kaydı, komut gönderildiğinde kaç bilgisayarın kapalı olduğunu da yazıyor.
+- Yazılar büyütüldü, koyu temada düğmeler belirginleşti.
+- Ayarlar her zaman Genel sekmesiyle açılıyor; teknik terimler sade Türkçeyle değiştirildi.
+- Ayarlar penceresi küçük ekranda taşmıyor.
+
+### Çıkarıldı
+
+- Eski Dosya Gönder ve Topla ekranı; yerini Dosyalar penceresi aldı.
+- Dosya toplarken dosya türü seçimi.
+- elabctl show start komutunun etkisiz --low-bandwidth seçeneği.

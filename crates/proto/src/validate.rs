@@ -14,7 +14,18 @@ const RESERVED_WIN_NAMES: &[&str] = &[
 ];
 
 const BLOCKED_COLLECT_EXTS: &[&str] = &[
-    "exe", "msi", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "hta", "dll",
+    // Programs and installers
+    "exe", "com", "scr", "pif", "cpl", "dll", "msi", "msp", "mst", "msix", "msixbundle", "appx",
+    "appxbundle", "appinstaller", "application", "appref-ms", "gadget", "jar", "xll",
+    // Scripts
+    "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "js", "jse", "ws", "wsf", "wsh",
+    "wsc", "sct", "hta", "msc", "reg", "inf", "chm", "diagcab", "settingcontent-ms",
+    // Shortcuts and shell files: merely showing the folder can contact a server chosen by the
+    // student and leak the teacher's sign-in hash
+    "lnk", "url", "website", "scf", "library-ms", "searchconnector-ms", "search-ms", "theme",
+    "themepack", "deskthemepack", "rdp",
+    // Disk images: files inside carry no Mark-of-the-Web on older Windows
+    "iso", "img", "vhd", "vhdx",
 ];
 
 pub const HOSTS_BEGIN_MARKER: &str = "# ELab başla";
@@ -28,6 +39,8 @@ pub enum ValidationError {
     TooLong,
     #[error("invalid domain name: {0}")]
     InvalidDomain(String),
+    #[error("invalid web address: {0}")]
+    InvalidUrl(String),
     #[error("site list exceeds maximum {0} entries")]
     SiteListTooLarge(usize),
     #[error("forbidden or unsafe path: {0}")]
@@ -152,6 +165,14 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, ValidationError>
         parts.push(seg.to_owned());
     }
     Ok(parts)
+}
+
+/// A single file or folder name (no separators), as used by rename, new folder and listings.
+pub fn validate_file_name(name: &str) -> Result<(), ValidationError> {
+    match validate_relative_path(name)?.len() {
+        1 => Ok(()),
+        _ => Err(ValidationError::UnsafePath(name.to_owned())),
+    }
 }
 
 /// Rejects writes targeting protected Windows system directories or ELab's client folder
@@ -297,6 +318,11 @@ pub fn validate_collect_source(raw: &str) -> Result<(), ValidationError> {
 pub fn is_blocked_collect_extension(filename: &str) -> bool {
     // Same name Win32 would open: `a.exe.` / `a.exe ` are `a.exe`.
     let filename = filename.trim_end_matches(['.', ' ']);
+    let base = filename.rsplit(['\\', '/']).next().unwrap_or(filename);
+    // Explorer reads icon paths (also network paths) from it when the folder is shown.
+    if base.eq_ignore_ascii_case("desktop.ini") {
+        return true;
+    }
     filename
         .rsplit('.')
         .next()
@@ -333,6 +359,69 @@ pub fn escape_csv_cell(raw: &str) -> String {
     } else {
         neutralized
     }
+}
+
+/// Checks a web page address for the lesson tools and completes it: `meb.gov.tr` becomes
+/// `https://meb.gov.tr`. Only `http(s)`, only with a plain host name or IPv4 address, never with a
+/// user name in front of the host.
+pub fn validate_lesson_url(raw: &str) -> Result<String, ValidationError> {
+    const MAX_URL_CHARS: usize = 2000;
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(ValidationError::Empty);
+    }
+    if s.len() > MAX_URL_CHARS {
+        return Err(ValidationError::TooLong);
+    }
+    let invalid = || ValidationError::InvalidUrl(s.chars().take(80).collect());
+    if s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\' | '`' | '|')) {
+        return Err(invalid());
+    }
+    let (scheme, rest, typed) = match s.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => ("http", rest, true),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => ("https", rest, true),
+        Some((before, _)) if !before.contains(['/', '?', '#']) => return Err(invalid()),
+        _ => ("https", s, false),
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, port) = match rest[..host_end].split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (&rest[..host_end], None),
+    };
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    // `http://sunucu/`: a machine of the school. Without the scheme it is just a word.
+    let machine_name = typed
+        && (1..=63).contains(&host.len())
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let host_ok = machine_name || validate_domain(host).is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok();
+    if !port_ok || !host_ok {
+        return Err(invalid());
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+/// Checks a program for the lesson tools: a name that Windows looks up (`notepad`, `winword.exe`)
+/// or the full path of an `.exe` on a drive. No arguments, network paths, scripts or documents.
+pub fn validate_program(raw: &str) -> Result<String, ValidationError> {
+    let s = raw.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        return Err(ValidationError::Empty);
+    }
+    if s.chars().count() > 260 {
+        return Err(ValidationError::TooLong);
+    }
+    let invalid = || ValidationError::UnsafePath(s.chars().take(80).collect());
+    if s.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?' | '%' | '/')) {
+        return Err(invalid());
+    }
+    let is_exe = s.to_ascii_lowercase().ends_with(".exe");
+    let ok = if s.contains(['\\', ':']) {
+        let drive = matches!(s.as_bytes(), [l, b':', b'\\', ..] if l.is_ascii_alphabetic());
+        drive && is_exe && !s[3..].contains(':') && s[3..].split('\\').all(|part| !part.is_empty() && part != "." && part != "..")
+    } else {
+        is_exe || !s.contains('.')
+    };
+    if ok { Ok(s.to_owned()) } else { Err(invalid()) }
 }
 
 /// Only `http://` and `https://` links are allowed to be clickable in student messages (plan.md §5.5a).
@@ -392,10 +481,17 @@ mod tests {
         assert!(validate_relative_path("NUL .txt").is_err());
         assert!(validate_relative_path("odev/cevap.docx.").is_err());
         assert!(validate_relative_path("klasor /a.txt").is_err());
+        assert!(validate_file_name("Ödev 1").is_ok());
+        assert!(validate_file_name(r"a\b").is_err());
+        assert!(validate_file_name("..").is_err());
         assert!(is_blocked_collect_extension("payload.exe."));
         assert!(is_blocked_collect_extension("payload.EXE "));
         assert!(is_blocked_collect_extension("a.ps1 . "));
+        for name in ["odev.URL", "a.scf", "Belgeler.library-ms", r"x\a.pif", r"sub\Desktop.ini", "b.wsf"] {
+            assert!(is_blocked_collect_extension(name), "{name}");
+        }
         assert!(!is_blocked_collect_extension("rapor.docx"));
+        assert!(!is_blocked_collect_extension("odev.py"));
         assert!(!is_blocked_collect_extension("exe"));
     }
 
@@ -466,5 +562,39 @@ mod tests {
         assert!(!is_safe_message_url("file:///C:/Windows/cmd.exe"));
         assert!(!is_safe_message_url("javascript:alert(1)"));
         assert!(!is_safe_message_url("ms-settings:windowsupdate"));
+    }
+
+    #[test]
+    fn lesson_urls_are_completed_and_only_web_pages_pass() {
+        for (raw, full) in [
+            ("meb.gov.tr", "https://meb.gov.tr"),
+            (" https://eba.gov.tr/ders?x=1#a ", "https://eba.gov.tr/ders?x=1#a"),
+            ("HTTP://10.0.0.5:8080/", "http://10.0.0.5:8080/"),
+            ("http://sunucu/ders", "http://sunucu/ders"),
+            ("ösym.gov.tr/a", "https://ösym.gov.tr/a"),
+            ("site.com/git?u=http://b.com", "https://site.com/git?u=http://b.com"),
+        ] {
+            assert_eq!(validate_lesson_url(raw).as_deref(), Ok(full), "{raw}");
+        }
+        for bad in [
+            "", "word", "javascript:alert(1)", "file:///C:/a.exe", "ftp://a.com", "ms-settings:x",
+            "https://", "https://ad@kotu.com", "https://a.com:0", "https://a.com:99999", "https://a b.com",
+            r"\\sunucu\paylasim", "https://a.com/\"x", "https://-x-.com",
+        ] {
+            assert!(validate_lesson_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lesson_programs_are_names_or_local_exe_paths() {
+        for ok in ["notepad", "winword.exe", "Scratch 3", "notepad++", r"C:\Program Files\Scratch 3\Scratch 3.exe"] {
+            assert_eq!(validate_program(ok).as_deref(), Ok(ok), "{ok}");
+        }
+        for bad in [
+            "", "a.bat", "ders.docx", "cmd /c del", r"\\sunucu\a.exe", r"C:\a\..\b.exe", r"C:a.exe", r"C:\a.ps1",
+            r"C:\a.txt:b.exe", "%TEMP%", "x\" -y",
+        ] {
+            assert!(validate_program(bad).is_err(), "{bad}");
+        }
     }
 }

@@ -19,6 +19,12 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    /// Why the server refused: its `error` text, else the bare status.
+    pub fn error_text(&self) -> String {
+        let text = self.json().ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+        text.unwrap_or_else(|| format!("HTTP {}", self.status))
+    }
+
     pub fn json(&self) -> Result<Value, String> {
         if self.body.is_empty() {
             return Ok(Value::Null);
@@ -72,7 +78,6 @@ pub fn read_programdata_token(token_file: &str) -> Option<String> {
     if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
 }
 
-/// Executes a synchronous HTTP/1.1 request against the local ELab REST API.
 /// Maximum local REST API response read into memory (OWASP A04).
 const MAX_HTTP_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -96,6 +101,7 @@ fn validate_http_request_target(method: &str, path: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Executes a synchronous HTTP/1.1 request against the local ELab REST API.
 pub fn request_json(
     api_url: &str,
     method: &str,
@@ -112,7 +118,9 @@ pub fn request_json(
     let connect_host = if host == "[::1]" { "::1" } else { host.as_str() };
     let mut stream = TcpStream::connect((connect_host, port))
         .map_err(|e| format!("ELab sunucusuna bağlanılamadı ({host}:{port}): {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    // Sending files or asking GitHub answers only when it is done.
+    let answer_wait = Duration::from_secs(if method == "GET" { 10 } else { 600 });
+    let _ = stream.set_read_timeout(Some(answer_wait));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let payload = match body {

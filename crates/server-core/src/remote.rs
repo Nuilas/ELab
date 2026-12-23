@@ -45,16 +45,22 @@ pub struct RemoteSession {
     /// Staging BGRA buffer where multi-chunk frames accumulate until `header.frame_end == true`.
     staging_fb: Vec<u8>,
     /// Visible front BGRA framebuffer (`screen_w * screen_h * 4`), atomically updated on
-    /// `frame_end == true` so the viewer window never paints half-new / half-old frames.
-    fb: Vec<u8>,
-    /// Optional per-session H.264 decoder (`(expected_w, expected_h, decoder)`) + reusable scratch buffer.
+    /// `frame_end == true` so the viewer window never paints half-new / half-old frames. Shared
+    /// with that window: a 1080p picture is 8 MB, too much to copy for every frame.
+    fb: Arc<Vec<u8>>,
+    /// Earlier pictures the viewer window may still be showing.
+    retired: Vec<Arc<Vec<u8>>>,
+    /// Buffer for the next picture.
+    spare: Vec<u8>,
+    /// Optional per-session H.264 decoder (`(expected_w, expected_h, decoder)`).
     h264_dec: Option<(u16, u16, BoxedVideoDecoder)>,
-    h264_scratch: Vec<u8>,
     pub cursor: Option<RemoteCursor>,
     last_seq: u64,
     in_progress_frame: bool,
     frame_corrupted: bool,
-    /// Bumped on every applied frame; the UI copies the framebuffer only when it changed.
+    /// Tiles were drawn into `staging_fb` since the last picture (not so for a mere mouse move).
+    tiles_pending: bool,
+    /// Number of the picture in `fb`, unique across all sessions; 0 = none yet.
     pub frame_gen: u64,
     input_window_start_ms: i64,
     input_count: u32,
@@ -63,6 +69,20 @@ pub struct RemoteSession {
 impl RemoteSession {
     pub fn framebuffer(&self) -> &[u8] {
         &self.fb
+    }
+
+    /// Shows `picture` and returns a buffer for the next one, taken from an earlier picture the
+    /// viewer window has let go of: a running video allocates nothing.
+    fn publish(&mut self, picture: Vec<u8>) -> Vec<u8> {
+        const MAX_RETIRED: usize = 2;
+        self.frame_gen = crate::broadcast::next_frame_stamp();
+        self.retired.push(std::mem::replace(&mut self.fb, Arc::new(picture)));
+        let free = self.retired.iter_mut().position(|p| Arc::get_mut(p).is_some());
+        let spare = free.and_then(|i| Arc::try_unwrap(self.retired.remove(i)).ok()).unwrap_or_default();
+        if self.retired.len() > MAX_RETIRED {
+            self.retired.remove(0);
+        }
+        spare
     }
 }
 
@@ -169,13 +189,15 @@ impl RemoteSessions {
                 screen_w: 0,
                 screen_h: 0,
                 staging_fb: Vec::new(),
-                fb: Vec::new(),
+                fb: Arc::default(),
+                retired: Vec::new(),
+                spare: Vec::new(),
                 h264_dec: None,
-                h264_scratch: Vec::new(),
                 cursor: None,
                 last_seq: 0,
                 in_progress_frame: false,
                 frame_corrupted: false,
+                tiles_pending: false,
                 frame_gen: 0,
                 input_window_start_ms: 0,
                 input_count: 0,
@@ -201,7 +223,7 @@ impl RemoteSessions {
         }
     }
 
-    /// For the viewer window: session state plus a framebuffer copy only when it changed since
+    /// For the viewer window: session state plus the picture, only when it changed since
     /// `known_gen` (`bgra = None` otherwise). `None` = no session for this PC.
     pub fn view_if_changed(&self, host_id: &str, known_gen: u64, now_unix: i64) -> Option<RemoteView> {
         let s = self.by_host.get(host_id)?;
@@ -210,7 +232,7 @@ impl RemoteSessions {
             frame_gen: s.frame_gen,
             width: s.screen_w,
             height: s.screen_h,
-            bgra: changed.then(|| Arc::new(s.fb.clone())),
+            bgra: changed.then(|| Arc::clone(&s.fb)),
             cursor: s.cursor,
             control: s.control,
             stalled: now_unix.saturating_sub(s.last_frame_unix) >= REMOTE_STALL_SECS,
@@ -283,12 +305,13 @@ impl RemoteSessions {
             // Resolution change or H.264 -> tile transition: initialize staging buffer cleanly.
             s.staging_fb = vec![0; w * h * 4];
             if s.fb.len() != w * h * 4 {
-                s.fb = vec![0; w * h * 4];
+                s.fb = Arc::new(vec![0; w * h * 4]);
             }
             s.screen_w = header.screen_w;
             s.screen_h = header.screen_h;
             s.in_progress_frame = false;
             s.frame_corrupted = false;
+            s.tiles_pending = false;
         }
         if s.in_progress_frame && header.seq != s.last_seq.saturating_add(1) {
             // A middle chunk of this frame was lost; do not commit a torn half-frame.
@@ -302,24 +325,26 @@ impl RemoteSessions {
                     s.staging_fb[dst..dst + row].copy_from_slice(&raw[r * row..(r + 1) * row]);
                 }
             }
+            s.tiles_pending |= !decoded.is_empty();
         }
         s.cursor = header.cursor;
         s.last_seq = header.seq;
         s.last_frame_unix = now_unix;
         if header.frame_end {
-            if !s.frame_corrupted {
-                if s.fb.len() != s.staging_fb.len() {
-                    s.fb = s.staging_fb.clone();
-                } else {
-                    s.fb.copy_from_slice(&s.staging_fb);
-                }
-                s.frame_gen = s.frame_gen.wrapping_add(1);
-            } else if s.staging_fb.len() == s.fb.len() {
+            if s.frame_corrupted {
                 // Roll back partial staging writes from the dropped frame.
-                s.staging_fb.copy_from_slice(&s.fb);
+                if s.staging_fb.len() == s.fb.len() {
+                    s.staging_fb.copy_from_slice(&s.fb);
+                }
+            } else if s.tiles_pending {
+                let mut next = std::mem::take(&mut s.spare);
+                next.clear();
+                next.extend_from_slice(&s.staging_fb);
+                s.spare = s.publish(next);
             }
             s.in_progress_frame = false;
             s.frame_corrupted = false;
+            s.tiles_pending = false;
         } else {
             s.in_progress_frame = true;
         }
@@ -347,7 +372,7 @@ impl RemoteSessions {
         Ok(Some(H264Job {
             decoder: s.h264_dec.take(),
             factory,
-            scratch: std::mem::take(&mut s.h264_scratch),
+            scratch: std::mem::take(&mut s.spare),
         }))
     }
 
@@ -366,27 +391,26 @@ impl RemoteSessions {
         let Some(s) = self.by_host.get_mut(host_id) else {
             return false;
         };
-        let H264Decoded { decoder, mut scratch, dims } = done;
+        let H264Decoded { decoder, scratch, dims } = done;
         s.h264_dec = decoder;
         s.cursor = header.cursor;
         s.last_seq = header.seq;
         s.in_progress_frame = false;
         s.frame_corrupted = false;
-        let applied = if let Some((w, h)) = dims {
-            std::mem::swap(&mut s.fb, &mut scratch);
-            s.screen_w = w;
-            s.screen_h = h;
-            s.last_frame_unix = now_unix;
-            s.frame_gen = s.frame_gen.wrapping_add(1);
-            true
-        } else {
-            false
+        s.tiles_pending = false;
+        let Some((w, h)) = dims else {
+            s.spare = scratch;
+            return false;
         };
-        s.h264_scratch = scratch;
-        applied
+        s.spare = s.publish(scratch);
+        s.screen_w = w;
+        s.screen_h = h;
+        s.last_frame_unix = now_unix;
+        true
     }
 
-    /// `accepts` + [`decode_frame_tiles`] + `apply_decoded` in one call (tests, small frames).
+    /// `accepts` + [`decode_frame_tiles`] + `apply_decoded` in one call.
+    #[cfg(test)]
     pub fn apply_frame(
         &mut self,
         host_id: &str,
@@ -512,11 +536,45 @@ mod tests {
         assert_eq!(s.framebuffer().len(), 100 * 70 * 4);
         assert_eq!(s.framebuffer()[0], 1);
         assert_eq!(s.framebuffer()[(69 * 100 + 99) * 4], 9);
+        let shown = s.frame_gen;
+        assert_ne!(shown, 0);
         // Same seq again and a foreign session are dropped, not errors.
         assert_eq!(r.apply_frame("PC-01", &h, &p, 2), Ok(false));
         let (h2, p2) = frame("baska-oturum", 5, &[(0, 0, 64, 64, 2)]);
         assert_eq!(r.apply_frame("PC-01", &h2, &p2, 2), Ok(false));
-        assert_eq!(r.get("PC-01").unwrap().frame_gen, 1);
+        assert_eq!(r.get("PC-01").unwrap().frame_gen, shown);
+    }
+
+    #[test]
+    fn mouse_moves_carry_no_picture_and_pictures_are_shared_not_copied() {
+        let mut r = RemoteSessions::default();
+        let id = sid(&r.start("PC-01", "ogretmen", false, 30, 0).unwrap());
+        let mut shown = Vec::new();
+        for seq in 1..=5u8 {
+            let (h, p) = frame(&id, u64::from(seq), &[(0, 0, 64, 64, seq)]);
+            r.apply_frame("PC-01", &h, &p, 1).unwrap();
+            // The window still shows the previous picture while the next one arrives.
+            shown.push(r.view_if_changed("PC-01", 0, 1).unwrap().bgra.unwrap());
+            assert!(shown.iter().zip(1..).all(|(b, fill)| b[0] == fill), "a shown picture changed");
+        }
+        assert!(Arc::ptr_eq(&shown[4], &r.view_if_changed("PC-01", 0, 1).unwrap().bgra.unwrap()));
+
+        let gen_before = r.get("PC-01").unwrap().frame_gen;
+        let (mut h, p) = frame(&id, 6, &[]);
+        h.cursor = Some(RemoteCursor { x: 5, y: 6 });
+        assert_eq!(r.apply_frame("PC-01", &h, &p, 2), Ok(true));
+        let v = r.view_if_changed("PC-01", gen_before, 2).unwrap();
+        assert!(v.bgra.is_none());
+        assert_eq!(v.cursor, h.cursor);
+
+        // Tiles of a later chunk still count when the last chunk of the frame has none.
+        let (mut h, p) = frame(&id, 7, &[(0, 0, 64, 64, 77)]);
+        h.frame_end = false;
+        r.apply_frame("PC-01", &h, &p, 3).unwrap();
+        assert!(r.view_if_changed("PC-01", gen_before, 3).unwrap().bgra.is_none());
+        let (h, p) = frame(&id, 8, &[]);
+        r.apply_frame("PC-01", &h, &p, 3).unwrap();
+        assert_eq!(r.view_if_changed("PC-01", gen_before, 3).unwrap().bgra.unwrap()[0], 77);
     }
 
     #[test]

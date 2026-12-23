@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # cargo-deny policy: GPL-3.0-compatible licenses + pinned Rune git source only.
 
+# ELab ships for Windows x64 only; crates for other platforms are not part of any build.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
 [advisories]
 version = 2
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: only the AVX-512 backend, which needs a nightly compiler; CI and releases build on stable" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability); replacing it is a separate change" },
+]
 
 [licenses]
 version = 2
@@ -20,10 +28,17 @@ allow = [
     "CC0-1.0",
     "GPL-3.0-or-later",
 ]
+exceptions = [
+    { crate = "jpeg-encoder", allow = ["IJG"] },
+    # Embedded fonts.
+    { crate = "rune-text", allow = ["OFL-1.1"] },
+]
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+# "deny" cannot be used: workspace path dependencies and Rune's own crates carry no version. Git
+# sources are limited to the pinned Rune revision by [sources] and the CI pin check.
+wildcards = "warn"
 
 [sources]
 unknown-registry = "deny"

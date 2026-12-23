@@ -14,9 +14,10 @@ elab-proto = { path = "../proto" }
 elab-pki = { path = "../pki" }
 elab-update = { path = "../update" }
 elab-server-core = { path = "../server-core" }
-rune.workspace = true
+elab-stream = { path = "../stream" }
+# native-file-dialog: the Windows folder picker of the file window.
+rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit-core.workspace = true
-procwatch.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

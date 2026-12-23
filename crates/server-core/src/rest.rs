@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -16,7 +17,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use elab_pki::constant_time_eq;
 use elab_proto::messages::{
-    ClientAction, CollectNaming, FxGetHeader, PowerKind,
+    ClientAction, CollectNaming, FxGetHeader, OverwritePolicy, PowerKind,
 };
 use elab_proto::validate::ensure_not_system_folder;
 use elab_proto::{Frame, FrameKind};
@@ -25,10 +26,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
-use crate::files::ActiveCollectJob;
-use crate::hub::{LayoutPosition, ServerHub, TargetSelector};
+use crate::files::{ActiveCollectJob, CollectSlot, TransferPhase};
+use crate::hub::{HubError, LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
-use crate::transport::{LiveSessions, send_wol_packet};
+use crate::transport::{LiveSessions, wake_all};
 
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 
@@ -63,8 +64,12 @@ const KNOWN_ACTIONS: &[&str] = &[
 ];
 
 /// MCP actions that always wait for teacher approval, regardless of target count (plan.md §8, §9.2).
-const MCP_APPROVAL_ACTIONS: &[&str] =
-    &["shutdown", "reboot", "freeze_on", "freeze_off", "show_start"];
+/// Everything that lifts a restriction is here: the agent reads names chosen by students
+/// (`list_hosts`), which may try to talk it into unlocking a PC.
+const MCP_APPROVAL_ACTIONS: &[&str] = &[
+    "shutdown", "reboot", "freeze_on", "freeze_off", "show_start", "unlock", "internet_on",
+    "usb_unblock", "sites_off",
+];
 
 #[derive(Clone)]
 pub struct SharedHub {
@@ -74,7 +79,8 @@ pub struct SharedHub {
 }
 
 impl SharedHub {
-    /// Pure in-memory state for unit tests (zero disk writes, zero OS sockets).
+    /// Pure in-memory state (zero disk writes, zero OS sockets).
+    #[cfg(test)]
     pub fn in_memory(hub: Arc<Mutex<ServerHub>>) -> Self {
         Self {
             hub,
@@ -91,7 +97,7 @@ impl SharedHub {
         Self { hub, sessions, store: Some(store) }
     }
 
-    fn persist(&self, hub: &ServerHub) {
+    pub(crate) fn persist(&self, hub: &ServerHub) {
         if let Some(store) = &self.store {
             let _ = store.save_state(hub);
             if let Some(last) = hub.audit.recent(1).last() {
@@ -122,8 +128,11 @@ fn check_host_header(headers: &HeaderMap) -> Result<(), StatusCode> {
 }
 
 /// Maximum per-file and total sizes loaded into memory by `POST /api/files/send` (OWASP A04).
-const MAX_SEND_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_SEND_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+pub const MAX_SEND_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SEND_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+/// Same limit the client enforces per `FxPut` job.
+pub const MAX_SEND_FILES: usize = 500;
+const OUTDATED_CLIENT_MSG: &str = "PC'nin istemci sürümü bu kadar çok dosyayı desteklemiyor (istemciyi güncelleyin)";
 
 /// Sanitizes the informational `x-lab-actor` header to prevent log/CRLF injection and actor spoofing
 /// (OWASP A09). The authenticated role (`admin:`) always precedes the client label.
@@ -239,20 +248,41 @@ async fn revoke_host(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp {
-        return Err(StatusCode::FORBIDDEN);
+    let actor = {
+        let hub = st.hub.lock().await;
+        let (role, actor) = authenticate(&headers, &hub)?;
+        if role == AuthRole::Mcp {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        actor
+    };
+    revoke_live_host(&st, &actor, &id).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes a PC from the class: its certificate is refused from now on, its connection ends and
+/// what it was part of (broadcast, file work, remote view) stops.
+pub async fn revoke_live_host(st: &SharedHub, actor: &str, id: &str) -> Result<(), HubError> {
+    {
+        let mut hub = st.hub.lock().await;
+        hub.revoke_host(actor, id)?;
+        st.persist(&hub);
     }
-    hub.revoke_host(&actor, &id).map_err(|_| StatusCode::NOT_FOUND)?;
-    st.persist(&hub);
-    drop(hub);
+    let mut stop_broadcast_targets: Vec<crate::transport::ClientTx> = Vec::new();
+    let mut stopped_student_broadcast = false;
     {
         let mut s = st.sessions.lock().await;
-        if let Some(tx) = s.senders.remove(&id) {
+        if let Some(tx) = s.senders.remove(id) {
             let _ = tx.shutdown.send(true);
         }
-        if let Some(active) = s.broadcast.as_ref()
+        if s.broadcast
+            .as_ref()
+            .is_some_and(|b| b.source_host_id.as_deref() == Some(id))
+        {
+            let _ = s.broadcast.take();
+            stopped_student_broadcast = true;
+            stop_broadcast_targets = s.senders.values().cloned().collect();
+        } else if let Some(active) = s.broadcast.as_ref()
             && let Some(sender) = active.sender.as_ref()
         {
             sender.set_unicast_peers(crate::transport::collect_broadcast_peer_ips(
@@ -260,10 +290,19 @@ async fn revoke_host(
                 &active.excluded_hosts,
             ));
         }
-        s.thumbs.remove(&id);
-        let _ = s.remote.on_disconnect(&id);
+        s.thumbs.remove(id);
+        s.fail_file_work(id);
+        let _ = s.remote.on_disconnect(id);
     }
-    Ok(StatusCode::NO_CONTENT)
+    if stopped_student_broadcast {
+        let mut hub = st.hub.lock().await;
+        hub.broadcast_active = false;
+        hub.audit.record(actor, "broadcast.source_revoked", vec![id.to_owned()], "stopped");
+        st.persist(&hub);
+        drop(hub);
+        crate::transport::send_show_stop(stop_broadcast_targets).await;
+    }
+    Ok(())
 }
 
 async fn get_screenshot(
@@ -312,7 +351,7 @@ async fn get_thumb(
         Some(jpg) if !jpg.is_empty() => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/jpeg")
-            .body(Body::from(jpg))
+            .body(Body::from(jpg.to_vec()))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
         _ => Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -549,8 +588,7 @@ fn validate_action_params(action: &str, params: &serde_json::Value) -> Result<()
             Ok(())
         }
         "bench" => {
-            let op = params.get("op").and_then(|v| v.as_str()).unwrap_or("lock");
-            if matches!(op, "lock" | "thumb" | "screenshot") {
+            if matches!(bench_op(params), "lock" | "thumb" | "screenshot") {
                 Ok(())
             } else {
                 Err("bench için op lock | thumb | screenshot olmalı")
@@ -558,6 +596,10 @@ fn validate_action_params(action: &str, params: &serde_json::Value) -> Result<()
         }
         _ => Ok(()),
     }
+}
+
+fn bench_op(params: &serde_json::Value) -> &str {
+    params.get("op").and_then(|v| v.as_str()).unwrap_or("lock")
 }
 
 fn build_client_action(
@@ -577,11 +619,6 @@ fn build_client_action(
                 .and_then(|v| v.as_u64())
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         }),
-        "bench" => match params.get("op").and_then(|v| v.as_str()).unwrap_or("lock") {
-            "lock" => Some(ClientAction::Lock { text: Some("Ölçüm testi".into()) }),
-            "thumb" | "screenshot" => Some(ClientAction::Screenshot),
-            _ => None,
-        },
         "shutdown" => Some(ClientAction::Power { kind: PowerKind::Shutdown }),
         "reboot" => Some(ClientAction::Power { kind: PowerKind::Reboot }),
         "freeze_setup" => {
@@ -749,11 +786,8 @@ async fn dispatch_live_action(
             "show_stop" => hub.broadcast_active = false,
             _ => {}
         }
-        let macs: Vec<String> = if action == "wake" {
-            targets
-                .iter()
-                .filter_map(|id| hub.hosts.get(id).map(|h| h.mac.clone()))
-                .collect()
+        let macs: Vec<_> = if action == "wake" {
+            targets.iter().filter_map(|id| hub.hosts.get(id)?.wol_target()).collect()
         } else {
             Vec::new()
         };
@@ -769,7 +803,12 @@ async fn dispatch_live_action(
             params.clone()
         };
         let ca = build_client_action(action, &effective_params, &hub);
-        hub.audit.record(actor, action, targets.to_vec(), "ok");
+        let result = if action == "wake" {
+            crate::wol::wake_note(targets.len() - macs.len(), targets.len())
+        } else {
+            st.sessions.lock().await.reach_note(targets)
+        };
+        hub.audit.record(actor, action, targets.to_vec(), result);
         st.persist(&hub);
         (ca, macs)
     };
@@ -777,19 +816,21 @@ async fn dispatch_live_action(
     let mut dispatched = 0usize;
     let mut offline = 0usize;
 
-    if action == "wake" && st.store.is_some() {
-        for mac in &wol_macs {
-            if send_wol_packet(mac, None).await.is_ok() {
-                dispatched += 1;
-            }
-        }
-        return (dispatched, wol_macs.len().saturating_sub(dispatched));
+    if action == "wake" {
+        // Without a store (tests) nothing goes out on the network.
+        let sent = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
+        return (sent, targets.len().saturating_sub(sent));
     }
 
     if action == "show_start" || action == "show_stop" {
-        let (frame, senders) = {
+        let (frame, senders, dropouts) = {
             let mut hub = st.hub.lock().await;
             let mut s = st.sessions.lock().await;
+            let dropouts = if action == "show_start" && hub.broadcast_active {
+                crate::transport::show_dropouts(&s, targets)
+            } else {
+                Vec::new()
+            };
             let frame = if action == "show_start" {
                 let windowed = params.get("windowed").and_then(|v| v.as_bool()).unwrap_or(false);
                 let group_override = if actor == "mcp" {
@@ -820,16 +861,14 @@ async fn dispatch_live_action(
             let senders: Vec<_> = if action == "show_stop" {
                 s.senders.values().cloned().collect()
             } else {
-                targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
+                // Older clients cannot check the teacher's signature (they count as not reached).
+                targets.iter().filter_map(|id| s.senders.get(id)).filter(|tx| tx.signed_stream).cloned().collect()
             };
-            (frame, senders)
+            (frame, senders, dropouts)
         };
+        crate::transport::send_show_stop(dropouts).await;
         offline = targets.len().saturating_sub(senders.len());
-        for tx in senders {
-            if tx.control.send(frame.clone()).await.is_ok() {
-                dispatched += 1;
-            }
-        }
+        dispatched = crate::transport::send_frame_to(senders, &frame).await;
         return (dispatched, offline);
     }
 
@@ -839,7 +878,7 @@ async fn dispatch_live_action(
             targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect()
         };
         offline = targets.len().saturating_sub(senders.len());
-        for tx in senders {
+        let jobs = senders.into_iter().map(|tx| {
             let per_host_action = match &ca {
                 ClientAction::InternetSet { blocked: true, teacher_ip, proxy_addr }
                     if (teacher_ip.is_empty() || teacher_ip == "127.0.0.1") && !tx.server_local_ip.is_empty() =>
@@ -852,10 +891,9 @@ async fn dispatch_live_action(
                 }
                 _ => ca.clone(),
             };
-            if tx.send_action(per_host_action).await.is_ok() {
-                dispatched += 1;
-            }
-        }
+            (tx, per_host_action)
+        });
+        dispatched = crate::transport::send_actions(jobs.collect()).await;
     }
     (dispatched, offline)
 }
@@ -864,42 +902,50 @@ async fn post_action(
     State(st): State<SharedHub>,
     headers: HeaderMap,
     Json(req): Json<ActionReq>,
-) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiErr> {
     let (actor, targets, approval_id) = {
         let mut hub = st.hub.lock().await;
-        let (role, actor) = authenticate(&headers, &hub)?;
+        let (role, actor) = authenticate(&headers, &hub).map_err(|code| api_err(code, "yetkisiz"))?;
 
         if !KNOWN_ACTIONS.contains(&req.action.as_str()) {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(api_err(StatusCode::BAD_REQUEST, "bilinmeyen işlem"));
         }
 
         // MCP scope is an allowlist (plan.md §9.2)
         if role == AuthRole::Mcp && !MCP_ALLOWED_ACTIONS.contains(&req.action.as_str()) {
             hub.audit.record(actor.clone(), "mcp.forbidden_action", vec![], &req.action);
             st.persist(&hub);
-            return Err(StatusCode::FORBIDDEN);
+            return Err(api_err(StatusCode::FORBIDDEN, "bu işlem MCP'ye kapalı"));
         }
 
         // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled` via `bench` thumb/screenshot.
         if role == AuthRole::Mcp
             && req.action == "bench"
-            && matches!(req.params.get("op").and_then(|v| v.as_str()), Some("thumb" | "screenshot"))
+            && bench_op(&req.params) != "lock"
             && !hub.mcp_screenshot_enabled
         {
             hub.audit.record(actor.clone(), "mcp.forbidden_screenshot_bench", vec![], "kvkk");
             st.persist(&hub);
-            return Err(StatusCode::FORBIDDEN);
+            return Err(api_err(StatusCode::FORBIDDEN, "ekran görüntüsü MCP'ye kapalı (Ayarlar)"));
         }
 
-        let targets = hub.resolve_targets(&req.targets).map_err(|_| StatusCode::BAD_REQUEST)?;
-        validate_action_params(&req.action, &req.params).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let targets = hub
+            .resolve_targets(&req.targets)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        validate_action_params(&req.action, &req.params).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
 
         // High-impact MCP requests require teacher UI approval (plan.md §8, §9.2)
         let needs_approval = role == AuthRole::Mcp
             && !req.dry_run
-            && (MCP_APPROVAL_ACTIONS.contains(&req.action.as_str()) || targets.len() > 3);
+            && (MCP_APPROVAL_ACTIONS.contains(&req.action.as_str())
+                || !hub.approvals.take_unapproved(&req.action, &targets, std::time::Instant::now()));
         if needs_approval {
             let rec = hub.approvals.request(actor.clone(), req.action.clone(), targets.clone(), req.params.clone());
+            let detail = rec.detail();
+            let summary =
+                if detail.is_empty() { req.action.clone() } else { format!("{}: {detail}", req.action) };
+            hub.audit.record(actor.clone(), "approval.requested", targets.clone(), summary);
+            st.persist(&hub);
             (actor, targets, Some(rec.id))
         } else {
             (actor, targets, None)
@@ -920,6 +966,10 @@ async fn post_action(
         ));
     }
 
+    if req.action == "bench" {
+        let report = crate::bench::run(&st, &actor, bench_op(&req.params), &targets).await;
+        return Ok((StatusCode::OK, Json(report)));
+    }
     let (dispatched, offline) = dispatch_live_action(&st, &actor, &req.action, &targets, &req.params).await;
     Ok((
         StatusCode::OK,
@@ -970,14 +1020,23 @@ async fn put_sites(
     headers: HeaderMap,
     Json(req): Json<PutSitesReq>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let ver = hub.replace_blocked_sites(&actor, &req.domains).map_err(|_| StatusCode::BAD_REQUEST)?;
-    st.persist(&hub);
-    Ok(Json(serde_json::json!({ "version": ver })))
+    let ver = {
+        let mut hub = st.hub.lock().await;
+        let (role, actor) = authenticate(&headers, &hub)?;
+        if role == AuthRole::Mcp {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let ver = hub.replace_blocked_sites(&actor, &req.domains).map_err(|_| StatusCode::BAD_REQUEST)?;
+        st.persist(&hub);
+        ver
+    };
+    let push = crate::transport::push_blocked_sites(&st.hub, &st.sessions).await;
+    Ok(Json(serde_json::json!({
+        "version": ver,
+        "dispatched": push.dispatched,
+        "offline": push.offline,
+        "failed": push.failed
+    })))
 }
 
 async fn get_layout(
@@ -1067,7 +1126,13 @@ pub async fn decide_approval(
         (rec, run)
     };
     if let Some((actor, action, targets, params)) = to_run {
-        let _ = dispatch_live_action(st, &actor, &action, &targets, &params).await;
+        if action == "bench" {
+            // Takes seconds and the teacher UI waits here; the figures go to the audit log.
+            let st = st.clone();
+            tokio::spawn(async move { crate::bench::run(&st, &actor, bench_op(&params), &targets).await });
+        } else {
+            let _ = dispatch_live_action(st, &actor, &action, &targets, &params).await;
+        }
     }
     Some(rec)
 }
@@ -1098,57 +1163,16 @@ async fn post_files_send(
     if req.paths.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "gönderilecek dosya yolu belirtilmedi"));
     }
+    if req.paths.len() > MAX_SEND_FILES {
+        return Err(api_err(StatusCode::BAD_REQUEST, "tek seferde en fazla 500 dosya gönderilebilir"));
+    }
 
     let paths_for_io = req.paths.clone();
-    let (payload_files, errors) = tokio::task::spawn_blocking(move || {
-        let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut errors: Vec<serde_json::Value> = Vec::new();
-        let mut total_bytes: u64 = 0;
-
-        for p in &paths_for_io {
-            let path = std::path::Path::new(p);
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                errors.push(serde_json::json!({ "path": p, "reason": "geçersiz dosya adı" }));
-                continue;
-            };
-            if !seen_names.insert(name.to_ascii_lowercase()) {
-                errors.push(serde_json::json!({ "path": p, "reason": "aynı adlı mükerrer dosya atlandı" }));
-                continue;
-            }
-            let meta = match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": "normal dosya değil" }));
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": format!("okunamadı: {e}") }));
-                    continue;
-                }
-            };
-            if meta.len() > MAX_SEND_FILE_BYTES {
-                errors.push(serde_json::json!({ "path": p, "reason": "dosya 64 MB sınırını aşıyor" }));
-                continue;
-            }
-            if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-                errors.push(serde_json::json!({ "path": p, "reason": "toplam 200 MB gönderim sınırı aşıldı" }));
-                continue;
-            }
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    payload_files.push((name.to_owned(), bytes));
-                }
-                Err(e) => {
-                    errors.push(serde_json::json!({ "path": p, "reason": format!("okunamadı: {e}") }));
-                }
-            }
-        }
-        (payload_files, errors)
-    })
-    .await
-    .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
+    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+        .await
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
+    let mut errors: Vec<serde_json::Value> =
+        read_errors.into_iter().map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason })).collect();
 
     if payload_files.is_empty() {
         return Err((
@@ -1174,8 +1198,19 @@ async fn post_files_send(
         st.persist(&hub);
     }
 
-    let dispatched =
-        crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &req.to, payload_files).await;
+    let sent =
+        crate::transport::send_files_to_targets(
+            &st.sessions,
+            &targets,
+            &job_id,
+            &req.to,
+            OverwritePolicy::Overwrite,
+            payload_files,
+        )
+        .await;
+    if sent.outdated > 0 {
+        errors.push(serde_json::json!({ "reason": format!("{} {OUTDATED_CLIENT_MSG}", sent.outdated) }));
+    }
 
     Ok(Json(serde_json::json!({
         "ok": errors.is_empty(),
@@ -1185,7 +1220,7 @@ async fn post_files_send(
         "sent_count": sent_count,
         "paths_count": sent_count,
         "targets": targets,
-        "dispatched": dispatched,
+        "dispatched": sent.dispatched,
         "errors": errors
     })))
 }
@@ -1261,7 +1296,7 @@ async fn post_files_collect(
         None
     };
 
-    let (job_id, targets, senders) = {
+    let (job_id, targets) = {
         let mut hub = st.hub.lock().await;
         let actor = admin_only(&headers, &hub)?;
         elab_proto::validate::validate_collect_source(&req.from)
@@ -1270,10 +1305,9 @@ async fn post_files_collect(
             .resolve_targets(&req.targets)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         let job_id = Uuid::new_v4().to_string();
-        hub.active_collect = Some(ActiveCollectJob::new(
-            job_id.clone(),
-            crate::files::DEFAULT_MAX_BYTES_PER_PC,
-        ));
+        let mut job = ActiveCollectJob::queued(job_id.clone());
+        job.lock_after = req.lock_after;
+        hub.active_collect = Some(job);
         hub.audit.record(
             actor,
             "files.collect",
@@ -1282,34 +1316,24 @@ async fn post_files_collect(
         );
         st.persist(&hub);
         let mut s = st.sessions.lock().await;
-        s.begin_collect_job_with_naming(job_id.clone(), disk_dir, naming);
-        let senders: Vec<_> = targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
-        (job_id, targets, senders)
+        s.begin_collect_job(job_id.clone(), disk_dir, naming);
+        (job_id, targets)
     };
 
-    let fx_get = Frame {
-        kind: FrameKind::FxGet,
-        header_json: serde_json::to_string(&FxGetHeader {
-            job_id: job_id.clone(),
-            source_dir: req.from,
-            pattern: req.pattern,
-            naming,
-            save_warning_s: if req.save_warning { 30 } else { 0 },
-            lock_after: req.lock_after,
-            delete_after_verify: false,
-            max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
-            max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
-            allow_executables: false,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: req.from,
+        pattern: req.pattern,
+        naming,
+        save_warning_s: if req.save_warning { 30 } else { 0 },
+        lock_after: req.lock_after,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
+        names: Vec::new(),
     };
-    let mut dispatched = 0usize;
-    for tx in senders {
-        if tx.control.send(fx_get.clone()).await.is_ok() {
-            dispatched += 1;
-        }
-    }
+    let dispatched = start_collect_queue(&st, header, &targets).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "job_id": job_id,
@@ -1319,96 +1343,346 @@ async fn post_files_collect(
     })))
 }
 
-/// UI-facing file distribution helper sharing the exact same validation, 64 MB / 200 MB limits,
-/// `spawn_blocking` disk I/O, and audit trail as `POST /api/files/send`.
+fn fx_get_frame(header: &FxGetHeader) -> Frame {
+    Frame {
+        kind: FrameKind::FxGet,
+        header_json: serde_json::to_string(header).unwrap_or_default(),
+        payload: Vec::new(),
+    }
+}
+
+/// Collects from a few PCs at a time (plan.md §13): received files are assembled in memory and a
+/// whole class at once would need gigabytes. Returns the number of online PCs in the queue; the
+/// ones that do not start right away follow in the background.
+async fn start_collect_queue(st: &SharedHub, mut header: FxGetHeader, targets: &[String]) -> usize {
+    let (mut queue, senders) = {
+        let mut s = st.sessions.lock().await;
+        for id in targets {
+            if s.senders.contains_key(id) {
+                let text = if header.save_warning_s > 0 { crate::files::SAVE_WARNING_TEXT } else { "sırada" };
+                s.collect_progress.set(id, TransferPhase::Waiting, text);
+            } else {
+                s.collect_progress.set(id, TransferPhase::Failed, "çevrimdışı");
+            }
+        }
+        let queue: VecDeque<String> = targets.iter().filter(|id| s.senders.contains_key(*id)).cloned().collect();
+        let senders: Vec<_> = queue.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
+        (queue, senders)
+    };
+    let queued = queue.len();
+    let warning_s = std::mem::take(&mut header.save_warning_s);
+    if warning_s > 0 {
+        // The countdown (and the lock after it) hits every PC at the same moment, whatever its
+        // place in the queue: a request for zero files. Its answer is not a tracked result.
+        let countdown = fx_get_frame(&FxGetHeader { save_warning_s: warning_s, max_files: 0, ..header.clone() });
+        crate::transport::send_frame_to(senders, &countdown).await;
+    } else {
+        let _ = collect_next(st, &header, &mut queue).await;
+    }
+    if !queue.is_empty() {
+        let st = st.clone();
+        tokio::spawn(async move {
+            if warning_s > 0 {
+                tokio::time::sleep(Duration::from_secs(u64::from(warning_s) + 2)).await;
+                if header.lock_after {
+                    let mut hub = st.hub.lock().await;
+                    let s = st.sessions.lock().await;
+                    for id in queue.iter().filter(|id| s.senders.contains_key(*id)) {
+                        if let Some(h) = hub.hosts.get_mut(id) {
+                            h.locked = true;
+                        }
+                    }
+                }
+            }
+            while collect_next(&st, &header, &mut queue).await && !queue.is_empty() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+    queued
+}
+
+/// Starts queued PCs while slots are free. Returns `false` when the job is over.
+async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque<String>) -> bool {
+    loop {
+        let (pc_id, tx) = {
+            let mut hub = st.hub.lock().await;
+            let mut s = st.sessions.lock().await;
+            if s.collect_job_id.as_deref() != Some(header.job_id.as_str()) {
+                return false;
+            }
+            let Some(job) = hub.active_collect.as_mut().filter(|j| j.job_id == header.job_id) else {
+                return false;
+            };
+            match job.next_slot(|pc| s.senders.contains_key(pc)) {
+                CollectSlot::Busy => return true,
+                CollectSlot::TotalReached => {
+                    let skipped: Vec<String> = queue.drain(..).collect();
+                    for pc in &skipped {
+                        s.push_collect_failure(pc, "işlem başına 4 GB sınırı doldu; bu PC için yeniden toplayın");
+                    }
+                    if !skipped.is_empty() {
+                        hub.audit.record("server", "fx.total_limit", skipped, "4 GB");
+                        st.persist(&hub);
+                    }
+                    return false;
+                }
+                CollectSlot::Free => {}
+            }
+            let Some(pc) = queue.pop_front() else {
+                return true;
+            };
+            let Some(tx) = s.senders.get(&pc).cloned() else {
+                s.push_collect_failure(&pc, "sıra gelmeden bağlantısı kesildi");
+                continue;
+            };
+            job.start_pc(&pc);
+            s.collect_progress.set(&pc, TransferPhase::Running(None), "alınıyor");
+            (pc, tx)
+        };
+        if !tx.send_collect(&header.job_id, fx_get_frame(header)).await {
+            let mut s = st.sessions.lock().await;
+            if s.collect_job_id.as_deref() == Some(header.job_id.as_str()) {
+                s.collect_progress.stop_pc(&pc_id, "istek gönderilemedi");
+            }
+        }
+    }
+}
+
+/// `(relative path, content)` of what can be sent, and `(path, reason)` of what cannot.
+type SendFiles = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+
+/// Reads the files to send: relative name + content, and per refused path the reason. Folders are
+/// walked and keep their structure; links and Explorer's own files are left out.
+fn read_send_files(paths: &[String]) -> SendFiles {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
+    for p in paths.iter().rev() {
+        let path = std::path::PathBuf::from(p);
+        match path.file_name().and_then(|n| n.to_str()).map(str::to_owned) {
+            Some(name) => stack.push((path, name, true)),
+            None => errors.push((p.clone(), "geçersiz dosya adı".into())),
+        }
+    }
+    while let Some((path, rel, picked)) = stack.pop() {
+        let mut fail = |reason: String| errors.push((path.to_string_lossy().into_owned(), reason));
+        // Below a picked folder links are not followed: they may lead anywhere, even in circles.
+        let meta = if picked { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(e) => {
+                fail(format!("okunamadı: {e}"));
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !["desktop.ini", "thumbs.db"].contains(&name.to_lowercase().as_str()) {
+                            stack.push((entry.path(), format!("{rel}\\{name}"), false));
+                        }
+                    }
+                }
+                Err(e) => fail(format!("klasör okunamadı: {e}")),
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            if picked {
+                fail("normal dosya değil".into());
+            }
+            continue;
+        }
+        if elab_proto::validate::validate_relative_path(&rel).is_err() {
+            fail("adı ya da yolu gönderilemez".into());
+        } else if !seen.insert(rel.to_lowercase()) {
+            fail("aynı adlı mükerrer dosya atlandı".into());
+        } else if files.len() >= MAX_SEND_FILES {
+            fail(format!("tek seferde en fazla {MAX_SEND_FILES} dosya gönderilebilir"));
+            break;
+        } else if meta.len() > MAX_SEND_FILE_BYTES {
+            fail("dosya 64 MB sınırını aşıyor".into());
+        } else if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
+            fail("toplam 200 MB gönderim sınırı aşıldı".into());
+        } else {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    files.push((rel, bytes));
+                }
+                Err(e) => fail(format!("okunamadı: {e}")),
+            }
+        }
+    }
+    (files, errors)
+}
+
+/// Sends files and folders to PCs for the file window. The result per PC is in
+/// `LiveSessions::send_job`; returned are the local files that could not be sent.
 pub async fn send_files_from_ui(
     st: &SharedHub,
     to: String,
     paths: Vec<String>,
-    selector: &TargetSelector,
-) -> Result<(usize, usize, Vec<String>), String> {
-    elab_proto::validate::validate_collect_source(&to)
-        .map_err(|e| format!("geçersiz hedef klasör: {e}"))?;
+    policy: OverwritePolicy,
+    targets: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let targets = targets.into_iter().map(|id| (id, None)).collect();
+    start_send(st, to, paths, policy, targets).await
+}
+
+/// Sends again, only to the PCs that failed and only the files each of them misses.
+pub async fn retry_failed_send(st: &SharedHub) -> Result<Vec<String>, String> {
+    let (to, paths, policy, targets) = {
+        let s = st.sessions.lock().await;
+        let job = s.send_job.as_ref().ok_or("yeniden gönderilecek bir iş yok")?;
+        let targets: Vec<_> = job.failed_pcs().into_iter().map(|(id, missing)| (id, Some(missing))).collect();
+        (job.to.clone(), job.paths.clone(), job.policy, targets)
+    };
+    start_send(st, to, paths, policy, targets).await
+}
+
+async fn start_send(
+    st: &SharedHub,
+    to: String,
+    paths: Vec<String>,
+    policy: OverwritePolicy,
+    targets: Vec<(String, Option<HashSet<String>>)>,
+) -> Result<Vec<String>, String> {
+    elab_proto::validate::validate_collect_source(&to).map_err(|e| format!("geçersiz hedef klasör: {e}"))?;
     if paths.is_empty() {
         return Err("gönderilecek en az bir dosya seçin".into());
     }
-    let targets = {
-        let hub = st.hub.lock().await;
-        hub.resolve_targets(selector).map_err(|e| e.to_string())?
-    };
+    if targets.is_empty() {
+        return Err("hedef bilgisayar seçin".into());
+    }
+    const BUSY: &str = "önceki gönderim sürüyor; bitmesini bekleyin";
+    if st.sessions.lock().await.send_job.as_ref().is_some_and(|j| j.is_active()) {
+        return Err(BUSY.into());
+    }
     let paths_for_io = paths.clone();
-    let (payload_files, errors) = tokio::task::spawn_blocking(move || {
-        let mut payload_files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut errors: Vec<String> = Vec::new();
-        let mut total_bytes: u64 = 0;
-
-        for p in &paths_for_io {
-            let path = std::path::Path::new(p);
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                errors.push(format!("{p}: geçersiz dosya adı"));
-                continue;
-            };
-            if !seen_names.insert(name.to_ascii_lowercase()) {
-                errors.push(format!("{name}: aynı adlı mükerrer dosya atlandı"));
-                continue;
-            }
-            let meta = match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => {
-                    errors.push(format!("{name}: normal dosya değil"));
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(format!("{name}: okunamadı ({e})"));
-                    continue;
-                }
-            };
-            if meta.len() > MAX_SEND_FILE_BYTES {
-                errors.push(format!("{name}: 64 MB sınırını aşıyor"));
-                continue;
-            }
-            if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-                errors.push(format!("{name}: toplam 200 MB sınırı aşıldı"));
-                continue;
-            }
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    payload_files.push((name.to_owned(), bytes));
-                }
-                Err(e) => errors.push(format!("{name}: okunamadı ({e})")),
-            }
-        }
-        (payload_files, errors)
-    })
-    .await
-    .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
-
-    if payload_files.is_empty() {
-        let detail = if errors.is_empty() {
-            "hiçbir dosya okunamadı".to_owned()
-        } else {
-            errors.join("; ")
-        };
-        return Err(detail);
+    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+        .await
+        .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
+    let errors: Vec<String> = errors
+        .into_iter()
+        .map(|(path, reason)| {
+            let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned());
+            format!("{}: {reason}", name.unwrap_or(path))
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(if errors.is_empty() { "gönderilecek dosya yok (klasör boş)".into() } else { errors.join("; ") });
     }
 
-    let sent_count = payload_files.len();
+    const GONE: &str = "eksik dosyalar artık bu bilgisayarda yok";
+    // PCs that miss the same files are served together.
+    let mut groups: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
     let job_id = Uuid::new_v4().to_string();
+    let mut job = crate::files::SendJob::new(job_id.clone(), to.clone(), paths, policy);
+    for (id, missing) in targets {
+        let wanted: Vec<usize> = (0..files.len())
+            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].0)))
+            .collect();
+        if wanted.is_empty() {
+            // What it misses is gone from here; that must not keep the others from getting theirs.
+            let gone: Vec<(String, u64)> = missing.into_iter().flatten().map(|name| (name, 0)).collect();
+            job.add_pc(&id, &gone);
+            job.stop_pc(&id, GONE);
+            continue;
+        }
+        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].0.clone(), files[i].1.len() as u64)).collect();
+        job.add_pc(&id, &sizes);
+        match groups.iter_mut().find(|(w, _)| *w == wanted) {
+            Some((_, pcs)) => pcs.push(id),
+            None => groups.push((wanted, vec![id])),
+        }
+    }
+    if groups.is_empty() {
+        return Err(GONE.into());
+    }
     {
         let mut hub = st.hub.lock().await;
-        hub.audit.record(
-            "app",
-            "files.send",
-            targets.clone(),
-            format!("{to} ({sent_count}/{} dosya)", paths.len()),
-        );
+        let mut s = st.sessions.lock().await;
+        if s.send_job.as_ref().is_some_and(|j| j.is_active()) {
+            return Err(BUSY.into());
+        }
+        hub.audit.record("app", "files.send", job.pcs.keys().cloned().collect(), format!("{to} ({} dosya)", files.len()));
         st.persist(&hub);
+        s.send_job = Some(job);
     }
-    let dispatched =
-        crate::transport::send_files_to_targets(&st.sessions, &targets, &job_id, &to, payload_files).await;
-    Ok((sent_count, dispatched, errors))
+    let last = groups.len() - 1;
+    let mut files = files;
+    for (n, (wanted, pcs)) in groups.into_iter().enumerate() {
+        let part = if n == last && wanted.len() == files.len() {
+            std::mem::take(&mut files)
+        } else {
+            wanted.iter().map(|&i| files[i].clone()).collect()
+        };
+        let _ = crate::transport::send_files_to_targets(&st.sessions, &pcs, &job_id, &to, policy, part).await;
+    }
+    Ok(errors)
+}
+
+/// Takes the picked files and folders of one PC straight into `out_dir` (file window).
+pub async fn fetch_from_pc(
+    st: &SharedHub,
+    host_id: String,
+    source_dir: String,
+    names: Vec<String>,
+    out_dir: String,
+) -> Result<(), String> {
+    ensure_not_system_folder(&out_dir).map_err(|e| format!("geçersiz kayıt klasörü: {e}"))?;
+    elab_proto::validate::validate_collect_source(&source_dir).map_err(|e| format!("geçersiz kaynak klasör: {e}"))?;
+    if names.is_empty() || names.iter().any(|n| elab_proto::validate::validate_file_name(n).is_err()) {
+        return Err("alınacak dosyaları seçin".into());
+    }
+    let job_id = Uuid::new_v4().to_string();
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: source_dir.clone(),
+        pattern: "*.*".into(),
+        naming: CollectNaming::ByPc,
+        save_warning_s: 0,
+        lock_after: false,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
+        names,
+    };
+    if header_too_long(&header) {
+        return Err("bu kadar çok öğe tek tek seçilemez; klasörü seçin".into());
+    }
+    {
+        let mut hub = st.hub.lock().await;
+        let mut s = st.sessions.lock().await;
+        ensure_can_collect(&s)?;
+        crate::browse::browsable(&s, &host_id)?;
+        hub.active_collect = Some(ActiveCollectJob::queued(job_id.clone()).restrict_to(&header.names));
+        let detail = format!("{source_dir} ({}) -> {out_dir}", header.names.join(", "));
+        hub.audit.record("app", "files.fetch", vec![host_id.clone()], elab_proto::sanitize_display_text(&detail, 400));
+        st.persist(&hub);
+        s.begin_collect_job(job_id, Some(out_dir.into()), CollectNaming::ByPc);
+        s.collect_direct = true;
+    }
+    start_collect_queue(st, header, &[host_id]).await;
+    Ok(())
+}
+
+fn header_too_long(header: &FxGetHeader) -> bool {
+    serde_json::to_string(header).map_or(true, |j| j.len() > elab_proto::MAX_HEADER_BYTES)
+}
+
+fn ensure_can_collect(s: &LiveSessions) -> Result<(), String> {
+    if s.collect_progress.is_active() {
+        return Err("önceki toplama sürüyor; bitmesini bekleyin".into());
+    }
+    Ok(())
 }
 
 /// UI-facing file collection helper sharing the exact same validation, atomic `hub -> sessions`
@@ -1417,7 +1691,6 @@ pub async fn send_files_from_ui(
 pub async fn collect_files_from_ui(
     st: &SharedHub,
     from: String,
-    pattern: String,
     out_dir: Option<String>,
     by_student_folder: bool,
     save_warning: bool,
@@ -1440,14 +1713,15 @@ pub async fn collect_files_from_ui(
     elab_proto::validate::validate_collect_source(&from)
         .map_err(|e| format!("geçersiz kaynak klasör: {e}"))?;
 
-    let (job_id, senders, run_folder) = {
+    let (job_id, targets, run_folder) = {
         let mut hub = st.hub.lock().await;
+        let mut s = st.sessions.lock().await;
+        ensure_can_collect(&s)?;
         let targets = hub.resolve_targets(selector).map_err(|e| e.to_string())?;
         let job_id = Uuid::new_v4().to_string();
-        hub.active_collect = Some(ActiveCollectJob::new(
-            job_id.clone(),
-            crate::files::DEFAULT_MAX_BYTES_PER_PC,
-        ));
+        let mut job = ActiveCollectJob::queued(job_id.clone());
+        job.lock_after = lock_after;
+        hub.active_collect = Some(job);
         hub.audit.record(
             "app",
             "files.collect",
@@ -1455,36 +1729,25 @@ pub async fn collect_files_from_ui(
             format!("{from} -> {out_dir_str}"),
         );
         st.persist(&hub);
-        let mut s = st.sessions.lock().await;
-        s.begin_collect_job_with_naming(job_id.clone(), Some(out_dir_path), naming);
+        s.begin_collect_job(job_id.clone(), Some(out_dir_path), naming);
         let run_folder = s.collect_folder_name.clone().unwrap_or_else(|| job_id.clone());
-        let senders: Vec<_> = targets.iter().filter_map(|id| s.senders.get(id).cloned()).collect();
-        (job_id, senders, run_folder)
+        (job_id, targets, run_folder)
     };
 
-    let fx_get = Frame {
-        kind: FrameKind::FxGet,
-        header_json: serde_json::to_string(&FxGetHeader {
-            job_id: job_id.clone(),
-            source_dir: from,
-            pattern: if pattern.trim().is_empty() { "*.*".into() } else { pattern },
-            naming,
-            save_warning_s: if save_warning { 30 } else { 0 },
-            lock_after,
-            delete_after_verify: false,
-            max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
-            max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
-            allow_executables: false,
-        })
-        .unwrap_or_default(),
-        payload: Vec::new(),
+    let header = FxGetHeader {
+        job_id: job_id.clone(),
+        source_dir: from,
+        pattern: default_pattern(),
+        naming,
+        save_warning_s: if save_warning { 30 } else { 0 },
+        lock_after,
+        delete_after_verify: false,
+        max_bytes: crate::files::DEFAULT_MAX_BYTES_PER_PC,
+        max_files: crate::files::DEFAULT_MAX_FILES_PER_PC,
+        allow_executables: false,
+        names: Vec::new(),
     };
-    let mut dispatched = 0usize;
-    for tx in senders {
-        if tx.control.send(fx_get.clone()).await.is_ok() {
-            dispatched += 1;
-        }
-    }
+    let dispatched = start_collect_queue(st, header, &targets).await;
     let full_out = std::path::Path::new(&out_dir_str)
         .join(&run_folder)
         .to_string_lossy()
@@ -1535,6 +1798,9 @@ fn clear_live_sessions_after_restore(s: &mut LiveSessions) {
     s.collect_dir = None;
     s.collect_job_id = None;
     s.collect_saved.clear();
+    s.collect_progress = Default::default();
+    s.send_job = None;
+    s.fx_waiters.clear();
     s.client_update = None;
     s.broadcast = None;
     s.remote.clear_sessions();
@@ -1710,11 +1976,10 @@ pub async fn start_client_update(
                 skipped.push(id.clone());
                 continue;
             }
-            let woken = !h.online && wake && !h.mac.is_empty();
-            job.add_target(id, woken, now);
-            if woken {
-                wol_macs.push(h.mac.clone());
-            } else if h.online {
+            let wol = if wake && !h.online { h.wol_target() } else { None };
+            job.add_target(id, wol.is_some(), now);
+            wol_macs.extend(wol);
+            if h.online {
                 online.push((id.clone(), h.app_version.clone()));
             }
         }
@@ -1756,16 +2021,9 @@ pub async fn start_client_update(
         hub.audit.record(actor, "update.clients_start", target_ids, audit_detail);
         st.persist(&hub);
     }
-    let mut woken = 0usize;
-    if st.store.is_some() {
-        for mac in &wol_macs {
-            if send_wol_packet(mac, None).await.is_ok() {
-                woken += 1;
-            }
-        }
-    }
+    let woken = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
     for (id, ver) in &online {
-        crate::transport::resume_client_update(&st.hub, &st.sessions, id, ver).await;
+        crate::transport::resume_client_update(&st.hub, &st.sessions, st.store.as_ref(), id, ver).await;
     }
     let view = {
         let s = st.sessions.lock().await;
