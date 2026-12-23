@@ -854,6 +854,8 @@ mod tests {
         rt.state.start_remote_for("PC-01", true);
         rt.invalidate();
         rt.frame(0.0);
+        // The strip fades in: at opacity 0, before any time has passed, it takes no press.
+        rt.frame(1.0);
         assert_eq!(rt.state.remote_sessions.len(), 1);
         assert!(rt.state.remote_sessions[0].control);
         assert!(rt.find("remote-banner-PC-01").is_some());
@@ -863,6 +865,8 @@ mod tests {
         rt.state.remote_sessions[0].stalled = true;
         rt.invalidate();
         rt.frame(0.0);
+        // The longer text moves the strips beside it; until they rest one may lie over the button.
+        rt.frame(1.0);
         assert!(rt.find("remote-banner-PC-01").is_some());
 
         // Stop removes session and banner
