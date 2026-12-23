@@ -1850,7 +1850,16 @@ fn collect_form(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> El {
         .child(el().h(8.0))
         .child(step(2, "Nereye kaydedilsin?", sp, k))
         .child(place)
-        .child(hint("Her toplama için tarihli yeni bir klasör açılır, her bilgisayarın dosyaları ayrı durur.", k))
+        .child(hint("Her toplama için tarihli yeni bir klasör açılır.", k))
+        .child(naming_row(fm, sp, k))
+        .child(hint(
+            if fm.by_student_folder {
+                "Öğrenci, toplanan klasörün içinde kendi adıyla bir klasör açmış olmalı: Ahmet Yılmaz\\cevap.docx. Açmayanların dosyaları _adsız\\PC-05 içine konur."
+            } else {
+                "Her bilgisayarın dosyaları kendi klasöründe durur: PC-05\\cevap.docx."
+            },
+            k,
+        ))
         .child(el().h(8.0))
         .child(heading("Seçenekler", k))
         .child(toggle("fm-save-warning", "Önce 30 saniyelik kaydet uyarısı göster", fm.save_warning, |f| {
@@ -1859,9 +1868,23 @@ fn collect_form(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> El {
         .child(toggle("fm-lock-after", "Toplayınca öğrenci ekranını kilitle", fm.lock_after, |f| {
             f.lock_after = !f.lock_after;
         }))
-        .child(toggle("fm-by-student", "Öğrencinin ad klasörüne göre düzenle", fm.by_student_folder, |f| {
-            f.by_student_folder = !f.by_student_folder;
-        }))
+}
+
+/// How the collected files are kept apart.
+fn naming_row(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> El {
+    let mut options = row().padding(2.0).gap(2.0).radius(8.0).fill(sp.seg_bg).border(1.0, sp.card_border);
+    for (key, label, by_student) in [("fm-by-pc", "Bilgisayar adıyla", false), ("fm-by-student", "Öğrenci adıyla", true)] {
+        options = options.child(seg_btn(key.into(), label, fm.by_student_folder == by_student, sp, k, move |st: &mut AppState| {
+            st.files.by_student_folder = by_student;
+        }));
+    }
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(text("Klasörler").font(k.ty.small).color(k.c.text_muted))
+        .child(options)
 }
 
 fn prompt_bar(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> Option<El> {

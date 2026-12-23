@@ -1132,7 +1132,7 @@ Gönderme, toplama ve tek PC aktarımı ayrı pencereler değil, **tek pencerede
 - Üstte üç iş ayrıdır: **Sınıfa gönder**, **Sınıftan topla**, **Tek bilgisayar**. Alt satır düğmenin ne yapacağını ya da neyin eksik olduğunu yazar; aktarım sürerken hız, miktar ve (göndermede) kalan süre, bitince sonuç görünür.
 - **Sınıfa gönder:** solda öğretmen PC'sinin klasörleri gezilir (yanda Masaüstü, Belgeler, İndirilenler ve diskler), altında gönderilecekler listesi durur. İşaretlenen dosya ve klasörler bu listeye girer ve klasör değişse de kalır; Windows Gezgini'nden de sürüklenebilir. Sağa sürüklenen hemen gönderilir. Dosya/klasör seçme penceresi kullanılmaz (2026-12-22 kararı: klasörler pencerenin içinde görünür). Aynı adlı ikinci öğe eklenmez. Boyut sınırı yoktur; süren gönderim "Gönderimi durdur" ile kesilir. Sağda hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur, elle yazma yalnız "Başka klasör…" ile açılır) ve PC listesi vardır; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır. Kapalı PC'ler tek satırda toplanır.
 - **Tek bilgisayar:** solda öğretmen PC'sinin diski (Masaüstü'nde açılır; geri/ileri/yukarı, yol, arama, sıralama, çoklu seçim), sağda o PC'nin diski (klasöre girme, yeni klasör, yeniden adlandırma, silme). Sürükle-bırak iki yönde ve Windows Gezgini'nden sağa çalışır.
-- **Sınıftan topla:** solda klasör, kayıt yeri (Windows'un klasör seçme penceresinden), kaydet uyarısı ve kilit seçimi, sağda PC listesi vardır; dosya türü sorulmaz, program ve kısayol dışındaki her dosya alınır (tür süzgeci yalnız `elabctl`'de), atlanan program/kısayol sonuçta not olarak yazar; "İçine bak" bir PC'nin o klasörünü açar.
+- **Sınıftan topla:** solda klasör, kayıt yeri (Windows'un klasör seçme penceresinden), klasörlerin adı (bilgisayar adıyla / öğrenci adıyla, altında örneğiyle), kaydet uyarısı ve kilit seçimi, sağda PC listesi vardır; dosya türü sorulmaz, program ve kısayol dışındaki her dosya alınır (tür süzgeci yalnız `elabctl`'de), atlanan program/kısayol sonuçta not olarak yazar; "İçine bak" bir PC'nin o klasörünü açar.
 - Bir PC'de hata olursa "Başarısızlara yeniden gönder" yalnız o PC'lere, yalnız eksik dosyaları gönderir.
 - Klasör eşitleme ve uzaktan dosya düzenleme yoktur.
 
@@ -1161,9 +1161,9 @@ Kayıtlı "ödev işlemi" tanımı yoktur (2026-12-15 kararı); her toplamada pe
 - Toplanan dosyaların içeriği hiçbir yerde açılmaz, yalnız kopyalanır.
 
 #### Toplananların adlandırılması
-Her toplama, kaynak klasörün adıyla (ör. `Sınav`, `Excel`) ve **tarih-saatli ayrı klasöre** iner; hiçbir dosyanın üzerine yazılmaz, aynı PC'yi kullanan şubeler karışmaz. Seçenek: **"PC adına göre"** veya **"öğrencinin klasörüne göre"**.
+Her toplama, kaynak klasörün adıyla (ör. `Sınav`, `Excel`) ve **tarih-saatli ayrı klasöre** iner; hiçbir dosyanın üzerine yazılmaz, aynı PC'yi kullanan şubeler karışmaz. Seçenek (Topla'da "Klasörler"): **"Bilgisayar adıyla"** veya **"Öğrenci adıyla"**.
 
-PC adına göre:
+Bilgisayar adıyla:
 ```
 Toplanan\Excel\2026-12-15 10.40\
    PC-01\tablo.xlsx
@@ -1171,7 +1171,7 @@ Toplanan\Excel\2026-12-15 10.40\
    _liste.csv
 ```
 
-Öğrencinin klasörüne göre: öğrenci, seçilen klasörün içinde kendi adıyla bir klasör açar (`Masaüstü\Sınav\Ahmet Yılmaz\cevap.docx`); toplamada bu ad klasörleri doğrudan alınır, araya PC adı girmez:
+Öğrenci adıyla: öğrenci, seçilen klasörün içinde kendi adıyla bir klasör açar (`Masaüstü\Sınav\Ahmet Yılmaz\cevap.docx`); toplamada bu ad klasörleri doğrudan alınır, araya PC adı girmez:
 ```
 Toplanan\Sınav\2026-12-15 10.40\
    Ahmet Yılmaz\cevap.docx

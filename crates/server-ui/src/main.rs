@@ -793,6 +793,8 @@ mod tests {
         assert!(rt.find("fm-places").is_none(), "nothing to pick on the teacher PC while collecting");
         rt.click("fm-by-student");
         assert!(rt.state.files.by_student_folder);
+        rt.click("fm-by-pc");
+        assert!(!rt.state.files.by_student_folder);
         rt.click("fm-out-dir-pick");
         assert!(rt.file_dialog().is_some_and(|(kind, _)| kind == rune::FileDialogKind::Folder));
         rt.resolve_file_dialog(Some(r"D:\Sınav".into())).unwrap();

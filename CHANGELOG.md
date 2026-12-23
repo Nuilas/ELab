@@ -11,6 +11,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Süren dosya gönderimi "Gönderimi durdur" düğmesiyle kesilebiliyor.
 - Test sürümünden Kararlı sürüme, sürüm numarası küçük olsa da dönülebiliyor; öğrenci bilgisayarları da birlikte geçiyor.
 
+### Düzeltildi
+
+- Toplanan dosyaların klasör adı seçeneği anlaşılır oldu: bilgisayar adıyla ya da öğrenci adıyla.
+
 ### Çıkarıldı
 
 - Dosya gönderirken dosya başına 64 MB ve toplam 200 MB sınırı.
