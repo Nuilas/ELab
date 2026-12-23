@@ -427,6 +427,8 @@ const SCENES: &[Scene] = &[
         });
         s.open_settings_tab(SettingsTab::Maintenance);
     }),
+    #[cfg(any(test, debug_assertions))]
+    ("sending", AppState::show_running_send),
     ("audit", |s: &mut AppState| s.open_settings_tab(SettingsTab::Audit)),
     ("menu-lock", |s: &mut AppState| s.open_menu(class::MenuKind::Lock, [220.0, 94.0])),
     ("menu-broadcast", |s: &mut AppState| s.open_menu(class::MenuKind::Broadcast, [280.0, 94.0])),
@@ -876,6 +878,20 @@ mod tests {
         assert!(rt.find("btn-retry-update").is_some());
         rt.click("btn-cancel-update");
         assert!(rt.state.update_job.is_none());
+    }
+
+    #[test]
+    fn a_running_send_can_be_stopped() {
+        let mut state = AppState::sample_lab();
+        state.show_running_send();
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("fm-stop").is_some() && rt.find("fm-retry").is_none());
+        rt.state.set_files_mode(file_manager::Mode::Collect);
+        rt.invalidate();
+        rt.frame(1.0);
+        assert!(rt.find("fm-stop").is_none(), "collecting is another job");
     }
 
     fn release(version: &str, entry: &str) -> elab_update::changelog::Release {

@@ -22,8 +22,8 @@ use elab_pki::tls::{
 use elab_pki::{SpakeSide, generate_client_csr, pem_cert_sha256_hex};
 use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
-    FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
-    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
+    FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
+    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, HelloMsg,
     MAX_LISTING_ENTRIES, MAX_TIMER_SECS, NO_USER_ON_SCREEN, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
@@ -46,7 +46,6 @@ use crate::win::ScreenDelivery;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
-use crate::files::WriteOutcome;
 use crate::os_exec;
 use crate::reconnect_backoff_secs;
 use crate::state::{ClientConfig, ClientStore, LessonTool, PipeCommand};
@@ -1219,6 +1218,7 @@ async fn run_session<IO>(
         signed_stream: true,
         file_browser: true,
         lesson_tools: true,
+        large_files: true,
     };
     if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
         return;
@@ -1316,11 +1316,9 @@ async fn run_session<IO>(
     let fx_out_tx = out_tx.clone();
     drop(out_tx);
 
-    const MAX_PUT_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
-    const MAX_PUT_FILES: usize = 500;
-    let mut active_put: Option<(FxPutHeader, String)> = None;
-    let mut put_buffers: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    let mut put_buffered_bytes: u64 = 0;
+    let (put_tx, put_rx) = mpsc::channel::<Frame>(64);
+    let (put_answer_tx, mut put_answers) = mpsc::unbounded_channel::<CommandResultMsg>();
+    let writer = tokio::task::spawn_blocking(move || crate::receive::run(put_rx, &put_answer_tx));
     let mut active_update: Option<ActiveUpdateRx> = None;
     let mut broadcast_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut fx_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -1348,6 +1346,11 @@ async fn run_session<IO>(
             }
             Some(f) = out_rx.recv() => {
                 if write_frame(&mut wr, &f, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    break;
+                }
+            }
+            Some(res) = put_answers.recv() => {
+                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
                     break;
                 }
             }
@@ -1498,102 +1501,10 @@ async fn run_session<IO>(
                         ui_pipe.send(&PipeCommand::ShowStop);
                         ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                     }
-                    FrameKind::FxPut => {
-                        if let Ok(hdr) = decode_list_header::<FxPutHeader>(&f.header_json, &f.payload) {
-                            let profile_root = resolve_active_profile_root();
-                            let resolved = crate::files::resolve_local_profile_path(&profile_root, &hdr.target_dir)
-                                .and_then(|p| ensure_not_system_folder(&p).map(|()| p));
-                            match resolved {
-                                Ok(target_dir) if hdr.files.len() <= MAX_PUT_FILES => {
-                                    put_buffers.clear();
-                                    put_buffered_bytes = 0;
-                                    active_put = Some((hdr, target_dir));
-                                }
-                                Ok(_) => {
-                                    let res = CommandResultMsg {
-                                        request_id: hdr.job_id,
-                                        ok: false,
-                                        message: "fx_put: dosya sayısı sınırı aşıldı".into(),
-                                    };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    let res = CommandResultMsg {
-                                        request_id: hdr.job_id,
-                                        ok: false,
-                                        message: format!("fx_put: hedef dizin reddedildi: {e}"),
-                                    };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    FrameKind::FxData => {
-                        if let Some((put, target_dir)) = &active_put
-                            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&f.header_json)
-                            && meta.get("job_id").and_then(|v| v.as_str()) == Some(put.job_id.as_str())
-                            && let Some(rel) = meta.get("rel_path").and_then(|v| v.as_str())
-                            && let Some(expected) = put.files.iter().find(|m| m.rel_path == rel)
-                        {
-                            let chunk_len = f.payload.len() as u64;
-                            if expected.size > MAX_PUT_TOTAL_BYTES
-                                || put_buffered_bytes.saturating_add(chunk_len) > MAX_PUT_TOTAL_BYTES
-                                || (!put_buffers.contains_key(rel) && put_buffers.len() >= MAX_PUT_FILES)
-                            {
-                                if let Some(old) = put_buffers.remove(rel) {
-                                    put_buffered_bytes = put_buffered_bytes.saturating_sub(old.len() as u64);
-                                }
-                                let res = CommandResultMsg {
-                                    request_id: put.job_id.clone(),
-                                    ok: false,
-                                    message: format!("fx_put:{rel}: boyut sınırı aşıldı"),
-                                };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            let buf = put_buffers.entry(rel.to_owned()).or_default();
-                            buf.extend_from_slice(&f.payload);
-                            put_buffered_bytes = put_buffered_bytes.saturating_add(chunk_len);
-                            if buf.len() as u64 >= expected.size {
-                                let Some(done) = put_buffers.remove(rel) else {
-                                    continue;
-                                };
-                                put_buffered_bytes = put_buffered_bytes.saturating_sub(done.len() as u64);
-                                let exp_size = expected.size;
-                                let exp_sha = expected.sha256.clone();
-                                let tdir = target_dir.clone();
-                                let rel_owned = rel.to_owned();
-                                let job_id_owned = put.job_id.clone();
-                                let policy = put.overwrite;
-                                let written = tokio::task::spawn_blocking(move || {
-                                    let actual = hex::encode(Sha256::digest(&done));
-                                    if done.len() as u64 != exp_size || !actual.eq_ignore_ascii_case(&exp_sha) {
-                                        return Err("içerik doğrulanamadı".to_string());
-                                    }
-                                    os_exec::write_received_file(&tdir, &rel_owned, &done, policy)
-                                })
-                                .await
-                                .unwrap_or_else(|e| Err(e.to_string()));
-                                let res = CommandResultMsg {
-                                    request_id: job_id_owned,
-                                    ok: written.is_ok(),
-                                    message: match written {
-                                        Ok(WriteOutcome::Written) => format!("fx_put:{rel}"),
-                                        Ok(WriteOutcome::Skipped) => format!("fx_put:{rel}{FX_PUT_SKIPPED}"),
-                                        Ok(WriteOutcome::Renamed(n)) => format!("fx_put:{rel}: yeni ad {n}"),
-                                        Err(e) => format!("fx_put:{rel}: {e}"),
-                                    },
-                                };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                    break;
-                                }
-                            }
+                    FrameKind::FxPut | FrameKind::FxData => {
+                        // Waits while the disk is behind; the teacher PC then sends more slowly.
+                        if put_tx.send(f).await.is_err() {
+                            break;
                         }
                     }
                     FrameKind::FxGet => {
@@ -1676,6 +1587,9 @@ async fn run_session<IO>(
     }
 
     reader.abort();
+    // Deletes what is there of an unfinished file.
+    drop(put_tx);
+    let _ = writer.await;
     worker.abort();
     telemetry.abort();
     pictures.abort();
@@ -1741,7 +1655,7 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 }
 /// Resolves the interactive student user's real profile directory (works under Session 0
 /// `LocalSystem`, where `USERPROFILE` points to `C:\Windows\system32\config\systemprofile`).
-fn resolve_active_profile_root() -> String {
+pub(crate) fn resolve_active_profile_root() -> String {
     if let Ok(dir) = crate::win::active_user_profile_dir() {
         return dir.to_string_lossy().into_owned();
     }

@@ -118,9 +118,13 @@ pub fn request_json(
     let connect_host = if host == "[::1]" { "::1" } else { host.as_str() };
     let mut stream = TcpStream::connect((connect_host, port))
         .map_err(|e| format!("ELab sunucusuna bağlanılamadı ({host}:{port}): {e}"))?;
-    // Sending files or asking GitHub answers only when it is done.
-    let answer_wait = Duration::from_secs(if method == "GET" { 10 } else { 600 });
-    let _ = stream.set_read_timeout(Some(answer_wait));
+    // Sending files or asking GitHub answers only when it is done; files may be of any size.
+    let answer_wait = match (method, path) {
+        ("GET", _) => Some(Duration::from_secs(10)),
+        (_, "/api/files/send") => None,
+        _ => Some(Duration::from_secs(600)),
+    };
+    let _ = stream.set_read_timeout(answer_wait);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let payload = match body {

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,7 +27,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
-use crate::files::{ActiveCollectJob, CollectSlot, TransferPhase};
+use crate::files::{ActiveCollectJob, CollectSlot, LocalFile, TransferPhase};
 use crate::hub::{HubError, LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
 use crate::transport::{LiveSessions, wake_all};
@@ -127,10 +128,7 @@ fn check_host_header(headers: &HeaderMap) -> Result<(), StatusCode> {
     if allowed { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
 }
 
-/// Maximum per-file and total sizes loaded into memory by `POST /api/files/send` (OWASP A04).
-pub const MAX_SEND_FILE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_SEND_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
-/// Same limit the client enforces per `FxPut` job.
+/// Files per job, the same limit the client enforces (OWASP A04). Their size is not limited.
 pub const MAX_SEND_FILES: usize = 500;
 const OUTDATED_CLIENT_MSG: &str = "PC'nin istemci sürümü bu kadar çok dosyayı desteklemiyor (istemciyi güncelleyin)";
 
@@ -1168,7 +1166,7 @@ async fn post_files_send(
     }
 
     let paths_for_io = req.paths.clone();
-    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io, &AtomicBool::new(false)))
         .await
         .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
     let mut errors: Vec<serde_json::Value> =
@@ -1449,16 +1447,15 @@ async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque
     }
 }
 
-/// `(relative path, content)` of what can be sent, and `(path, reason)` of what cannot.
-type SendFiles = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+/// What can be sent, and `(path, reason)` of what cannot.
+type SendFiles = (Vec<LocalFile>, Vec<(String, String)>);
 
-/// Reads the files to send: relative name + content, and per refused path the reason. Folders are
-/// walked and keep their structure; links and Explorer's own files are left out.
-fn read_send_files(paths: &[String]) -> SendFiles {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+/// Finds the files to send and reads their checksums. Folders are walked and keep their structure;
+/// links and Explorer's own files are left out.
+fn read_send_files(paths: &[String], stop: &AtomicBool) -> SendFiles {
+    let mut files: Vec<LocalFile> = Vec::new();
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut total_bytes: u64 = 0;
     let mut stack: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
     for p in paths.iter().rev() {
         let path = std::path::PathBuf::from(p);
@@ -1505,16 +1502,10 @@ fn read_send_files(paths: &[String]) -> SendFiles {
         } else if files.len() >= MAX_SEND_FILES {
             fail(format!("tek seferde en fazla {MAX_SEND_FILES} dosya gönderilebilir"));
             break;
-        } else if meta.len() > MAX_SEND_FILE_BYTES {
-            fail("dosya 64 MB sınırını aşıyor".into());
-        } else if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-            fail("toplam 200 MB gönderim sınırı aşıldı".into());
         } else {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    files.push((rel, bytes));
-                }
+            match LocalFile::read(rel, &path, stop) {
+                Ok(Some(file)) => files.push(file),
+                Ok(None) => break,
                 Err(e) => fail(format!("okunamadı: {e}")),
             }
         }
@@ -1564,8 +1555,10 @@ async fn start_send(
     if st.sessions.lock().await.send_job.as_ref().is_some_and(|j| j.is_active()) {
         return Err(BUSY.into());
     }
-    let paths_for_io = paths.clone();
-    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+    let stop = Arc::new(AtomicBool::new(false));
+    st.sessions.lock().await.send_stop = stop.clone();
+    let (paths_for_io, stop_io) = (paths.clone(), stop.clone());
+    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io, &stop_io))
         .await
         .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
     let errors: Vec<String> = errors
@@ -1586,7 +1579,7 @@ async fn start_send(
     let mut job = crate::files::SendJob::new(job_id.clone(), to.clone(), paths, policy);
     for (id, missing) in targets {
         let wanted: Vec<usize> = (0..files.len())
-            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].0)))
+            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].rel)))
             .collect();
         if wanted.is_empty() {
             // What it misses is gone from here; that must not keep the others from getting theirs.
@@ -1595,7 +1588,7 @@ async fn start_send(
             job.stop_pc(&id, GONE);
             continue;
         }
-        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].0.clone(), files[i].1.len() as u64)).collect();
+        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].rel.clone(), files[i].size)).collect();
         job.add_pc(&id, &sizes);
         match groups.iter_mut().find(|(w, _)| *w == wanted) {
             Some((_, pcs)) => pcs.push(id),
@@ -1611,21 +1604,31 @@ async fn start_send(
         if s.send_job.as_ref().is_some_and(|j| j.is_active()) {
             return Err(BUSY.into());
         }
+        // Pressed while the files were still being read. `stop_send` holds the same lock.
+        if stop.load(Ordering::Relaxed) {
+            return Err("gönderim durduruldu".into());
+        }
         hub.audit.record("app", "files.send", job.pcs.keys().cloned().collect(), format!("{to} ({} dosya)", files.len()));
         st.persist(&hub);
         s.send_job = Some(job);
     }
-    let last = groups.len() - 1;
-    let mut files = files;
-    for (n, (wanted, pcs)) in groups.into_iter().enumerate() {
-        let part = if n == last && wanted.len() == files.len() {
-            std::mem::take(&mut files)
-        } else {
-            wanted.iter().map(|&i| files[i].clone()).collect()
-        };
+    for (wanted, pcs) in groups {
+        let part = wanted.iter().map(|&i| files[i].clone()).collect();
         let _ = crate::transport::send_files_to_targets(&st.sessions, &pcs, &job_id, &to, policy, part).await;
     }
     Ok(errors)
+}
+
+/// Ends the running distribution; what a PC already has stays there.
+pub async fn stop_send(st: &SharedHub) {
+    let mut hub = st.hub.lock().await;
+    let mut s = st.sessions.lock().await;
+    s.send_stop.store(true, Ordering::Relaxed);
+    if let Some(job) = s.send_job.as_mut().filter(|j| j.is_active()) {
+        job.cancel();
+        hub.audit.record("app", "files.send_stop", job.pcs.keys().cloned().collect(), crate::files::STOPPED_TEXT);
+        st.persist(&hub);
+    }
 }
 
 /// Takes the picked files and folders of one PC straight into `out_dir` (file window).

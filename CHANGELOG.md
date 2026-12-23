@@ -7,7 +7,13 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ### Eklendi
 
+- Öğrencilere her boyutta dosya gönderilebiliyor; öğrenci bilgisayarları da güncellenince 200 MB'tan büyükler gider.
+- Süren dosya gönderimi "Gönderimi durdur" düğmesiyle kesilebiliyor.
 - Test sürümünden Kararlı sürüme, sürüm numarası küçük olsa da dönülebiliyor; öğrenci bilgisayarları da birlikte geçiyor.
+
+### Çıkarıldı
+
+- Dosya gönderirken dosya başına 64 MB ve toplam 200 MB sınırı.
 
 ## [0.2.0] - 2026-12-23
 

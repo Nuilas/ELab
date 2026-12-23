@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -30,7 +30,6 @@ use elab_proto::{
     MAX_FG_ICON_BYTES, MAX_HEADER_BYTES, MAX_SESSION_FRAME_BYTES, PORT_DISCOVER_UDP, PORT_TLS_TCP,
     encode_frame, sanitize_display_text,
 };
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -38,7 +37,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use crate::files::{ZONE_IDENTIFIER_ADS_CONTENT, zone_identifier_ads_path};
+use crate::files::{LocalFile, OLD_CLIENT_MAX_FILE_BYTES, STOPPED_TEXT, Upload, ZONE_IDENTIFIER_ADS_CONTENT, zone_identifier_ads_path};
 use crate::hub::{AlertKind, AlertRecord, HostRecord, ServerHub};
 use crate::store::ServerStore;
 use crate::wol::{WolTarget, build_magic_packet};
@@ -142,6 +141,8 @@ pub struct LiveSessions {
     pub collect_progress: crate::files::CollectProgress,
     /// File distribution started in the teacher UI (kept after it ends for its result list).
     pub send_job: Option<crate::files::SendJob>,
+    /// Set to stop reading the files of a distribution that has not started yet.
+    pub send_stop: Arc<AtomicBool>,
     /// Open `FxList`/`FxOp` requests: `request_id -> (PC, waiter)`.
     pub fx_waiters: HashMap<String, (String, tokio::sync::oneshot::Sender<FxListingHeader>)>,
     /// Commands timed by `elabctl bench`.
@@ -324,6 +325,8 @@ pub struct ClientTx {
     pub file_browser: bool,
     /// `Hello.lesson_tools`: the client knows the commands of `ClientAction::needs_lesson_tools`.
     pub lesson_tools: bool,
+    /// `Hello.large_files`: files above [`OLD_CLIENT_MAX_FILE_BYTES`] may be sent.
+    pub large_files: bool,
     /// Bounded `request_id -> (short action name, expected results)` ring for this session
     /// (dropped on disconnect). A file job answers once per file under one id.
     pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
@@ -681,6 +684,7 @@ impl ClientTx {
             signed_stream: false,
             file_browser: false,
             lesson_tools: false,
+            large_files: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
@@ -1152,7 +1156,7 @@ fn append_collect_csv_row(
     let _ = f.write_all(format!("{line}\r\n").as_bytes());
 }
 
-/// Pushes a Phase 4 `FxPut` manifest followed by 16 KB `FxData` chunks over the low-priority
+/// Announces the files (`FxPut`) and sends them in 16 KB `FxData` chunks over the low-priority
 /// `bulk` channel so control frames (`Lock`/`Message`) always preempt file transfer (plan.md §3).
 pub async fn send_files_to_targets(
     sessions: &Arc<Mutex<LiveSessions>>,
@@ -1160,33 +1164,17 @@ pub async fn send_files_to_targets(
     job_id: &str,
     target_dir: &str,
     policy: OverwritePolicy,
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<LocalFile>,
 ) -> FilesDispatch {
-    let job_id_owned = job_id.to_owned();
-    let (metas, prepared_files) = tokio::task::spawn_blocking(move || {
-        let mut metas = Vec::with_capacity(files.len());
-        let mut prepared = Vec::with_capacity(files.len());
-        for (rel, bytes) in files {
-            let sha256 = hex::encode(Sha256::digest(&bytes));
-            let hdr_json = serde_json::json!({ "job_id": &job_id_owned, "rel_path": &rel }).to_string();
-            metas.push(FxFileMeta {
-                rel_path: rel,
-                size: bytes.len() as u64,
-                sha256,
-            });
-            prepared.push((hdr_json, bytes));
-        }
-        (metas, prepared)
-    })
-    .await
-    .unwrap_or_default();
-
-    let Ok((header_json, payload)) = encode_list_header(FxPutHeader {
-        job_id: job_id.to_owned(),
-        target_dir: target_dir.to_owned(),
-        overwrite: policy,
-        files: metas,
-    }) else {
+    let put = |files| {
+        let header = FxPutHeader { job_id: job_id.to_owned(), target_dir: target_dir.to_owned(), overwrite: policy, files };
+        encode_list_header(header).map(|(header_json, payload)| Frame { kind: FrameKind::FxPut, header_json, payload })
+    };
+    let metas = files
+        .iter()
+        .map(|f| FxFileMeta { rel_path: f.rel.clone(), size: f.size, sha256: f.sha256.clone() })
+        .collect();
+    let (Ok(put_frame), Ok(cancel_frame)) = (put(metas), put(Vec::new())) else {
         if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
             for id in targets {
                 job.stop_pc(id, "dosya listesi gönderilemeyecek kadar uzun");
@@ -1194,14 +1182,16 @@ pub async fn send_files_to_targets(
         }
         return FilesDispatch::default();
     };
-    let needs_list_payload = !payload.is_empty();
-    let put_frame = Frame { kind: FrameKind::FxPut, header_json, payload };
+    let needs_list_payload = !put_frame.payload.is_empty();
+    let needs_large_files = files.iter().any(|f| f.size > OLD_CLIENT_MAX_FILE_BYTES);
 
     // Older clients always overwrite, so any other choice would be silently ignored there.
     let supported = |tx: &ClientTx| {
-        (tx.list_payload || !needs_list_payload) && (tx.file_browser || policy == OverwritePolicy::Overwrite)
+        (tx.list_payload || !needs_list_payload)
+            && (tx.file_browser || policy == OverwritePolicy::Overwrite)
+            && (tx.large_files || !needs_large_files)
     };
-    let mut senders: Vec<(String, ClientTx, Arc<AtomicU64>)> = Vec::new();
+    let mut senders: Vec<(String, ClientTx, Arc<Upload>)> = Vec::new();
     let mut outdated = 0usize;
     {
         let mut guard = sessions.lock().await;
@@ -1215,8 +1205,8 @@ pub async fn send_files_to_targets(
                     "istemci sürümü eski; önce güncelleyin"
                 }
                 Some(tx) => {
-                    let queued = job.as_ref().and_then(|j| j.pcs.get(id)).map(|pc| pc.queued.clone());
-                    senders.push((id.clone(), tx.clone(), queued.unwrap_or_default()));
+                    let upload = job.as_ref().and_then(|j| j.pcs.get(id)).map(|pc| pc.upload.clone());
+                    senders.push((id.clone(), tx.clone(), upload.unwrap_or_default()));
                     continue;
                 }
             };
@@ -1226,27 +1216,23 @@ pub async fn send_files_to_targets(
         }
     }
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
-    let shared_files = Arc::new(prepared_files);
-    let shared_put = Arc::new(put_frame);
+    let files: Arc<[LocalFile]> = files.into();
     let mut handles = Vec::with_capacity(senders.len());
-    for (pc_id, tx, queued) in senders {
-        tx.record_pending_action(job_id.to_owned(), "fx_put", shared_files.len());
+    for (pc_id, tx, upload) in senders {
         let permit = sem.clone().acquire_owned().await.ok();
-        let files_ref = shared_files.clone();
-        let put_ref = shared_put.clone();
-        let job_id = job_id.to_owned();
-        let sessions = sessions.clone();
+        tx.record_pending_action(job_id.to_owned(), "fx_put", files.len());
+        let (files, put, cancel) = (files.clone(), put_frame.clone(), cancel_frame.clone());
+        let (job_id, sessions) = (job_id.to_owned(), sessions.clone());
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let done = upload_to_pc(&tx, &put_ref, &files_ref, &queued).await;
+            let done = upload_to_pc(&tx, put, cancel, &job_id, &files, &upload).await;
             if let Some(job) = sessions.lock().await.send_job.as_mut().filter(|j| j.job_id == job_id) {
-                if done {
-                    job.uploaded(&pc_id);
-                } else {
-                    job.stop_pc(&pc_id, "gönderim yarıda kaldı (bağlantı yavaş ya da koptu)");
+                match &done {
+                    Ok(()) => job.uploaded(&pc_id),
+                    Err(why) => job.stop_pc(&pc_id, why),
                 }
             }
-            done
+            done.is_ok()
         }));
     }
     let mut dispatched = 0usize;
@@ -1258,30 +1244,65 @@ pub async fn send_files_to_targets(
     FilesDispatch { dispatched, outdated }
 }
 
-/// Queues the manifest and all file chunks for one PC; `false` when its connection stalls.
-async fn upload_to_pc(tx: &ClientTx, put: &Frame, files: &[(String, Vec<u8>)], queued: &AtomicU64) -> bool {
-    const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
-    let send = |f: Frame| async move { matches!(tokio::time::timeout(CHUNK_TIMEOUT, tx.bulk.send(f)).await, Ok(Ok(()))) };
-    if !send(put.clone()).await {
-        return false;
-    }
-    for (header_json, bytes) in files {
-        let data = |payload: &[u8]| Frame {
-            kind: FrameKind::FxData,
-            header_json: header_json.clone(),
-            payload: payload.to_vec(),
-        };
-        if bytes.is_empty() && !send(data(&[])).await {
-            return false;
+/// Queues the announcement and all chunks for one PC; `Err` says why it got less than that.
+async fn upload_to_pc(
+    tx: &ClientTx,
+    put: Frame,
+    cancel: Frame,
+    job_id: &str,
+    files: &[LocalFile],
+    upload: &Upload,
+) -> Result<(), String> {
+    const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+    const STALLED: &str = "gönderim yarıda kaldı (bağlantı yavaş ya da koptu)";
+    let send = |f: Frame| async move {
+        match tokio::time::timeout(CHUNK_TIMEOUT, tx.bulk.send(f)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(STALLED.to_owned()),
         }
-        for chunk in bytes.chunks(BULK_CHUNK_BYTES) {
-            if !send(data(chunk)).await {
-                return false;
+    };
+    // Lets the PC throw away what it has of an unfinished file. Older clients keep it in memory
+    // until the next job.
+    let give_up = |why: String| async move {
+        if tx.large_files {
+            let _ = send(cancel).await;
+        }
+        Err(why)
+    };
+    if upload.stopped() {
+        return Err(STOPPED_TEXT.into());
+    }
+    send(put).await?;
+    for file in files {
+        let header_json = serde_json::json!({ "job_id": job_id, "rel_path": &file.rel }).to_string();
+        let data = |payload: Vec<u8>| Frame { kind: FrameKind::FxData, header_json: header_json.clone(), payload };
+        if file.size == 0 {
+            send(data(Vec::new())).await?;
+        }
+        let (mut source, mut left) = (None, file.size);
+        while left > 0 {
+            if upload.stopped() {
+                return give_up(STOPPED_TEXT.into()).await;
             }
-            queued.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            if upload.settled(&file.rel) {
+                upload.queued.fetch_add(left, Ordering::Relaxed);
+                break;
+            }
+            let (from, open) = (file.clone(), source.take());
+            let read = tokio::task::spawn_blocking(move || from.next_block(open, left)).await;
+            let (open, block) = match read.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(next) => next,
+                Err(why) => return give_up(why).await,
+            };
+            for chunk in block.chunks(BULK_CHUNK_BYTES) {
+                send(data(chunk.to_vec())).await?;
+                upload.queued.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            left -= block.len() as u64;
+            source = Some(open);
         }
     }
-    true
+    Ok(())
 }
 
 /// [`handle_tls_connection_with_addrs`] for an in-memory `DuplexStream` (no addresses).
@@ -1622,6 +1643,7 @@ where
         tx.signed_stream = hello.signed_stream;
         tx.file_browser = hello.file_browser;
         tx.lesson_tools = hello.lesson_tools;
+        tx.large_files = hello.large_files;
         let timer = s.timer.as_ref().filter(|_| tx.lesson_tools).and_then(|t| t.action_for(&host_id));
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
@@ -2413,12 +2435,107 @@ pub async fn start_live_server_tasks(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
     use elab_pki::generate_client_csr;
     use elab_pki::tls::{build_client_enroll_config, build_client_mtls_config};
     use elab_proto::PROTOCOL_VERSION;
     use rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
+
+    #[tokio::test]
+    async fn files_are_streamed_and_an_answered_or_stopped_one_is_not_sent_to_the_end() {
+        const BLOCK: usize = crate::files::SEND_BLOCK_BYTES as usize;
+        let dir = std::env::temp_dir().join(format!("elab-upload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let content: Vec<u8> = (0..BLOCK * 4 + 5).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("film.mp4"), &content).unwrap();
+        std::fs::write(dir.join("boş.txt"), b"").unwrap();
+        let go = AtomicBool::new(false);
+        let file = |name: &str| LocalFile::read(name.into(), &dir.join(name), &go).unwrap().unwrap();
+        let (film, empty) = (file("film.mp4"), file("boş.txt"));
+
+        let sessions = Arc::new(Mutex::new(LiveSessions::default()));
+        let (control, _control) = mpsc::channel(4);
+        let (bulk, mut sent) = mpsc::channel(4);
+        let mut tx = ClientTx::new(control, bulk, 1, "192.168.1.10".into());
+        tx.large_files = true;
+        sessions.lock().await.senders.insert("PC-01".into(), tx);
+        let start = |job_id: &'static str, files: Vec<LocalFile>| {
+            let sessions = sessions.clone();
+            tokio::spawn(async move {
+                let mut job =
+                    crate::files::SendJob::new(job_id.into(), "Masaüstü".into(), Vec::new(), OverwritePolicy::Overwrite);
+                job.add_pc("PC-01", &files.iter().map(|f| (f.rel.clone(), f.size)).collect::<Vec<_>>());
+                sessions.lock().await.send_job = Some(job);
+                let to = ["PC-01".to_owned()];
+                send_files_to_targets(&sessions, &to, job_id, "Masaüstü", OverwritePolicy::Overwrite, files).await
+            })
+        };
+
+        let sending = start("bir", vec![empty.clone(), film.clone()]);
+        let put = sent.recv().await.unwrap();
+        assert_eq!(decode_list_header::<FxPutHeader>(&put.header_json, &put.payload).unwrap().files.len(), 2);
+        assert!(sent.recv().await.unwrap().payload.is_empty(), "an empty file is announced by one empty chunk");
+        let mut got = Vec::new();
+        while got.len() < content.len() {
+            let f = sent.recv().await.unwrap();
+            assert!(f.header_json.contains("film.mp4") && f.payload.len() <= BULK_CHUNK_BYTES);
+            got.extend(f.payload);
+        }
+        assert_eq!(got, content);
+        assert_eq!(sending.await.unwrap().dispatched, 1);
+
+        // The PC refuses the big file at its first chunk: the next file follows at once.
+        let sending = start("iki", vec![film.clone(), empty]);
+        sent.recv().await.unwrap();
+        let mut film_bytes = sent.recv().await.unwrap().payload.len();
+        sessions.lock().await.send_job.as_mut().unwrap().on_result("PC-01", false, "fx_put:film.mp4: disk dolu");
+        while let Some(f) = sent.recv().await.filter(|f| f.header_json.contains("film.mp4")) {
+            film_bytes += f.payload.len();
+        }
+        assert!(film_bytes <= BLOCK * 2, "{film_bytes}");
+        assert_eq!(sending.await.unwrap().dispatched, 1);
+        assert_eq!(sessions.lock().await.send_job.as_ref().unwrap().bytes_by_pc()["PC-01"], (film.size, film.size));
+
+        // Stopped by the teacher: the PC is told to drop what it has.
+        let sending = start("üç", vec![film]);
+        sent.recv().await.unwrap();
+        sessions.lock().await.send_job.as_mut().unwrap().cancel();
+        let mut last = None;
+        while !sending.is_finished() {
+            if let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(50), sent.recv()).await {
+                last = Some(f);
+            }
+        }
+        while let Ok(f) = sent.try_recv() {
+            last = Some(f);
+        }
+        let last = last.unwrap();
+        assert_eq!(last.kind, FrameKind::FxPut);
+        assert!(decode_list_header::<FxPutHeader>(&last.header_json, &last.payload).unwrap().files.is_empty());
+        assert_eq!(sending.await.unwrap().dispatched, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_old_client_is_not_sent_a_file_it_would_refuse() {
+        let sessions = Arc::new(Mutex::new(LiveSessions::default()));
+        let (control, _control) = mpsc::channel(4);
+        let (bulk, mut sent) = mpsc::channel(4);
+        sessions.lock().await.senders.insert("PC-01".into(), ClientTx::new(control, bulk, 1, String::new()));
+        let huge = LocalFile {
+            rel: "film.mp4".into(),
+            path: "yok".into(),
+            size: OLD_CLIENT_MAX_FILE_BYTES + 1,
+            sha256: String::new(),
+        };
+        let to = ["PC-01".to_owned()];
+        let done = send_files_to_targets(&sessions, &to, "j", "Masaüstü", OverwritePolicy::Overwrite, vec![huge]).await;
+        assert_eq!(done, FilesDispatch { dispatched: 0, outdated: 1 });
+        assert!(sent.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn an_old_client_is_not_sent_commands_it_would_drop() {
@@ -2566,6 +2683,7 @@ mod tests {
             signed_stream: true,
             file_browser: true,
             lesson_tools: true,
+            large_files: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2652,6 +2770,7 @@ mod tests {
             signed_stream: true,
             file_browser: true,
             lesson_tools: true,
+            large_files: true,
         };
         write_frame(
             &mut cli,
@@ -2764,6 +2883,7 @@ mod tests {
             signed_stream: true,
             file_browser: true,
             lesson_tools: true,
+            large_files: true,
         };
         write_frame(
             &mut cli,
@@ -2917,6 +3037,7 @@ mod tests {
             signed_stream: true,
             file_browser: true,
             lesson_tools: true,
+            large_files: true,
         };
         write_frame(
             &mut cli,

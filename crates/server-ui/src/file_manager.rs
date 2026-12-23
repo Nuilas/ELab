@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use elab_proto::messages::{FxEntry, FxOp, OverwritePolicy};
 use elab_proto::sanitize_display_text;
 use elab_proto::validate::{ensure_not_system_folder, split_profile_shortcut, validate_file_name};
-use elab_server_core::files::{SAVE_WARNING_TEXT, TransferPhase, TransferRow};
-use elab_server_core::rest::{MAX_SEND_FILE_BYTES, MAX_SEND_FILES, MAX_SEND_TOTAL_BYTES, default_collect_dir};
+use elab_server_core::files::{SAVE_WARNING_TEXT, STOPPED_TEXT, TransferPhase, TransferRow};
+use elab_server_core::rest::{MAX_SEND_FILES, default_collect_dir};
 use rune::{Color, DragPayload, El, FileDialogOptions, FileDialogResult, GrowthSpec, Mods, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit_core::{
     Button, ButtonVariant, Checkbox, ControlSize, Kit, Progress, State, Switch, TextInput,
@@ -194,10 +194,6 @@ impl Picked {
         let is_dir = meta.is_dir();
         Ok(Self { path: full.to_owned(), name: name.to_owned(), is_dir, size: if is_dir { 0 } else { meta.len() } })
     }
-
-    fn too_big(&self) -> bool {
-        self.size > MAX_SEND_FILE_BYTES
-    }
 }
 
 /// `path` is `dir` or lies below it.
@@ -358,17 +354,6 @@ impl FileManager {
         SHORTCUTS.iter().map(|d| (*d).to_owned()).chain(self.recent.iter().cloned())
     }
 
-    /// Why the list cannot be sent as it is.
-    fn basket_problem(&self) -> Option<&'static str> {
-        if self.basket.iter().any(Picked::too_big) {
-            return Some("Kırmızı dosyalar 64 MB sınırını aşıyor; listeden çıkarın.");
-        }
-        if self.basket.iter().map(|p| p.size).sum::<u64>() > MAX_SEND_TOTAL_BYTES {
-            return Some("Toplam boyut 200 MB sınırını aşıyor; bazılarını çıkarın.");
-        }
-        None
-    }
-
     /// The order changed after a finished transfer: its result no longer describes what is on screen.
     fn forget_result(&mut self) {
         self.notice = None;
@@ -441,7 +426,8 @@ impl FileManager {
         let send = self.last_op == Some(LastOp::Send);
         let rows = self.all_rows();
         if rows.is_empty() {
-            return self.working().then(|| (TransferPhase::Waiting, "Hazırlanıyor…".to_owned(), None));
+            let text = if send { "Dosyalar okunuyor…" } else { "Hazırlanıyor…" };
+            return self.working().then(|| (TransferPhase::Waiting, text.to_owned(), None));
         }
         let count = |phase: TransferPhase| rows.values().filter(|r| r.phase == phase).count();
         let (failed, partial) = (count(TransferPhase::Failed), count(TransferPhase::Partial));
@@ -471,7 +457,9 @@ impl FileManager {
         let ok = rows.len() - failed - partial;
         let what = if send { "Gönderme" } else { "Alma" };
         if failed > 0 {
-            let text = format!("{what} bitti: {} bilgisayar tamam, {failed} başarısız.", ok + partial);
+            let stopped = send && rows.values().any(|r| r.text.ends_with(STOPPED_TEXT));
+            let end = if stopped { "durduruldu" } else { "bitti" };
+            let text = format!("{what} {end}: {} bilgisayar tamam, {failed} başarısız.", ok + partial);
             return Some((TransferPhase::Failed, text, None));
         }
         if send {
@@ -758,9 +746,6 @@ impl AppState {
     pub fn send_selected(&mut self) {
         let fm = &self.files;
         if fm.mode == Mode::Send {
-            if let Some(problem) = fm.basket_problem() {
-                return self.files_notice(false, problem.into());
-            }
             let paths = fm.basket.iter().map(|p| p.path.clone()).collect();
             return self.send_paths(paths);
         }
@@ -816,6 +801,29 @@ impl AppState {
         if !self.files.working() {
             self.begin_transfer(LastOp::Send, UiCommand::RetrySend);
         }
+    }
+
+    /// A send to three PCs that is under way, to look at the window without a class.
+    #[cfg(any(test, debug_assertions))]
+    pub fn show_running_send(&mut self) {
+        self.open_files_modal();
+        let fm = &mut self.files;
+        let item = |name: &str, size| Picked { path: format!(r"D:\Ders\{name}"), name: name.into(), is_dir: false, size };
+        fm.basket = vec![item("Ders videosu.mp4", 3 << 30), item("Ödev.docx", 48_000)];
+        fm.last_op = Some(LastOp::Send);
+        fm.transfers.send_id = "örnek".into();
+        let total = (3 << 30) + 48_000;
+        for (id, percent) in [("PC-01", 100u64), ("PC-02", 64), ("PC-03", 31)] {
+            let done = percent == 100;
+            let phase = if done { TransferPhase::Done } else { TransferPhase::Running(Some(percent as u8)) };
+            let text = if done { "2 dosya".to_owned() } else { format!("%{percent}") };
+            fm.transfers.sends.insert(id.into(), TransferRow { phase, text });
+            fm.transfers.send_bytes.insert(id.into(), (total / 100 * percent, total));
+        }
+    }
+
+    pub fn stop_send(&mut self) {
+        self.send_file_command(UiCommand::StopSend);
     }
 
     /// Class: collects the folder of every checked PC. One PC: takes the selection.
@@ -1174,7 +1182,7 @@ fn entry_row(fm: &FileManager, remote: bool, e: &FxEntry, sp: SettingsPalette, k
             .child(
                 text(if is_dir { String::new() } else { size_text(e.size) })
                     .font(k.ty.small)
-                    .color(if to_basket && e.size > MAX_SEND_FILE_BYTES { c.danger.fg } else { c.text_faint })
+                    .color(c.text_faint)
                     .w(COL_SIZE),
             );
     }
@@ -1552,11 +1560,7 @@ fn policy_row(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> El {
 fn basket_row(p: &Picked, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
     let path = p.path.clone();
-    let (detail, color) = match (p.is_dir, p.too_big()) {
-        (true, _) => ("klasör".to_owned(), c.text_muted),
-        (_, true) => (format!("{} · 64 MB'tan büyük", size_text(p.size)), c.danger.fg),
-        _ => (size_text(p.size), c.text_muted),
-    };
+    let detail = if p.is_dir { "klasör".to_owned() } else { size_text(p.size) };
     let from = parent(&p.path);
     let from = from.trim_end_matches('\\').rsplit('\\').next().unwrap_or_default();
     row()
@@ -1573,7 +1577,7 @@ fn basket_row(p: &Picked, sp: SettingsPalette, k: &Kit) -> El {
         )
         .child(text(sanitize_display_text(&p.name, 255)).font(k.ty.small).color(c.text_base).truncate().grow(1.0).min_w(0.0))
         .child(text(sanitize_display_text(from, 60)).font(k.ty.small).color(c.text_faint).truncate().max_w(130.0))
-        .child(text(detail).font(k.ty.small).color(color))
+        .child(text(detail).font(k.ty.small).color(c.text_muted))
         .child(icon_btn(format!("fm-drop-{}", p.path), &icons::CLEAR, "Listeden çıkar", true, k, move |st| {
             st.files.basket.retain(|b| b.path != path);
             st.files.forget_result();
@@ -1595,7 +1599,7 @@ fn basket_view(fm: &FileManager, sp: SettingsPalette, k: &Kit) -> El {
             }
         });
     if fm.basket.is_empty() {
-        let msg = "Göndereceklerinizi işaretleyin; burada listelenir. Dosya başına en çok 64 MB.";
+        let msg = "Göndereceklerinizi işaretleyin; burada listelenir.";
         return view.child(row().w_full().min_h(40.0).px(16.0).py(8.0).center_y().child(hint(msg, k)));
     }
     let bytes: u64 = fm.basket.iter().map(|p| p.size).sum();
@@ -1937,13 +1941,8 @@ fn next_step(s: &AppState) -> Result<String, &'static str> {
             Some(_) => Ok("Bir taraftan seçip öbür tarafa sürükleyin ya da sağdaki düğmeleri kullanın.".into()),
         };
     }
-    if fm.mode == Mode::Send {
-        if fm.basket.is_empty() {
-            return Err("Soldan gönderilecek dosya ya da klasörleri işaretleyin.");
-        }
-        if let Some(problem) = fm.basket_problem() {
-            return Err(problem);
-        }
+    if fm.mode == Mode::Send && fm.basket.is_empty() {
+        return Err("Soldan gönderilecek dosya ya da klasörleri işaretleyin.");
     }
     if dir.is_empty() {
         return Err("Öğrenci bilgisayarındaki klasörü seçin.");
@@ -1997,10 +1996,16 @@ fn status_area(s: &AppState, k: &Kit) -> El {
     area
 }
 
-/// What can be done with a finished transfer.
+/// What can be done with a running or finished transfer.
 fn result_buttons(fm: &FileManager, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
-    if !fm.op_shown() || fm.working() {
+    if !fm.op_shown() {
+        return out;
+    }
+    if fm.working() {
+        if fm.last_op == Some(LastOp::Send) {
+            out.push(button("fm-stop", "Gönderimi durdur", ButtonVariant::Neutral, false, k, AppState::stop_send));
+        }
         return out;
     }
     let failed = fm.failed_count();
@@ -2291,6 +2296,8 @@ mod tests {
         assert!(text.contains("2,0 MB/sn") && text.contains("kalan 1 sn"), "{text}");
         assert_eq!(ratio, Some(0.5));
 
+        fm.transfers.sends.insert("PC-01".into(), row(TransferPhase::Failed, "1/2 dosya; durduruldu"));
+        assert!(fm.summary().unwrap().1.starts_with("Gönderme durduruldu: 0 bilgisayar tamam, 1"));
         fm.transfers.sends.insert("PC-01".into(), row(TransferPhase::Done, "1 dosya"));
         fm.took = Duration::from_secs(2);
         let (phase, text, _) = fm.summary().unwrap();
@@ -2376,9 +2383,8 @@ mod tests {
         let item = |name: &str, size| Picked { path: format!(r"D:\{name}"), name: name.into(), is_dir: false, size };
         s.files.basket.push(item("a.txt", 10));
         assert!(next_step(&s).unwrap().contains("Masaüstü"));
-        s.files.basket.push(item("film.mp4", MAX_SEND_FILE_BYTES + 1));
-        assert!(next_step(&s).unwrap_err().contains("64 MB"));
-        s.files.basket.pop();
+        s.files.basket.push(item("film.mp4", 50 << 30));
+        assert!(next_step(&s).is_ok(), "the size is not limited");
         s.set_files_mode(Mode::Collect);
         assert!(next_step(&s).unwrap().contains("dosyalar alınacak"));
         s.send_paths(vec![r"D:\a.txt".into()]);

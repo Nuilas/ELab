@@ -19,7 +19,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 
 use elab_proto::messages::{FxEntry, OverwritePolicy};
@@ -244,71 +244,144 @@ fn rename_by_handle(file: &File, target: &Path, replace: bool) -> Result<(), Str
     set_info(file, FileRenameInfo, info.cast(), len)
 }
 
-/// Atomically writes `bytes` as `parent\file_name`, proving on the open temp file that it really
-/// lies under `root`. The temp file is opened without delete sharing: while it is open its folder
-/// is not empty and cannot be renamed, so it can no longer be turned into a junction before the
-/// final rename.
-pub fn write_under_root(
-    parent: &Path,
-    file_name: &str,
-    root: &Path,
-    bytes: &[u8],
+const TEMP_PREFIX: &str = ".elab.";
+const TEMP_SUFFIX: &str = ".lktmp";
+/// Written data goes to the disk in steps of this size; all at once at the end could take minutes.
+const SYNC_EVERY: u64 = 32 * 1024 * 1024;
+
+/// A file on its way to `parent\\file_name`. It grows under a temporary name; on the open temp file
+/// it is proven, before one byte is written, that it really lies under `root`. The temp file is
+/// opened without delete sharing: while it is open its folder is not empty and cannot be renamed, so
+/// it can no longer be turned into a junction before the final rename. Dropped unfinished, it is
+/// deleted.
+pub struct Incoming {
+    tmp: File,
+    dir: PathBuf,
+    name: String,
     policy: OverwritePolicy,
-) -> Result<WriteOutcome, String> {
-    use std::io::Write;
+    unsynced: u64,
+    stored: bool,
+}
 
-    let rand_hex = hex::encode(&uuid::Uuid::new_v4().as_bytes()[..8]);
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .access_mode((FILE_GENERIC_WRITE | DELETE).0)
-        .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(parent.join(format!(".elab.{rand_hex}.lktmp")))
-        .map_err(|e| format!("geçici dosya oluşturulamadı: {e}"))?;
-
-    let result = (|| {
-        let real = final_path(&tmp)?;
+impl Incoming {
+    /// `None`: the name is taken and the existing file is to be kept.
+    pub fn create(parent: &Path, file_name: &str, root: &Path, policy: OverwritePolicy) -> Result<Option<Self>, String> {
+        let rand_hex = hex::encode(&uuid::Uuid::new_v4().as_bytes()[..8]);
+        let tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode((FILE_GENERIC_WRITE | DELETE).0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(parent.join(format!("{TEMP_PREFIX}{rand_hex}{TEMP_SUFFIX}")))
+            .map_err(|e| format!("geçici dosya oluşturulamadı: {e}"))?;
+        let mut file =
+            Self { tmp, dir: PathBuf::new(), name: file_name.to_owned(), policy, unsynced: 0, stored: false };
+        let real = final_path(&file.tmp)?;
         verify_final_path(None, &real.to_string_lossy(), &root.to_string_lossy()).map_err(|e| e.to_string())?;
-        let dir = real.parent().ok_or("hedef klasör yok")?;
-        let target = dir.join(file_name);
-        let existing = std::fs::symlink_metadata(&target).ok();
+        file.dir = real.parent().ok_or("hedef klasör yok")?.to_owned();
+        let existing = std::fs::symlink_metadata(file.dir.join(file_name)).ok();
         if policy == OverwritePolicy::Skip && existing.is_some() {
-            return Ok(WriteOutcome::Skipped);
+            return Ok(None);
         }
         if policy == OverwritePolicy::Overwrite
             && existing.is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
         {
             return Err("hedef dosya reparse noktası".into());
         }
-        tmp.write_all(bytes).and_then(|()| tmp.sync_all()).map_err(|e| e.to_string())?;
-        if policy == OverwritePolicy::Overwrite {
-            return rename_by_handle(&tmp, &target, true).map(|()| WriteOutcome::Written);
+        Ok(Some(file))
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        self.tmp.write_all(bytes).map_err(|e| format!("yazılamadı: {e}"))?;
+        self.unsynced += bytes.len() as u64;
+        if self.unsynced >= SYNC_EVERY {
+            self.unsynced = 0;
+            self.tmp.sync_data().map_err(|e| format!("yazılamadı: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Gives the complete file its name.
+    pub fn finish(mut self) -> Result<WriteOutcome, String> {
+        self.tmp.sync_all().map_err(|e| format!("yazılamadı: {e}"))?;
+        let outcome = self.take_name()?;
+        self.stored = outcome != WriteOutcome::Skipped;
+        Ok(outcome)
+    }
+
+    fn take_name(&self) -> Result<WriteOutcome, String> {
+        if self.policy == OverwritePolicy::Overwrite {
+            return rename_by_handle(&self.tmp, &self.dir.join(&self.name), true).map(|()| WriteOutcome::Written);
         }
         // Without replace the rename itself fails when the name is taken, also by a file that
         // appeared just now.
-        let mut candidate = file_name.to_owned();
+        let mut candidate = self.name.clone();
         for n in 2..=1000 {
-            let target = dir.join(&candidate);
-            match rename_by_handle(&tmp, &target, false) {
+            let target = self.dir.join(&candidate);
+            match rename_by_handle(&self.tmp, &target, false) {
                 Ok(()) if n == 2 => return Ok(WriteOutcome::Written),
                 Ok(()) => return Ok(WriteOutcome::Renamed(candidate)),
                 Err(e) if std::fs::symlink_metadata(&target).is_err() => return Err(e),
-                Err(_) if policy == OverwritePolicy::Skip => return Ok(WriteOutcome::Skipped),
-                Err(_) => candidate = numbered_name(file_name, n),
+                Err(_) if self.policy == OverwritePolicy::Skip => return Ok(WriteOutcome::Skipped),
+                Err(_) => candidate = numbered_name(&self.name, n),
             }
         }
         Err("boş bir dosya adı bulunamadı".into())
-    })();
-    if matches!(result, Err(_) | Ok(WriteOutcome::Skipped)) {
-        let _ = delete_by_handle(&tmp);
     }
-    result
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if !self.stored {
+            let _ = delete_by_handle(&self.tmp);
+        }
+    }
+}
+
+/// Deletes temporary files in `dir` that a power cut left behind. One that is being written right
+/// now is open without delete sharing and stays.
+pub fn remove_leftovers(dir: &Path) {
+    let Ok((_held, real)) = hold_directory(dir) else { return };
+    for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name.to_str().is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(TEMP_SUFFIX));
+        if ours
+            && let Ok(file) = open_for_delete(&entry.path())
+            && file.metadata().is_ok_and(|m| !m.is_dir())
+        {
+            let _ = delete_by_handle(&file);
+        }
+    }
+}
+
+/// Free bytes on the drive of `path` (`C:\…`).
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    let root: Vec<u16> = path.ancestors().last()?.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `root` is NUL-terminated and `free` outlives the call.
+    unsafe { GetDiskFreeSpaceExW(windows::core::PCWSTR(root.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_under_root(
+        parent: &Path,
+        name: &str,
+        root: &Path,
+        bytes: &[u8],
+        policy: OverwritePolicy,
+    ) -> Result<WriteOutcome, String> {
+        let Some(mut file) = Incoming::create(parent, name, root, policy)? else { return Ok(WriteOutcome::Skipped) };
+        for part in bytes.chunks(2) {
+            file.write(part)?;
+        }
+        file.finish()
+    }
 
     #[test]
     fn writes_replace_atomically_and_reject_files_outside_the_root() {
@@ -328,6 +401,18 @@ mod tests {
         assert_eq!(put(b"4", OverwritePolicy::Rename), WriteOutcome::Renamed("ödev (3).txt".into()));
         assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 3);
         assert!(open_under_root(&inside.join(name), &root).is_ok());
+
+        // Broken off half way, or by a power cut: nothing stays behind.
+        let mut half = Incoming::create(&inside, name, &root, OverwritePolicy::Overwrite).unwrap().unwrap();
+        half.write(b"yarim").unwrap();
+        std::fs::write(inside.join(".elab.0011.lktmp"), b"x").unwrap();
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 5);
+        remove_leftovers(&inside);
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 4, "the open one is still needed");
+        drop(half);
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 3);
+        assert_eq!(std::fs::read(inside.join(name)).unwrap(), b"iki");
+        assert!(free_bytes(&inside).is_some_and(|b| b > 0));
 
         // Same call with a folder that resolves elsewhere: refused, and nothing is left behind.
         assert!(write_under_root(&outside, name, &root, b"x", OverwritePolicy::Overwrite).is_err());

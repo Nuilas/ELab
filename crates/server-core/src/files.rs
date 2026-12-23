@@ -5,8 +5,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use elab_proto::messages::{FX_PUT_SKIPPED, FxFileMeta, OverwritePolicy};
@@ -63,13 +65,88 @@ pub struct TransferRow {
     pub text: String,
 }
 
+/// Read from disk and handed on at once while sending.
+pub const SEND_BLOCK_BYTES: u64 = 1024 * 1024;
+/// Largest file a client without `Hello.large_files` takes.
+pub const OLD_CLIENT_MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// A file on the teacher PC on its way to the students. It is read block by block for every PC, so
+/// neither its size nor the number of PCs costs memory (OWASP A04).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalFile {
+    /// Path below the target folder.
+    pub rel: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl LocalFile {
+    /// Reads the file once for its checksum; `None` when `stop` was set meanwhile.
+    pub fn read(rel: String, path: &Path, stop: &AtomicBool) -> std::io::Result<Option<Self>> {
+        let mut source = std::fs::File::open(path)?;
+        let mut block = vec![0u8; SEND_BLOCK_BYTES as usize];
+        let (mut hash, mut size) = (Sha256::new(), 0u64);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let n = source.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&block[..n]);
+            size += n as u64;
+        }
+        Ok(Some(Self { rel, path: path.to_owned(), size, sha256: hex::encode(hash.finalize()) }))
+    }
+
+    /// The next block, given the open file and how much of it is still to be sent.
+    pub fn next_block(&self, source: Option<std::fs::File>, left: u64) -> Result<(std::fs::File, Vec<u8>), String> {
+        let failed = |e: std::io::Error| format!("{}: okunamadı: {e}", self.rel);
+        let source = match source {
+            Some(open) => open,
+            None => std::fs::File::open(&self.path).map_err(failed)?,
+        };
+        let want = left.min(SEND_BLOCK_BYTES);
+        let mut block = Vec::with_capacity(want as usize);
+        (&source).take(want).read_to_end(&mut block).map_err(failed)?;
+        if (block.len() as u64) < want {
+            return Err(format!("{}: gönderilirken değişti", self.rel));
+        }
+        Ok((source, block))
+    }
+}
+
+/// Shared by a job's bookkeeping and the running upload to one PC.
+#[derive(Debug, Default)]
+pub struct Upload {
+    /// Bytes handed to the connection.
+    pub queued: AtomicU64,
+    stop: AtomicBool,
+    /// Files the PC has answered for; what is left of them need not be sent.
+    settled: Mutex<HashSet<String>>,
+}
+
+impl Upload {
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn settled(&self, rel: &str) -> bool {
+        self.settled.lock().is_ok_and(|s| s.contains(rel))
+    }
+}
+
+/// Result of a PC whose upload the teacher stopped.
+pub const STOPPED_TEXT: &str = "durduruldu";
+
 /// Progress of one PC in a [`SendJob`].
 #[derive(Debug)]
 pub struct PcSend {
     files: HashSet<String>,
     bytes: u64,
-    /// Bytes handed to the connection.
-    pub queued: Arc<AtomicU64>,
+    pub upload: Arc<Upload>,
     /// Files the PC has (written, or kept because the name was taken).
     ok: HashSet<String>,
     skipped: usize,
@@ -116,7 +193,7 @@ impl PcSend {
             }
             return TransferRow { phase: TransferPhase::Done, text };
         }
-        let queued = self.queued.load(Ordering::Relaxed);
+        let queued = self.upload.queued.load(Ordering::Relaxed);
         if queued == 0 && self.ok.is_empty() && self.waiting_since.is_none() {
             return TransferRow { phase: TransferPhase::Waiting, text: "sırada".into() };
         }
@@ -151,7 +228,7 @@ impl SendJob {
         let pc = PcSend {
             files: files.iter().map(|(rel, _)| rel.clone()).collect(),
             bytes: files.iter().map(|(_, size)| size).sum(),
-            queued: Arc::default(),
+            upload: Arc::default(),
             ok: HashSet::new(),
             skipped: 0,
             failed: BTreeMap::new(),
@@ -178,6 +255,15 @@ impl SendJob {
             && pc.stopped.is_none()
         {
             pc.stopped = Some(reason.to_owned());
+            pc.upload.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The teacher had enough: PCs that are not finished get nothing more.
+    pub fn cancel(&mut self) {
+        let ids: Vec<String> = self.pcs.keys().cloned().collect();
+        for id in ids {
+            self.stop_pc(&id, STOPPED_TEXT);
         }
     }
 
@@ -197,6 +283,9 @@ impl SendJob {
         if pc.waiting_since.is_some() {
             pc.waiting_since = Some(Instant::now());
         }
+        if let Ok(mut settled) = pc.upload.settled.lock() {
+            settled.insert(rel.to_owned());
+        }
         if ok {
             pc.failed.remove(rel);
             if pc.ok.insert(rel.to_owned()) && rest.ends_with(FX_PUT_SKIPPED) {
@@ -213,7 +302,7 @@ impl SendJob {
 
     /// `(sent, total)` bytes per PC.
     pub fn bytes_by_pc(&self) -> BTreeMap<String, (u64, u64)> {
-        self.pcs.iter().map(|(id, pc)| (id.clone(), (pc.queued.load(Ordering::Relaxed).min(pc.bytes), pc.bytes))).collect()
+        self.pcs.iter().map(|(id, pc)| (id.clone(), (pc.upload.queued.load(Ordering::Relaxed).min(pc.bytes), pc.bytes))).collect()
     }
 
     /// PCs that did not get everything, with the files they still miss.
@@ -620,7 +709,7 @@ mod tests {
             job.add_pc(pc, &files);
         }
         assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Waiting);
-        job.pcs["PC-01"].queued.store(100, Ordering::Relaxed);
+        job.pcs["PC-01"].upload.queued.store(100, Ordering::Relaxed);
         assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Running(Some(99)));
         assert_eq!(job.bytes_by_pc()["PC-01"], (100, 100));
         assert_eq!(job.bytes_by_pc()["PC-02"], (0, 100));
@@ -643,6 +732,42 @@ mod tests {
         assert_eq!(failed.iter().map(|(pc, _)| pc.as_str()).collect::<Vec<_>>(), ["PC-02", "PC-03", "PC-04"]);
         assert_eq!(failed[0].1, HashSet::from([r"Ek\b.txt".to_owned()]));
         assert_eq!(failed[1].1.len(), 2);
+    }
+
+    #[test]
+    fn stopping_keeps_finished_pcs_and_ends_the_other_uploads() {
+        let mut job = SendJob::new("j".into(), "Masaüstü".into(), Vec::new(), OverwritePolicy::Rename);
+        for pc in ["PC-01", "PC-02"] {
+            job.add_pc(pc, &[("a.txt".to_owned(), 1), ("b.txt".to_owned(), 1)]);
+        }
+        job.on_result("PC-01", true, "fx_put:a.txt");
+        assert!(job.pcs["PC-01"].upload.settled("a.txt") && !job.pcs["PC-01"].upload.settled("b.txt"));
+        job.on_result("PC-01", true, "fx_put:b.txt");
+        job.on_result("PC-02", false, "fx_put:a.txt: disk dolu");
+        job.cancel();
+        assert!(!job.is_active());
+        assert_eq!(job.rows()["PC-01"].phase, TransferPhase::Done);
+        assert_eq!(job.rows()["PC-02"], TransferRow { phase: TransferPhase::Failed, text: STOPPED_TEXT.into() });
+        assert!(job.pcs["PC-02"].upload.stopped() && !job.pcs["PC-01"].upload.stopped());
+        assert_eq!(job.failed_pcs()[0].1.len(), 2, "it can be sent again");
+    }
+
+    #[test]
+    fn a_file_is_sent_in_blocks_and_a_change_on_the_way_is_noticed() {
+        let path = std::env::temp_dir().join(format!("elab-send-{}.bin", uuid::Uuid::new_v4()));
+        let bytes: Vec<u8> = (0..SEND_BLOCK_BYTES + 10).map(|i| i as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = LocalFile::read("a.bin".into(), &path, &AtomicBool::new(false)).unwrap().unwrap();
+        assert_eq!((file.size, file.sha256.as_str()), (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)).as_str()));
+        assert!(LocalFile::read("a.bin".into(), &path, &AtomicBool::new(true)).unwrap().is_none());
+
+        let (open, first) = file.next_block(None, file.size).unwrap();
+        let (open, second) = file.next_block(Some(open), 10).unwrap();
+        assert_eq!((first.len() as u64, second.len()), (SEND_BLOCK_BYTES, 10));
+        assert_eq!([first, second].concat(), bytes);
+        assert!(file.next_block(Some(open), 5).unwrap_err().contains("değişti"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(file.next_block(None, 1).is_err());
     }
 
     #[test]

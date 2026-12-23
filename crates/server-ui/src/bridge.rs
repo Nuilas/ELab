@@ -106,6 +106,7 @@ pub enum UiCommand {
     ChangeFiles { host_id: String, op: elab_proto::messages::FxOp },
     SendFiles { to: String, paths: Vec<String>, policy: OverwritePolicy, target_host_ids: Vec<String> },
     RetrySend,
+    StopSend,
     FetchFiles { host_id: String, source_dir: String, names: Vec<String>, out_dir: String },
     OpenLocalFolder { path: String },
     CollectFiles {
@@ -1953,6 +1954,7 @@ async fn apply_ui_command(
         | UiCommand::ChangeFiles { .. }
         | UiCommand::SendFiles { .. }
         | UiCommand::RetrySend
+        | UiCommand::StopSend
         | UiCommand::FetchFiles { .. }
         | UiCommand::CollectFiles { .. } => {
             let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
@@ -1989,6 +1991,8 @@ async fn run_file_command(handle: AppHandle<AppState>, shared: elab_server_core:
             let result = rest::retry_failed_send(&shared).await;
             handle.update(move |ui, _| ui.transfer_dispatched(result));
         }
+        // The answer comes from the transfer itself.
+        UiCommand::StopSend => rest::stop_send(&shared).await,
         UiCommand::FetchFiles { host_id, source_dir, names, out_dir } => {
             let result = rest::fetch_from_pc(&shared, host_id, source_dir, names, out_dir).await;
             handle.update(move |ui, _| ui.transfer_dispatched(result.map(|()| Vec::new())));

@@ -62,6 +62,10 @@ pub struct HelloMsg {
     /// drop these commands without an answer.
     #[serde(default)]
     pub lesson_tools: bool,
+    /// The client writes received files as they arrive. Older clients keep a file in memory and
+    /// refuse one above 200 MB.
+    #[serde(default)]
+    pub large_files: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

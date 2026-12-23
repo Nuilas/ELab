@@ -181,11 +181,11 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
     - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
 18. **Dosyalar** penceresi:
-    - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; 64 MB'tan büyük dosya kırmızı görünmeli ve gönderimi durdurmalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
+    - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; birkaç GB'lık bir dosya gönderilir (dondurma açıkken yer yetmezse o PC nedenini yazmalı), "Gönderimi durdur" denince öğrencide yarım dosya kalmamalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
     - Tüm sınıf: kaydet uyarısı açıkken ve kapalıyken 5'ten fazla PC'den toplanır; "Alınanları aç" doğru klasörü açar.
     - Tek PC: diskinde gezilir, dosya iki yöne sürüklenir, klasör oluşturulur, adı değiştirilir, silinir. Öğrencide "Öğretmen dosyalarına erişiyor" görünür. `C:\Windows` ve `C:\Program Files` listede olmamalı.
     - Windows Gezgini'nden sağ bölmeye dosya bırakılır.
-19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB, toplam 4 GB; aynı anda 4 PC).
+19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (gönderme: en çok 500 dosya, boyut sınırı yok; toplama: 500 dosya, PC başına 200 MB, toplam 4 GB, aynı anda 4 PC).
 20. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır. Ardından kanal Kararlı yapılır: "Kararlı sürüme geç" önce öğretmen ELab'ını, sonra öğrenci PC'lerini son kararlı sürüme indirmeli; kayıtlı PC'ler ve ayarlar yerinde kalmalı.
 
 **F. Ders araçları** (öğrenci programı da yeni sürüm olmalı)
