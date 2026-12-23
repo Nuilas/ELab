@@ -5,11 +5,11 @@
 #define MyAppName "ELab"
 #ifndef MyAppVersion
   ; Varsayılan; release.yml `ISCC /DMyAppVersion=<etiket sürümü>` ile ezer.
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0-beta.1"
 #endif
 #ifndef MyAppNumVersion
   ; Dosya sürüm bilgisi yalnız sayısal olabilir; beta etiketinde (0.3.0-beta.1) "0.3.0" geçirilir.
-  #define MyAppNumVersion "0.2.0"
+  #define MyAppNumVersion "0.3.0"
 #endif
 #define MyAppURL "https://github.com/Nuilas/ELab"
 

@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.1] - 2026-12-24
+
 ### Eklendi
 
 - Öğrencilere her boyutta dosya gönderilebiliyor; öğrenci bilgisayarları da güncellenince 200 MB'tan büyükler gider.
