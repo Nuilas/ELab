@@ -119,7 +119,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(theme.h_divider("div-title-bar"))
         .child(shell::command_bar(s, &theme))
         .child(theme.h_divider("div-ribbon"))
-        .child(shell::filter_row(s, columns, &theme))
+        .child(shell::filter_row(s, columns, area, &theme))
         .child(body);
 
     // The two big windows shrink with a low main window instead of running out of it.
@@ -394,6 +394,7 @@ const SCENES: &[Scene] = &[
     ("timer", |s: &mut AppState| s.open_tool(class::Tool::Timer)),
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
     ("shortcuts", |s: &mut AppState| s.open_tool(class::Tool::Shortcuts)),
+    ("two-pcs", |s: &mut AppState| s.pcs.truncate(2)),
     ("empty", |s: &mut AppState| s.pcs.clear()),
     #[cfg(any(test, debug_assertions))]
     ("new-lab", AppState::forget_lab),
@@ -520,6 +521,29 @@ mod tests {
         assert!(rt.find("mcp-banner").is_some());
         assert!(rt.find("pc-PC-01").is_some());
         assert!(rt.find("pc-PC-04").is_some());
+    }
+
+    /// Pressing again without moving the mouse must do the same thing again.
+    #[test]
+    fn card_size_buttons_stay_under_the_mouse() {
+        let mut rt = headless_rt();
+        rt.state.pcs.truncate(2);
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let (x, y) = rt.find("card-smaller").unwrap();
+        let mut columns = Vec::new();
+        for _ in 0..3 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(1.0);
+            columns.push(rt.state.prefs.columns);
+            assert_eq!(rt.find("card-smaller"), Some((x, y)));
+        }
+        assert!(columns[0] > 1 && columns.is_sorted_by(|a, b| a < b), "{columns:?}");
+        click(&mut rt, "card-fit");
+        assert_eq!(rt.state.prefs.columns, 0);
     }
 
     #[test]

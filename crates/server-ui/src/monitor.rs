@@ -21,6 +21,8 @@ const CARD_MAX_W: f32 = 420.0;
 const CARD_ROLL_W: f32 = 200.0;
 const CARD_BODY_H: f32 = 48.0;
 const MAX_COLUMNS: usize = 12;
+/// A step in card size that is smaller than this cannot be seen.
+const VISIBLE_STEP: f32 = 0.92;
 
 const ROOM_GAP: f32 = 14.0;
 const ROOM_BODY_H: f32 = 30.0;
@@ -58,6 +60,19 @@ pub(crate) fn columns(s: &AppState, cards: usize, area: Area) -> usize {
         0 => auto_columns(cards, area),
         n => n.min(MAX_COLUMNS),
     }
+}
+
+/// Columns for the next smaller cards. Few PCs in a wide window have the same largest card with
+/// one, two or three columns, so one column more is not always a smaller card.
+pub(crate) fn smaller_step(columns: usize, area: Area) -> Option<usize> {
+    let now = card_width(area.w, columns);
+    (columns + 1..=MAX_COLUMNS).find(|&n| card_width(area.w, n) <= now * VISIBLE_STEP)
+}
+
+/// Columns for the next larger cards.
+pub(crate) fn larger_step(columns: usize, area: Area) -> Option<usize> {
+    let now = card_width(area.w, columns);
+    (1..columns).rev().find(|&n| card_width(area.w, n) * VISIBLE_STEP >= now)
 }
 
 impl AppState {
@@ -683,5 +698,25 @@ mod tests {
         let crowd = auto_columns(60, area);
         assert!(card_width(area.w, crowd) >= CARD_ROLL_W, "too many to fit: a readable size, and scrolling");
         assert!(auto_columns(5, Area { w: 80.0, h: 40.0 }) >= 1);
+    }
+
+    #[test]
+    fn every_size_step_can_be_seen() {
+        for w in [560.0, 950.0, 1230.0, 1580.0, 2200.0, 3500.0] {
+            let area = Area { w, h: 700.0 };
+            assert!(smaller_step(auto_columns(2, area), area).is_some(), "{w}: two PCs can be made smaller");
+            for n in 1..=MAX_COLUMNS {
+                let now = card_width(w, n);
+                if let Some(to) = smaller_step(n, area) {
+                    assert!(to > n && card_width(w, to) < now * 0.95, "{w}: {n} -> {to}");
+                    assert!(larger_step(to, area).is_some(), "{w}: the way back from {to}");
+                }
+                if let Some(to) = larger_step(n, area) {
+                    assert!(to < n && card_width(w, to) * 0.95 > now, "{w}: {n} -> {to}");
+                }
+            }
+            assert_eq!(larger_step(1, area), None);
+            assert_eq!(smaller_step(MAX_COLUMNS, area), None);
+        }
     }
 }

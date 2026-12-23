@@ -10,6 +10,7 @@ use rune_kit_core::{State, TextInput};
 use crate::class::{MenuKind, NetSwitch, SwitchState, Tool, clock};
 use crate::icons;
 use crate::model::{AppState, FilterKind, MonitorLayout, PcStatus, PowerConfirmAction};
+use crate::monitor::{Area, larger_step, smaller_step};
 use crate::source_capture::SourceKind;
 use crate::theme::AppTheme;
 
@@ -305,7 +306,24 @@ fn chip(s: &AppState, kind: FilterKind, label: &str, count: usize, theme: &AppTh
     k.surface_state(b, State::Rest, bg, c.hover, c.pressed, true)
 }
 
-pub(crate) fn filter_row(s: &AppState, columns: usize, theme: &AppTheme) -> El {
+/// Makes the cards one step smaller or larger; without a step left it stays in its place, dimmed.
+fn size_btn(key: &'static str, ic: &'static rune::Icon, label: &str, to: Option<usize>, theme: &AppTheme) -> El {
+    match to {
+        Some(columns) => icon_btn(key, ic, label, false, theme, move |st| st.set_columns(columns)),
+        None => row()
+            .key(key)
+            .role("button")
+            .label(label.to_owned())
+            .help(label.to_owned())
+            .disabled(true)
+            .size(28.0, 28.0)
+            .center()
+            .layer_opacity(0.4)
+            .child(icon(ic, 15.0).color(theme.kit.c.text_muted)),
+    }
+}
+
+pub(crate) fn filter_row(s: &AppState, columns: usize, area: Area, theme: &AppTheme) -> El {
     let (k, c) = (&theme.kit, &theme.kit.c);
     let count = |f: &dyn Fn(&crate::model::PcEntry) -> bool| s.pcs.iter().filter(|p| f(p)).count();
     let on = count(&|p| p.is_on());
@@ -368,16 +386,15 @@ pub(crate) fn filter_row(s: &AppState, columns: usize, theme: &AppTheme) -> El {
     let mut right = row().gap(2.0).center_y();
     match view {
         MonitorLayout::Screens => {
-            let auto = s.prefs.columns == 0;
-            right = right
-                .child(icon_btn("card-smaller", &icons::MINUS, "Kartları küçült", false, theme, move |st| st.set_columns(columns + 1)))
-                .child(icon_btn("card-larger", &icons::ADD, "Kartları büyüt", false, theme, move |st| {
-                    st.set_columns(columns.saturating_sub(1).max(1));
-                }));
-            if !auto {
+            // Left of the two buttons: the row is held at its right end, so on their other side it
+            // would push them away from under the mouse between two presses.
+            if s.prefs.columns != 0 {
                 right = right.child(text_btn("card-fit", "Sığdır", Tone::Normal, theme, |st| st.set_columns(0)));
             }
-            right = right.child(theme.v_divider(18.0, 5.0));
+            right = right
+                .child(size_btn("card-smaller", &icons::MINUS, "Kartları küçült", smaller_step(columns, area), theme))
+                .child(size_btn("card-larger", &icons::ADD, "Kartları büyüt", larger_step(columns, area), theme))
+                .child(theme.v_divider(18.0, 5.0));
         }
         MonitorLayout::Room => {
             right = right
