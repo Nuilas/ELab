@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Çıkarıldı
+
+- Ayarlar menüsünde dışarı taşan "Aktif" yazısı; süren güncelleme Güncelleme ve yedek sayfasında görünüyor.
+
 ## [0.3.0-beta.1] - 2026-12-24
 
 ### Eklendi

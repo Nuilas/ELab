@@ -1393,12 +1393,6 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
     let c = &k.c;
     let sp = SettingsPalette::for_mode(dark);
     let enroll_badge = s.enroll_open.then_some(("Açık", BadgeVariant::Accent));
-    let maint_badge = s
-        .update_job
-        .as_ref()
-        .filter(|j| !j.is_finished())
-        .map(|_| ("Aktif", BadgeVariant::Warning));
-
     let alarm_cnt = s.alarm_ids().len();
     let alarm_badge = (alarm_cnt > 0).then_some(("Alarm", BadgeVariant::Danger));
     type NavSpec<'a> = (SettingsTab, &'static rune::Icon, Option<(&'a str, BadgeVariant)>);
@@ -1410,7 +1404,7 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         (SettingsTab::Freeze, &icons::SNOW, alarm_badge),
         (SettingsTab::Restrictions, &icons::SITES, None),
         (SettingsTab::Security, &icons::KEY, None),
-        (SettingsTab::Maintenance, &icons::REFRESH, maint_badge),
+        (SettingsTab::Maintenance, &icons::REFRESH, None),
         (SettingsTab::Audit, &icons::LIST, None),
     ];
 
