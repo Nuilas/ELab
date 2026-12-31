@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.2] - 2026-12-31
+
 ### Düzeltildi
 
 - Uykudan uyanan öğrenci bilgisayarı yeniden bağlanıp tekrar çevrimiçi oluyor.
