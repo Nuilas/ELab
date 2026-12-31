@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Düzeltildi
+
+- Uygulama ilk açıldığında ekranı kaplayarak (büyütülmüş) ve varsayılan olarak açık temayla başlıyor.
+
 ## [0.3.0-beta.5] - 2026-12-31
 
 ### Eklendi

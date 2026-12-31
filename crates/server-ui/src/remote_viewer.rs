@@ -301,7 +301,8 @@ mod win_impl {
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
         ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindowVisible, KillTimer,
         LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, MoveWindow, PostQuitMessage, RegisterClassW,
-        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+        SW_SHOWNA,
         SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
         TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
         WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -1516,12 +1517,14 @@ mod win_impl {
             }
             let my_pid = GetCurrentProcessId();
             let mut applied: HashSet<isize> = HashSet::new();
+            let mut maximized_once = false;
 
             struct EnumState<'a> {
                 pid: u32,
                 big: HICON,
                 small: HICON,
                 applied: &'a mut HashSet<isize>,
+                maximized_once: &'a mut bool,
             }
 
             unsafe extern "system" fn enum_cb(
@@ -1559,6 +1562,10 @@ mod win_impl {
                             if let Some(colors) = initial_colors {
                                 apply_window_frame_theme(hwnd, colors);
                             }
+                            if !*st.maximized_once {
+                                *st.maximized_once = true;
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
                             if !st.big.0.is_null() {
                                 let _ = SendMessageW(
                                     hwnd,
@@ -1589,7 +1596,13 @@ mod win_impl {
                     )))
                     .as_bool()
                 });
-                let mut state = EnumState { pid: my_pid, big, small, applied: &mut applied };
+                let mut state = EnumState {
+                    pid: my_pid,
+                    big,
+                    small,
+                    applied: &mut applied,
+                    maximized_once: &mut maximized_once,
+                };
                 let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState<'_> as isize));
                 // Poll every 10 ms right after startup so the EXE icon replaces Rune's default
                 // window icon immediately; then relax to 1 s in case the window is reopened from tray.

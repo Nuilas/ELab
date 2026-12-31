@@ -41,10 +41,10 @@ impl QuickTarget {
 
 /// How the teacher set up the window, and saved lists. Kept apart from `config.json`: if the file
 /// cannot be read only these comforts are lost, never the start of the server.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TeacherPrefs {
-    /// `None`: like Windows.
+    /// `None`: like Windows, `Some(false)`: light (default), `Some(true)`: dark.
     pub dark: Option<bool>,
     /// `screens`, `room` or `list`.
     pub view: String,
@@ -59,6 +59,22 @@ pub struct TeacherPrefs {
     pub groups: BTreeMap<String, Vec<String>>,
     /// The teacher has named the lab; until then the main screen asks for it.
     pub lab_named: bool,
+}
+
+impl Default for TeacherPrefs {
+    fn default() -> Self {
+        Self {
+            dark: Some(false),
+            view: String::new(),
+            columns: 0,
+            panel_hidden: false,
+            quick: Vec::new(),
+            lock_notes: Vec::new(),
+            messages: Vec::new(),
+            groups: BTreeMap::new(),
+            lab_named: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +92,6 @@ mod tests {
     #[test]
     fn prefs_of_another_version_stay_readable() {
         let p: TeacherPrefs = serde_json::from_str(r#"{"view":"room","yeni_alan":1}"#).unwrap();
-        assert_eq!((p.view.as_str(), p.dark, p.columns), ("room", None, 0));
+        assert_eq!((p.view.as_str(), p.dark, p.columns), ("room", Some(false), 0));
     }
 }
