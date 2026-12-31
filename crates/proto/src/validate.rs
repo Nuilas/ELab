@@ -431,6 +431,34 @@ pub fn is_safe_message_url(url: &str) -> bool {
         && !lower.chars().any(char::is_whitespace)
 }
 
+pub const EXEC_MAX_ARGS: usize = 64;
+pub const EXEC_MAX_ARG_LEN: usize = 1024;
+pub const EXEC_MAX_PROGRAM_LEN: usize = 260;
+pub const EXEC_MAX_TIMEOUT_S: u16 = 300;
+
+/// Validates a direct `program` + `args` command invocation (`Command::new(..).args(..)`).
+pub fn validate_exec(program: &str, args: &[String], timeout_s: u16) -> Result<(), &'static str> {
+    let prog = program.trim();
+    if prog.is_empty() {
+        return Err("program adı boş olamaz");
+    }
+    if prog.len() > EXEC_MAX_PROGRAM_LEN || prog.chars().any(|c| c.is_control()) {
+        return Err("program adı geçersiz");
+    }
+    if args.len() > EXEC_MAX_ARGS {
+        return Err("çok fazla argüman");
+    }
+    for a in args {
+        if a.len() > EXEC_MAX_ARG_LEN || a.contains('\0') {
+            return Err("argüman geçersiz veya çok uzun");
+        }
+    }
+    if timeout_s == 0 || timeout_s > EXEC_MAX_TIMEOUT_S {
+        return Err("zaman aşımı 1–300 saniye arasında olmalı");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

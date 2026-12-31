@@ -168,7 +168,11 @@ struct PersistedConfig {
     emergency_hotkey: String,
     emergency_hash: String,
     unlock_on_disconnect: bool,
+    mcp_enabled: bool,
+    mcp_bind: String,
+    mcp_port: u16,
     mcp_screenshot_enabled: bool,
+    mcp_exec_enabled: bool,
     broadcast_fps: u32,
     broadcast_mode: crate::broadcast::BroadcastMode,
     sites_version: u64,
@@ -183,7 +187,11 @@ impl Default for PersistedConfig {
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
             unlock_on_disconnect: true,
+            mcp_enabled: false,
+            mcp_bind: "127.0.0.1".into(),
+            mcp_port: 7081,
             mcp_screenshot_enabled: false,
+            mcp_exec_enabled: false,
             broadcast_fps: 30,
             broadcast_mode: crate::broadcast::BroadcastMode::Auto,
             sites_version: 0,
@@ -279,7 +287,15 @@ impl ServerStore {
             hub.emergency_hotkey = cfg.emergency_hotkey;
             hub.emergency_hash = cfg.emergency_hash;
             hub.unlock_on_disconnect = cfg.unlock_on_disconnect;
+            hub.mcp_enabled = cfg.mcp_enabled;
+            if !cfg.mcp_bind.trim().is_empty() {
+                hub.mcp_bind = cfg.mcp_bind;
+            }
+            if cfg.mcp_port > 0 {
+                hub.mcp_port = cfg.mcp_port;
+            }
             hub.mcp_screenshot_enabled = cfg.mcp_screenshot_enabled;
+            hub.mcp_exec_enabled = cfg.mcp_exec_enabled;
             hub.broadcast_fps = crate::broadcast::normalize_broadcast_fps(cfg.broadcast_fps);
             hub.broadcast_mode = cfg.broadcast_mode;
             hub.sites_version = cfg.sites_version;
@@ -327,13 +343,21 @@ impl ServerStore {
         write_atomic(&self.dir.join(PREFS_FILE), &encode_json(prefs)?)
     }
 
+    pub fn save_mcp_token(&self, token: &str) -> std::io::Result<()> {
+        write_atomic(&self.dir.join("mcp.token"), token.as_bytes())
+    }
+
     pub fn save_state(&self, hub: &ServerHub) -> std::io::Result<()> {
         let cfg = PersistedConfig {
             lab_name: hub.lab_name.clone(),
             emergency_hotkey: hub.emergency_hotkey.clone(),
             emergency_hash: hub.emergency_hash.clone(),
             unlock_on_disconnect: hub.unlock_on_disconnect,
+            mcp_enabled: hub.mcp_enabled,
+            mcp_bind: hub.mcp_bind.clone(),
+            mcp_port: hub.mcp_port,
             mcp_screenshot_enabled: hub.mcp_screenshot_enabled,
+            mcp_exec_enabled: hub.mcp_exec_enabled,
             broadcast_fps: crate::broadcast::normalize_broadcast_fps(hub.broadcast_fps),
             broadcast_mode: hub.broadcast_mode,
             sites_version: hub.sites_version,

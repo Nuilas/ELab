@@ -5,6 +5,11 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Ayarlar'a MCP sekmesi eklendi; HTTP MCP sunucusunun adresi, portu, token şifresi ve izinleri ayarlanabiliyor.
+- mTLS üzerinden sabit argümanlı komut çalıştırma eklendi; MCP üzerinden açık olsa bile her komut öğretmen onayı ister.
+
 ## [0.3.0-beta.4] - 2026-12-31
 
 ### Eklendi

@@ -226,6 +226,14 @@ pub fn install_main_window_icon_watcher() {
     }
 }
 
+/// Copies a UTF-8 string into the Windows clipboard (`CF_UNICODETEXT`).
+pub fn copy_text_to_clipboard(text: &str) {
+    #[cfg(windows)]
+    win_impl::copy_text_to_clipboard(text);
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
 /// Synchronizes the main window's Win32 DWM title bar and outer border with the active theme.
 /// No-op when `colors` has not changed since the last application.
 #[cfg(windows)]
@@ -278,9 +286,11 @@ mod win_impl {
         SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, SetFocus,
@@ -847,6 +857,30 @@ mod win_impl {
         let x = (raw & 0xFFFF) as i16 as i32;
         let y = ((raw >> 16) & 0xFFFF) as i16 as i32;
         (x, y)
+    }
+
+    pub(super) fn copy_text_to_clipboard(text: &str) {
+        const CF_UNICODETEXT: u32 = 13;
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(
+                        CF_UNICODETEXT,
+                        Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                    );
+                }
+            }
+            let _ = CloseClipboard();
+        }
     }
 
     fn read_clipboard_text(hwnd: HWND) -> Option<String> {

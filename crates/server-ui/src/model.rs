@@ -24,6 +24,7 @@ pub enum SettingsTab {
     Freeze,
     Restrictions,
     Security,
+    Mcp,
     Maintenance,
     Audit,
 }
@@ -36,6 +37,7 @@ impl SettingsTab {
             Self::Freeze => "Dondurma",
             Self::Restrictions => "Kısıtlamalar",
             Self::Security => "Güvenlik",
+            Self::Mcp => "MCP",
             Self::Maintenance => "Güncelleme ve yedek",
             Self::Audit => "İşlem kayıtları",
         }
@@ -342,7 +344,17 @@ pub struct AppState {
     pub enroll_open: bool,
     pub enroll_code: String,
     pub unlock_on_disconnect: bool,
+    pub mcp_enabled: bool,
+    pub mcp_bind: String,
+    pub mcp_port: u16,
+    pub mcp_bind_edit: TextEdit,
+    pub mcp_port_edit: TextEdit,
+    pub mcp_token: String,
+    pub mcp_token_edit: TextEdit,
+    pub mcp_token_visible: bool,
+    pub mcp_status: String,
     pub mcp_screenshot_enabled: bool,
+    pub mcp_exec_enabled: bool,
     pub broadcast_fps: u32,
     pub broadcast_mode: elab_server_core::broadcast::BroadcastMode,
     pub emergency_configured: bool,
@@ -423,7 +435,25 @@ impl AppState {
             enroll_open: false,
             enroll_code: "------".into(),
             unlock_on_disconnect: true,
+            mcp_enabled: false,
+            mcp_bind: "127.0.0.1".into(),
+            mcp_port: 7081,
+            mcp_bind_edit: {
+                let mut e = TextEdit::default();
+                e.text = "127.0.0.1".into();
+                e
+            },
+            mcp_port_edit: {
+                let mut e = TextEdit::default();
+                e.text = "7081".into();
+                e
+            },
+            mcp_token: String::new(),
+            mcp_token_edit: TextEdit::default(),
+            mcp_token_visible: false,
+            mcp_status: "Kapalı".into(),
             mcp_screenshot_enabled: false,
+            mcp_exec_enabled: false,
             broadcast_fps: 30,
             broadcast_mode: elab_server_core::broadcast::BroadcastMode::Auto,
             emergency_configured: false,
@@ -1233,6 +1263,74 @@ impl AppState {
                 broadcast_mode: self.broadcast_mode,
             });
         }
+    }
+
+    pub fn save_mcp_settings(&mut self) {
+        let bind = self.mcp_bind_edit.text.trim().to_owned();
+        let port: u16 = match self.mcp_port_edit.text.trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.status_banner = Some("MCP portu 1–65535 arasında geçerli bir sayı olmalı.".into());
+                return;
+            }
+        };
+        if let Err(e) = elab_server_core::mcp_http::parse_mcp_addr(&bind, port) {
+            self.status_banner = Some(e);
+            return;
+        }
+        let token_raw = self.mcp_token_edit.text.trim().to_owned();
+        let new_token = if token_raw.is_empty() {
+            None
+        } else {
+            if let Err(e) = elab_server_core::mcp_http::validate_mcp_token(&token_raw) {
+                self.status_banner = Some(e.into());
+                return;
+            }
+            Some(token_raw)
+        };
+        self.mcp_bind = bind.clone();
+        self.mcp_port = port;
+        if let Some(ref t) = new_token {
+            self.mcp_token = t.clone();
+        }
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::SaveMcpSettings {
+                enabled: self.mcp_enabled,
+                bind,
+                port,
+                new_token,
+                exec_enabled: self.mcp_exec_enabled,
+                screenshot_enabled: self.mcp_screenshot_enabled,
+            });
+        } else {
+            self.mcp_status = if self.mcp_enabled {
+                format!("Önizleme: {}:{}/mcp", self.mcp_bind, self.mcp_port)
+            } else {
+                "Kapalı".into()
+            };
+        }
+        self.status_banner = Some("MCP ayarları kaydedildi.".into());
+    }
+
+    pub fn toggle_mcp_enabled(&mut self) {
+        self.mcp_enabled = !self.mcp_enabled;
+        self.save_mcp_settings();
+    }
+
+    pub fn toggle_mcp_exec_enabled(&mut self) {
+        self.mcp_exec_enabled = !self.mcp_exec_enabled;
+        self.save_mcp_settings();
+    }
+
+    pub fn regenerate_mcp_token(&mut self) {
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::RegenerateMcpToken);
+        } else {
+            let t = "preview-token-0123456789abcdef0123456789".to_owned();
+            self.mcp_token = t.clone();
+            self.mcp_token_edit.text = t;
+        }
+        self.status_banner = Some("MCP şifresi/token yenilendi.".into());
     }
 
     pub fn cancel_update_job(&mut self) {

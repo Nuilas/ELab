@@ -51,7 +51,7 @@ pub const MAX_BACKUP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MCP_ALLOWED_ACTIONS: &[&str] = &[
     "lock", "unlock", "message", "wake", "bench", "shutdown", "reboot", "show_start",
     "show_stop", "freeze_on", "freeze_off", "usb_block", "usb_unblock", "internet_off",
-    "internet_on", "sites_on", "sites_off", "sites_check",
+    "internet_on", "sites_on", "sites_off", "sites_check", "exec",
 ];
 
 /// Complete set of implemented `/api/actions` verbs. Unknown action names are rejected with
@@ -61,7 +61,7 @@ const KNOWN_ACTIONS: &[&str] = &[
     "show_stop", "freeze_setup", "freeze_on", "freeze_off", "freeze_volumes",
     "freeze_commit", "freeze_exclude", "freeze_teardown", "folder_clear", "usb_block",
     "usb_unblock", "internet_off", "internet_on", "sites_on", "sites_off",
-    "sites_check", "uninstall",
+    "sites_check", "uninstall", "exec",
 ];
 
 /// MCP actions that always wait for teacher approval, regardless of target count (plan.md §8, §9.2).
@@ -69,7 +69,7 @@ const KNOWN_ACTIONS: &[&str] = &[
 /// (`list_hosts`), which may try to talk it into unlocking a PC.
 const MCP_APPROVAL_ACTIONS: &[&str] = &[
     "shutdown", "reboot", "freeze_on", "freeze_off", "show_start", "unlock", "internet_on",
-    "usb_unblock", "sites_off",
+    "usb_unblock", "sites_off", "exec",
 ];
 
 #[derive(Clone)]
@@ -232,7 +232,7 @@ async fn get_info(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Jso
     }))
 }
 
-async fn get_hosts(
+pub(crate) async fn get_hosts(
     State(st): State<SharedHub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<crate::hub::HostRecord>>, StatusCode> {
@@ -303,7 +303,7 @@ pub async fn revoke_live_host(st: &SharedHub, actor: &str, id: &str) -> Result<(
     Ok(())
 }
 
-async fn get_screenshot(
+pub(crate) async fn get_screenshot(
     State(st): State<SharedHub>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -434,7 +434,7 @@ async fn close_enroll(State(st): State<SharedHub>, headers: HeaderMap) -> Result
 }
 
 #[derive(Deserialize)]
-struct ActionReq {
+pub(crate) struct ActionReq {
     action: String,
     targets: TargetSelector,
     #[serde(default)]
@@ -592,6 +592,26 @@ fn validate_action_params(action: &str, params: &serde_json::Value) -> Result<()
                 Err("bench için op lock | thumb | screenshot olmalı")
             }
         }
+        "exec" => {
+            let program = params
+                .get("program")
+                .and_then(|v| v.as_str())
+                .ok_or("exec için program zorunludur")?;
+            let args: Vec<String> = match params.get("args") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or("exec args yalnız metin dizisi olmalı"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("exec args dizi olmalı"),
+            };
+            let timeout_s = params
+                .get("timeout_s")
+                .and_then(|v| v.as_u64())
+                .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+                .unwrap_or(30);
+            elab_proto::validate::validate_exec(program, &args, timeout_s)
+        }
         _ => Ok(()),
     }
 }
@@ -706,6 +726,24 @@ fn build_client_action(
         "uninstall" => Some(ClientAction::Uninstall {
             restore: params.get("restore").and_then(|v| v.as_bool()).unwrap_or(false),
         }),
+        "exec" => {
+            let program = params.get("program").and_then(|v| v.as_str())?.trim().to_owned();
+            let args = params
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_s = params
+                .get("timeout_s")
+                .and_then(|v| v.as_u64())
+                .map(|n| u16::try_from(n).unwrap_or(30).clamp(1, elab_proto::validate::EXEC_MAX_TIMEOUT_S))
+                .unwrap_or(30);
+            Some(ClientAction::Exec { program, args, timeout_s })
+        }
         _ => None,
     }
 }
@@ -902,7 +940,7 @@ async fn dispatch_live_action(
     (dispatched, offline)
 }
 
-async fn post_action(
+pub(crate) async fn post_action(
     State(st): State<SharedHub>,
     headers: HeaderMap,
     Json(req): Json<ActionReq>,
@@ -920,6 +958,13 @@ async fn post_action(
             hub.audit.record(actor.clone(), "mcp.forbidden_action", vec![], &req.action);
             st.persist(&hub);
             return Err(api_err(StatusCode::FORBIDDEN, "bu işlem MCP'ye kapalı"));
+        }
+
+        // Opt-in gate: MCP cannot invoke `exec` unless explicitly enabled in Ayarlar -> MCP.
+        if role == AuthRole::Mcp && req.action == "exec" && !hub.mcp_exec_enabled {
+            hub.audit.record(actor.clone(), "mcp.forbidden_exec", vec![], "disabled");
+            st.persist(&hub);
+            return Err(api_err(StatusCode::FORBIDDEN, "komut çalıştırma MCP'ye kapalı (Ayarlar → MCP)"));
         }
 
         // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled` via `bench` thumb/screenshot.
@@ -987,7 +1032,7 @@ async fn post_action(
     ))
 }
 
-async fn get_alerts(
+pub(crate) async fn get_alerts(
     State(st): State<SharedHub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<crate::hub::AlertRecord>>, StatusCode> {
@@ -1008,7 +1053,7 @@ async fn get_audit(
     Ok(Json(hub.audit.recent(200).to_vec()))
 }
 
-async fn get_sites(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Json<serde_json::Value>, StatusCode> {
+pub(crate) async fn get_sites(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Json<serde_json::Value>, StatusCode> {
     let hub = st.hub.lock().await;
     authenticate(&headers, &hub)?;
     Ok(Json(serde_json::json!({ "version": hub.sites_version, "domains": hub.blocked_sites })))

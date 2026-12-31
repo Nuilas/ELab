@@ -291,6 +291,7 @@ pub fn client_action_short_name(action: &ClientAction) -> &'static str {
         ClientAction::CloseApps => "close_apps",
         ClientAction::Mute { on: true } => "mute",
         ClientAction::Mute { on: false } => "unmute",
+        ClientAction::Exec { .. } => "exec",
     }
 }
 

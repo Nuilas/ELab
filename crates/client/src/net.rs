@@ -608,6 +608,9 @@ pub fn execute_command(
                 Err(failures.join("; "))
             }
         }
+        ClientAction::Exec { program, args, timeout_s } => {
+            exec_direct_command(&program, &args, timeout_s)
+        }
     };
 
     match outcome {
@@ -617,6 +620,84 @@ pub fn execute_command(
 }
 
 const UPDATE_RX_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn exec_direct_command(program: &str, args: &[String], timeout_s: u16) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    elab_proto::validate::validate_exec(program, args, timeout_s).map_err(str::to_owned)?;
+    let mut cmd = Command::new(program.trim());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("komut başlatılamadı ({program}): {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(32 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(timeout_s));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).trim().to_owned();
+    let err_text = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+    if !err_text.is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n[stderr]\n");
+        }
+        combined.push_str(&err_text);
+    }
+    // Cap returned text to fit comfortably inside the control frame header.
+    let max_chars = 3500usize;
+    if combined.chars().count() > max_chars {
+        combined = combined.chars().take(max_chars).collect::<String>() + "…";
+    }
+    if timed_out {
+        return Err(format!("zaman aşımı ({timeout_s} sn)\n{combined}"));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let msg = if combined.is_empty() {
+        format!("[çıkış={code}]")
+    } else {
+        format!("[çıkış={code}]\n{combined}")
+    };
+    if code == 0 { Ok(msg) } else { Err(msg) }
+}
 
 #[derive(Deserialize)]
 struct UpdateDataHeader {

@@ -220,6 +220,12 @@ pub enum ClientAction {
     /// about unsaved work.
     CloseApps,
     Mute { on: bool },
+    /// Runs an approved command with fixed arguments (never shell-joined).
+    Exec {
+        program: String,
+        args: Vec<String>,
+        timeout_s: u16,
+    },
 }
 
 impl ClientAction {

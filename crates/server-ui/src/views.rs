@@ -441,6 +441,7 @@ fn settings_tab_matches(tab: SettingsTab, query: &str) -> bool {
         SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp kvkk gizlilik",
         SettingsTab::Enroll => "kayıt kaldırma istemci kod pin pc",
         SettingsTab::Security => "güvenlik ca sertifika parmak izi anahtar",
+        SettingsTab::Mcp => "mcp ai ajan yapay zeka port adres token şifre auth exec komut ssh",
         SettingsTab::Maintenance => "güncelleme yedek sürüm github kanal test kararlı yeniden başlat backup",
         SettingsTab::Audit => "denetim kayıt log geçmiş olay",
     };
@@ -1233,6 +1234,184 @@ fn client_update_card(job: &UpdateJobSummary, sp: SettingsPalette, k: &Kit) -> E
     card
 }
 
+fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+    let c = &k.c;
+    let url = format!("http://{}:{}/mcp", s.mcp_bind, s.mcp_port);
+    let tok_display = if s.mcp_token_visible {
+        s.mcp_token.clone()
+    } else if s.mcp_token.is_empty() {
+        "—".into()
+    } else {
+        "•".repeat(24)
+    };
+    let is_public = s.mcp_bind.trim() == "0.0.0.0" || s.mcp_bind.trim() == "::";
+
+    let mut card = col()
+        .w_full()
+        .gap(10.0)
+        .child(settings_group_title("MCP Sunucusu (AI Ajan)", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "HTTP MCP sunucusu",
+                    format!("Durum: {} · Uç nokta: {url}", s.mcp_status),
+                    Switch::new(s.mcp_enabled)
+                        .label(if s.mcp_enabled { "Açık" } else { "Kapalı" })
+                        .on_toggle(AppState::toggle_mcp_enabled)
+                        .build(k)
+                        .key("sw-mcp-enabled"),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Dinleme adresi",
+                    "Varsayılan 127.0.0.1 (yalnız bu bilgisayar). Ağdan erişim için LAN IP yazın.",
+                    TextInput::new(&s.mcp_bind_edit)
+                        .text_style(k.ty.small)
+                        .placeholder("127.0.0.1")
+                        .label("MCP adresi")
+                        .width(None)
+                        .on_edit(|st: &mut AppState| &mut st.mcp_bind_edit)
+                        .build(k)
+                        .w(160.0)
+                        .key("inp-mcp-bind"),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Port",
+                    "AI ajanın bağlanacağı TCP portu (varsayılan 7081).",
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.mcp_port_edit)
+                                .text_style(k.ty.small)
+                                .placeholder("7081")
+                                .label("MCP portu")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.mcp_port_edit)
+                                .build(k)
+                                .w(90.0)
+                                .key("inp-mcp-port"),
+                        )
+                        .child(
+                            Button::new("Kaydet")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::save_mcp_settings)
+                                .build(k)
+                                .key("btn-mcp-save"),
+                        ),
+                    k,
+                )),
+        );
+
+    if is_public {
+        card = card.child(
+            Callout::new()
+                .variant(CalloutVariant::Neutral)
+                .title("Genel ağ dinleme uyarısı")
+                .description("0.0.0.0 tüm ağ arayüzlerinden bağlantı kabul eder. Güçlü bir şifre/token kullanın ve yalnız güvenilir ağda açın.")
+                .build(k)
+                .w_full(),
+        );
+    }
+
+    card = card
+        .child(el().h(6.0))
+        .child(settings_group_title("Kimlik Doğrulama (Token / Şifre)", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "Bearer Token / Şifre",
+                    "AI ajan Authorization: Bearer <token> veya X-ELab-Token başlığıyla bağlanır.",
+                    text(tok_display).font(k.ty.mono).color(c.text_muted),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.mcp_token_edit)
+                                .text_style(k.ty.small)
+                                .placeholder("Yeni şifre/token (en az 16 karakter)")
+                                .label("MCP token")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.mcp_token_edit)
+                                .build(k)
+                                .grow(1.0)
+                                .key("inp-mcp-token"),
+                        )
+                        .child(
+                            Button::new(if s.mcp_token_visible { "Gizle" } else { "Göster" })
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| st.mcp_token_visible = !st.mcp_token_visible)
+                                .build(k)
+                                .key("btn-mcp-tok-vis"),
+                        )
+                        .child(
+                            Button::new("Kopyala")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| {
+                                    let tok = st.mcp_token.clone();
+                                    if !tok.is_empty() {
+                                        crate::remote_viewer::copy_text_to_clipboard(&tok);
+                                        st.status_banner = Some("MCP token panoya kopyalandı.".into());
+                                    }
+                                })
+                                .build(k)
+                                .key("btn-mcp-tok-copy"),
+                        )
+                        .child(
+                            Button::new("Yenile")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::regenerate_mcp_token)
+                                .build(k)
+                                .key("btn-mcp-tok-regen"),
+                        ),
+                ),
+        )
+        .child(el().h(6.0))
+        .child(settings_group_title("İzinler", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "Komut çalıştırma (exec)",
+                    "Öğrenci PC'de mTLS üzerinden sabit argümanlı komut çalıştırır. Açık olsa da her komut öğretmen onayı ister.",
+                    Switch::new(s.mcp_exec_enabled)
+                        .label(if s.mcp_exec_enabled { "Açık" } else { "Kapalı" })
+                        .on_toggle(AppState::toggle_mcp_exec_enabled)
+                        .build(k)
+                        .key("sw-mcp-exec"),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Ekran görüntüsü (KVKK)",
+                    "Varsayılan kapalı: öğrenci ekranı dış yapay zekâ araçlarına aktarılmaz.",
+                    Switch::new(s.mcp_screenshot_enabled)
+                        .label(if s.mcp_screenshot_enabled { "Açık" } else { "Kapalı" })
+                        .on_toggle(|st: &mut AppState| {
+                            st.mcp_screenshot_enabled = !st.mcp_screenshot_enabled;
+                            st.sync_settings_to_bridge();
+                        })
+                        .build(k)
+                        .key("sw-mcp-shot-tab"),
+                    k,
+                )),
+        );
+    card
+}
+
 fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let update_card = if let Some(job) = &s.update_job {
         client_update_card(job, sp, k)
@@ -1400,10 +1579,11 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         (SettingsTab::General, &icons::SETTINGS, None),
         (SettingsTab::Enroll, &icons::PLUS, enroll_badge),
     ];
-    let sys_items: [NavSpec<'_>; 5] = [
+    let sys_items: [NavSpec<'_>; 6] = [
         (SettingsTab::Freeze, &icons::SNOW, alarm_badge),
         (SettingsTab::Restrictions, &icons::SITES, None),
         (SettingsTab::Security, &icons::KEY, None),
+        (SettingsTab::Mcp, &icons::SETTINGS, s.mcp_enabled.then_some(("Açık", BadgeVariant::Accent))),
         (SettingsTab::Maintenance, &icons::REFRESH, None),
         (SettingsTab::Audit, &icons::LIST, None),
     ];
@@ -1530,6 +1710,7 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         SettingsTab::General => settings_general_tab(s, sp, k),
         SettingsTab::Enroll => settings_enroll_tab(s, sp, k),
         SettingsTab::Security => settings_security_tab(s, sp, k),
+        SettingsTab::Mcp => settings_mcp_tab(s, sp, k),
         SettingsTab::Maintenance => settings_maintenance_tab(s, sp, k),
         SettingsTab::Audit => settings_audit_tab(s, sp, k),
     };

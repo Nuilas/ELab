@@ -11,6 +11,7 @@ pub mod browse;
 pub mod files;
 pub mod hub;
 pub mod lesson;
+pub mod mcp_http;
 pub mod remote;
 pub mod rest;
 pub mod store;

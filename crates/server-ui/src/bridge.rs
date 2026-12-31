@@ -88,6 +88,15 @@ pub enum UiCommand {
         broadcast_fps: u32,
         broadcast_mode: elab_server_core::broadcast::BroadcastMode,
     },
+    SaveMcpSettings {
+        enabled: bool,
+        bind: String,
+        port: u16,
+        new_token: Option<String>,
+        exec_enabled: bool,
+        screenshot_enabled: bool,
+    },
+    RegenerateMcpToken,
     SetEmergencyPassword { password: String },
     StartClientUpdate,
     CheckUpdates,
@@ -518,6 +527,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             }
             crate::self_update::cleanup_old_relaunchers();
             let sessions = Arc::new(Mutex::new(initial_sessions));
+            let mcp_listener: elab_server_core::mcp_http::SharedMcpListener =
+                Arc::new(Mutex::new(None));
 
             let _tasks = match start_live_server_tasks(store.clone(), hub.clone(), sessions.clone()).await {
                 Ok(t) => Some(t),
@@ -533,6 +544,39 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     None
                 }
             };
+
+            // Sync initial MCP listener + fields into UI state.
+            {
+                let shared_mcp =
+                    elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+                let mut slot = mcp_listener.lock().await;
+                let mcp_status =
+                    elab_server_core::mcp_http::reconcile_mcp_listener(&mut slot, shared_mcp).await;
+                drop(slot);
+                let (en, bind, port, tok, shot, exec_en) = {
+                    let h = hub.lock().await;
+                    (
+                        h.mcp_enabled,
+                        h.mcp_bind.clone(),
+                        h.mcp_port,
+                        h.mcp_token.clone(),
+                        h.mcp_screenshot_enabled,
+                        h.mcp_exec_enabled,
+                    )
+                };
+                handle.update(move |ui, _| {
+                    ui.mcp_enabled = en;
+                    ui.mcp_bind = bind.clone();
+                    ui.mcp_port = port;
+                    ui.mcp_bind_edit.text = bind;
+                    ui.mcp_port_edit.text = port.to_string();
+                    ui.mcp_token = tok.clone();
+                    ui.mcp_token_edit.text = tok;
+                    ui.mcp_screenshot_enabled = shot;
+                    ui.mcp_exec_enabled = exec_en;
+                    ui.mcp_status = mcp_status;
+                });
+            }
 
             // Dedicated ~60 Hz poller for open remote viewer windows (a picture is handed over, not
             // copied); sleeps 250 ms when idle.
@@ -592,12 +636,12 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         if matches!(cmd, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
                             updater_fast_ticks = 20;
                         }
-                        apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, cmd).await;
+                        apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, &mcp_listener, cmd).await;
                         while let Ok(more) = rx.try_recv() {
                             if matches!(more, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
                                 updater_fast_ticks = 20;
                             }
-                            apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, more).await;
+                            apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, &mcp_listener, more).await;
                         }
                         sync_tray(&sessions, &mut tray_mode).await;
                         continue;
@@ -1116,6 +1160,7 @@ async fn apply_ui_command(
     hub: &Arc<Mutex<ServerHub>>,
     sessions: &Arc<Mutex<LiveSessions>>,
     viewer_bridge: &LiveBridge,
+    mcp_listener: &elab_server_core::mcp_http::SharedMcpListener,
     cmd: UiCommand,
 ) {
     match cmd {
@@ -1656,7 +1701,7 @@ async fn apply_ui_command(
                 source_host_id: None,
                 capture: None,
             };
-            Box::pin(apply_ui_command(handle, store, hub, sessions, viewer_bridge, stop)).await;
+            Box::pin(apply_ui_command(handle, store, hub, sessions, viewer_bridge, mcp_listener, stop)).await;
             handle.update(move |ui, _| {
                 ui.broadcast_active = false;
                 ui.broadcast_source_label = None;
@@ -1771,6 +1816,84 @@ async fn apply_ui_command(
                 sender.set_mode(broadcast_mode);
             }
             broadcast_client_config(hub, sessions).await;
+        }
+        UiCommand::SaveMcpSettings {
+            enabled,
+            bind,
+            port,
+            new_token,
+            exec_enabled,
+            screenshot_enabled,
+        } => {
+            if let Err(e) = elab_server_core::mcp_http::parse_mcp_addr(&bind, port) {
+                handle.update(move |ui, _| {
+                    ui.mcp_status = format!("Hata: {e}");
+                    ui.status_banner = Some(e);
+                });
+                return;
+            }
+            if let Some(ref tok) = new_token {
+                if let Err(e) = elab_server_core::mcp_http::validate_mcp_token(tok) {
+                    handle.update(move |ui, _| ui.status_banner = Some(e.into()));
+                    return;
+                }
+                if let Err(e) = store.save_mcp_token(tok) {
+                    handle.update(move |ui, _| ui.status_banner = Some(format!("Token kaydedilemedi: {e}")));
+                    return;
+                }
+            }
+            let cur_token = {
+                let mut h = hub.lock().await;
+                h.mcp_enabled = enabled;
+                h.mcp_bind = bind.clone();
+                h.mcp_port = port;
+                h.mcp_exec_enabled = exec_enabled;
+                h.mcp_screenshot_enabled = screenshot_enabled;
+                if let Some(tok) = new_token {
+                    h.mcp_token = tok;
+                }
+                h.audit.record(
+                    "app",
+                    "mcp.settings",
+                    vec![],
+                    format!("enabled={enabled} addr={bind}:{port} exec={exec_enabled} shot={screenshot_enabled}"),
+                );
+                persist_hub_and_audit(store, &h);
+                h.mcp_token.clone()
+            };
+            let shared_mcp =
+                elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+            let mut slot = mcp_listener.lock().await;
+            let mcp_status =
+                elab_server_core::mcp_http::reconcile_mcp_listener(&mut slot, shared_mcp).await;
+            drop(slot);
+            handle.update(move |ui, _| {
+                ui.mcp_enabled = enabled;
+                ui.mcp_bind = bind.clone();
+                ui.mcp_port = port;
+                ui.mcp_exec_enabled = exec_enabled;
+                ui.mcp_screenshot_enabled = screenshot_enabled;
+                ui.mcp_token = cur_token.clone();
+                ui.mcp_token_edit.text = cur_token;
+                ui.mcp_status = mcp_status;
+            });
+        }
+        UiCommand::RegenerateMcpToken => {
+            let new_tok = elab_server_core::mcp_http::generate_mcp_token();
+            if let Err(e) = store.save_mcp_token(&new_tok) {
+                handle.update(move |ui, _| ui.status_banner = Some(format!("Token kaydedilemedi: {e}")));
+                return;
+            }
+            {
+                let mut h = hub.lock().await;
+                h.mcp_token = new_tok.clone();
+                h.audit.record("app", "mcp.token_rotated", vec![], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            handle.update(move |ui, _| {
+                ui.mcp_token = new_tok.clone();
+                ui.mcp_token_edit.text = new_tok;
+            });
         }
         UiCommand::ReleaseNotesSeen => {
             let mut h = hub.lock().await;
