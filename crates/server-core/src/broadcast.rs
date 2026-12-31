@@ -534,7 +534,12 @@ impl BroadcastEncoderState {
 
     fn remember_frame(&mut self, unchanged: bool) {
         if !unchanged {
-            self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
+            if self.frame_buf.stamp != 0 && self.prev_frame.len() == self.frame_buf.bgra.len() {
+                // Avoid copying ~8.3 MB per 1080p frame; the next capture overwrites `frame_buf`.
+                std::mem::swap(&mut self.frame_buf.bgra, &mut self.prev_frame);
+            } else {
+                self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
+            }
             self.prev_stamp = self.frame_buf.stamp;
         }
         self.has_prev = true;
@@ -808,6 +813,14 @@ impl BroadcastEncoderState {
     }
 }
 
+async fn send_dgram_fast(sock: &UdpSocket, pkt: &[u8], dst: SocketAddrV4) -> bool {
+    match sock.try_send_to(pkt, std::net::SocketAddr::V4(dst)) {
+        Ok(_) => true,
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(pkt, dst).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Spawns the live `7445/udp` (TTL=1) encrypted broadcaster.
 /// Static screen regions send 0 bytes; prefers H.264 Low-Latency stream with 64x64 hybrid
 /// zstd/JPEG tile fallback sealed with AES-256-GCM at the configured FPS (30 or 60).
@@ -909,13 +922,13 @@ pub fn start_broadcast_sender(
                     let sent_ok = if use_unicast {
                         let mut any_ok = false;
                         for &ip in &peers_snap {
-                            if sock.send_to(pkt, SocketAddrV4::new(ip, msg.udp_port)).await.is_ok() {
+                            if send_dgram_fast(&sock, pkt, SocketAddrV4::new(ip, msg.udp_port)).await {
                                 any_ok = true;
                             }
                         }
                         any_ok
                     } else {
-                        sock.send_to(pkt, mcast_dest).await.is_ok()
+                        send_dgram_fast(&sock, pkt, mcast_dest).await
                     };
                     if sent_ok {
                         sent += 1;
