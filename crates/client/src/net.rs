@@ -1166,6 +1166,20 @@ async fn sleep_unless_stopping(total: Duration) {
     }
 }
 
+async fn write_session_frame<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    frame: &Frame,
+) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            write_frame(wr, frame, MAX_SESSION_FRAME_BYTES),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run_session<IO>(
     tls: IO,
     local_ip: Option<std::net::IpAddr>,
@@ -1210,7 +1224,7 @@ async fn run_session<IO>(
         lesson_tools: true,
         large_files: true,
     };
-    if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
+    if !write_session_frame(&mut wr, &frame_of(FrameKind::Hello, &hello)).await {
         return;
     }
 
@@ -1319,6 +1333,9 @@ async fn run_session<IO>(
     stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // "Öğretmen dosyalarına erişiyor" stays visible for a while after the last request.
     let mut browsing_until: Option<std::time::Instant> = None;
+    let mut last_wall = chrono::Utc::now().timestamp();
+    let mut last_rx_at = tokio::time::Instant::now();
+    let mut server_pong_seen = false;
 
     loop {
         if crate::win::is_service_stopping() {
@@ -1329,25 +1346,38 @@ async fn run_session<IO>(
                 if crate::win::is_service_stopping() {
                     break;
                 }
+                // Detect S3 / Modern Standby / hibernation resume: wall clock jumps forward
+                // while the old TLS socket may stay half-open indefinitely.
+                let now_wall = chrono::Utc::now().timestamp();
+                if now_wall.saturating_sub(last_wall) > 20 {
+                    break;
+                }
+                last_wall = now_wall;
+                if server_pong_seen
+                    && tokio::time::Instant::now().saturating_duration_since(last_rx_at)
+                        > Duration::from_secs(60)
+                {
+                    break;
+                }
                 if browsing_until.is_some_and(|t| t <= std::time::Instant::now()) {
                     browsing_until = None;
                     ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                 }
             }
             Some(f) = out_rx.recv() => {
-                if write_frame(&mut wr, &f, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                if !write_session_frame(&mut wr, &f).await {
                     break;
                 }
             }
             Some(res) = put_answers.recv() => {
-                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &res)).await {
                     break;
                 }
             }
             _ = remote_tick.tick(), if remote_state.is_active() => {
                 let mut write_failed = false;
                 for out in remote_state.drain_outbound(ui_pipe) {
-                    if write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    if !write_session_frame(&mut wr, &out).await {
                         write_failed = true;
                         break;
                     }
@@ -1361,7 +1391,11 @@ async fn run_session<IO>(
                     Some(Ok(f)) => f,
                     _ => break,
                 };
+                last_rx_at = tokio::time::Instant::now();
                 match f.kind {
+                    FrameKind::Ping => {
+                        server_pong_seen = true;
+                    }
                     FrameKind::Cmd => {
                         if let Ok(cmd) = decode_list_header::<CommandMsg>(&f.header_json, &f.payload) {
                             if let ClientAction::Update {
@@ -1392,7 +1426,7 @@ async fn run_session<IO>(
                                     }
                                     Err(message) => {
                                         let err = CommandResultMsg { request_id: req_id, ok: false, message };
-                                        if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                        if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &err)).await {
                                             break;
                                         }
                                     }
@@ -1403,7 +1437,7 @@ async fn run_session<IO>(
                                     ok: false,
                                     message: "istemci meşgul (komut kuyruğu dolu)".into(),
                                 };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &busy), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &busy)).await {
                                     break;
                                 }
                             }
@@ -1434,7 +1468,7 @@ async fn run_session<IO>(
                                         Ok(message) => CommandResultMsg { request_id: req_id, ok: true, message },
                                         Err(message) => CommandResultMsg { request_id: req_id, ok: false, message },
                                     };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &res)).await {
                                         break;
                                     }
                                 }
@@ -1445,7 +1479,7 @@ async fn run_session<IO>(
                                     bad.cleanup();
                                 }
                                 let err = CommandResultMsg { request_id: req_id, ok: false, message };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &err)).await {
                                     break;
                                 }
                             }
@@ -1555,7 +1589,7 @@ async fn run_session<IO>(
                     FrameKind::RemoteCtl => {
                         if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
                             && let Some(out) = remote_state.handle_ctl(msg, ui_pipe)
-                            && write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err()
+                            && !write_session_frame(&mut wr, &out).await
                         {
                             break;
                         }

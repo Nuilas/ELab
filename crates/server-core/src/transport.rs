@@ -1578,6 +1578,7 @@ where
     }
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(64);
+    let ctrl_tx_pong = ctrl_tx.clone();
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<Frame>(32);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1837,6 +1838,12 @@ where
                         host.last_seen_unix = chrono::Utc::now().timestamp();
                         host.freeze.overlay_used_mb = p.overlay_used_mb;
                     }
+                    drop(h);
+                    let _ = ctrl_tx_pong.try_send(Frame {
+                        kind: FrameKind::Ping,
+                        header_json: "{}".into(),
+                        payload: Vec::new(),
+                    });
                 }
             }
             FrameKind::FgApp => {

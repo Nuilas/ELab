@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Düzeltildi
+
+- Uykudan uyanan öğrenci bilgisayarı yeniden bağlanıp tekrar çevrimiçi oluyor.
+
 ### Çıkarıldı
 
 - Ayarlar menüsünde dışarı taşan "Aktif" yazısı; süren güncelleme Güncelleme ve yedek sayfasında görünüyor.
