@@ -39,6 +39,8 @@ pub const REMOTE_H264_MAX_BYTES: usize = 1024 * 1024;
 /// Teacher input events accepted per second per session (a fast mouse is ~250/s).
 pub const REMOTE_MAX_INPUT_PER_SEC: u32 = 500;
 pub const REMOTE_MAX_WHEEL_DELTA: i16 = 1200;
+/// Maximum UTF-8 byte length of a single teacher-to-student clipboard paste event.
+pub const REMOTE_MAX_PASTE_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -202,6 +204,7 @@ pub fn validate_input(ev: &RemoteInputMsg) -> Result<(), RemoteError> {
         RemoteInputMsg::MouseButton { button, .. } => *button <= 4,
         RemoteInputMsg::Wheel { delta, .. } => delta.unsigned_abs() <= REMOTE_MAX_WHEEL_DELTA.unsigned_abs(),
         RemoteInputMsg::Key { vk, .. } => (1..=254).contains(vk),
+        RemoteInputMsg::Paste { text } => !text.is_empty() && text.len() <= REMOTE_MAX_PASTE_BYTES,
     };
     if ok { Ok(()) } else { Err(RemoteError::BadInput) }
 }

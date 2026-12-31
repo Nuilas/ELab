@@ -415,7 +415,7 @@ impl FileManager {
         };
         let secs = to.duration_since(*from).as_secs_f64();
         let delta = moved(new).saturating_sub(moved(old));
-        (secs >= 0.5 && delta > 0).then(|| delta as f64 / secs)
+        (secs >= 0.5 && delta > 0).then_some(delta as f64 / secs)
     }
 
     /// One line about the last command and, while it runs, its overall progress.

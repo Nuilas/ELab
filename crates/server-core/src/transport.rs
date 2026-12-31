@@ -846,17 +846,33 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// to bind directly to the lab NIC's local IPv4 and transmits to both the directed `/24` subnet
 /// broadcast and `255.255.255.255` in 2 bursts (prevents multi-NIC Windows from sending WoL out
 /// the wrong virtual/Wi-Fi adapter).
-pub async fn send_wol_packet((mac, peer_ip): WolTarget) -> std::io::Result<()> {
+pub async fn send_wol_packet(target: WolTarget) -> std::io::Result<()> {
+    send_wol_packet_with_mask(target, None).await
+}
+
+/// Sends a real Wake-on-LAN magic packet (`6x 0xFF + 16x MAC`) on UDP ports 9 & 7 using the
+/// target's real subnet mask (e.g. `/21` -> `192.168.23.255`) when known, plus `/24` fallback
+/// and `255.255.255.255`.
+pub async fn send_wol_packet_with_mask(
+    (mac, peer_ip): WolTarget,
+    netmask: Option<Ipv4Addr>,
+) -> std::io::Result<()> {
     let pkt = build_magic_packet(mac);
 
     let mut bind_ips: Vec<Ipv4Addr> = Vec::new();
     let mut dest_ips: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
 
     if let Some(ip) = peer_ip {
-        let o = ip.octets();
-        let bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
-        if !dest_ips.contains(&bcast) {
+        if let Some(mask) = netmask
+            && let Some(bcast) = crate::wol::directed_broadcast(ip, mask)
+            && !dest_ips.contains(&bcast)
+        {
             dest_ips.push(bcast);
+        }
+        let o = ip.octets();
+        let bcast24 = Ipv4Addr::new(o[0], o[1], o[2], 255);
+        if !dest_ips.contains(&bcast24) {
+            dest_ips.push(bcast24);
         }
         if !dest_ips.contains(&ip) {
             dest_ips.push(ip);
@@ -911,6 +927,16 @@ pub async fn send_wol_packet((mac, peer_ip): WolTarget) -> std::io::Result<()> {
 /// Wakes many PCs at once (each packet is repeated after a pause); returns how many were sent.
 pub async fn wake_all(targets: Vec<WolTarget>) -> usize {
     send_together(targets.into_iter().map(|t| async move { send_wol_packet(t).await.is_ok() })).await
+}
+
+/// Wakes many PCs at once using each host's known IPv4 subnet mask when available.
+pub async fn wake_all_with_mask(targets: Vec<(WolTarget, Option<Ipv4Addr>)>) -> usize {
+    send_together(
+        targets
+            .into_iter()
+            .map(|(t, mask)| async move { send_wol_packet_with_mask(t, mask).await.is_ok() }),
+    )
+    .await
 }
 
 /// On (re)connect of a PC targeted by the open update job: sends the package if it is still on
@@ -1614,8 +1640,18 @@ where
         rec.online = true;
         rec.last_seen_unix = chrono::Utc::now().timestamp();
         rec.locked = hello.locked;
-        rec.mac = sanitize_display_text(&hello.mac, 32);
-        rec.ip = sanitize_display_text(&hello.ip, 48);
+        let new_mac = sanitize_display_text(&hello.mac, 32);
+        if !new_mac.is_empty() && crate::wol::parse_mac(&new_mac).is_ok() {
+            rec.mac = new_mac;
+        }
+        let new_ip = sanitize_display_text(&hello.ip, 48);
+        if !new_ip.is_empty() {
+            rec.ip = new_ip;
+        }
+        let new_mask = sanitize_display_text(&hello.netmask, 24);
+        if !new_mask.is_empty() && new_mask.parse::<Ipv4Addr>().is_ok() {
+            rec.netmask = new_mask;
+        }
         if rec.fg_app.is_empty() {
             rec.fg_app = "Masaüstü".into();
         }

@@ -9,8 +9,22 @@ pub enum WolError {
     InvalidMac(String),
 }
 
-/// MAC and last known address of a PC.
+/// MAC, last known IPv4, and optional subnet broadcast address of a PC.
 pub type WolTarget = ([u8; 6], Option<std::net::Ipv4Addr>);
+
+/// Computes the directed IPv4 subnet broadcast address (`ip | !netmask`) for non-trivial masks.
+/// Returns `None` for `0.0.0.0` or `255.255.255.255`.
+pub fn directed_broadcast(
+    ip: std::net::Ipv4Addr,
+    netmask: std::net::Ipv4Addr,
+) -> Option<std::net::Ipv4Addr> {
+    let ip_u = u32::from(ip);
+    let mask_u = u32::from(netmask);
+    if mask_u == 0 || mask_u == u32::MAX {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::from(ip_u | !mask_u))
+}
 
 /// Audit text of a wake-up: PCs without a known MAC get no packet.
 pub fn wake_note(unknown: usize, total: usize) -> String {
@@ -54,5 +68,17 @@ mod tests {
         assert_eq!(&pkt[6..12], &mac);
         assert_eq!(&pkt[96..102], &mac);
         assert!(parse_mac("not-a-mac").is_err());
+    }
+
+    #[test]
+    fn computes_directed_broadcast_for_slash_21() {
+        let ip = std::net::Ipv4Addr::new(192, 168, 16, 133);
+        let mask = std::net::Ipv4Addr::new(255, 255, 248, 0);
+        assert_eq!(
+            directed_broadcast(ip, mask),
+            Some(std::net::Ipv4Addr::new(192, 168, 23, 255))
+        );
+        assert_eq!(directed_broadcast(ip, std::net::Ipv4Addr::new(255, 255, 255, 255)), None);
+        assert_eq!(directed_broadcast(ip, std::net::Ipv4Addr::new(0, 0, 0, 0)), None);
     }
 }

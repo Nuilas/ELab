@@ -30,7 +30,7 @@ use crate::audit::AuditEntry;
 use crate::files::{ActiveCollectJob, CollectSlot, LocalFile, TransferPhase};
 use crate::hub::{HubError, LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
-use crate::transport::{LiveSessions, wake_all};
+use crate::transport::{LiveSessions, wake_all_with_mask};
 
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 
@@ -785,7 +785,13 @@ async fn dispatch_live_action(
             _ => {}
         }
         let macs: Vec<_> = if action == "wake" {
-            targets.iter().filter_map(|id| hub.hosts.get(id)?.wol_target()).collect()
+            targets
+                .iter()
+                .filter_map(|id| {
+                    let h = hub.hosts.get(id)?;
+                    Some((h.wol_target()?, h.wol_netmask()))
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -816,7 +822,7 @@ async fn dispatch_live_action(
 
     if action == "wake" {
         // Without a store (tests) nothing goes out on the network.
-        let sent = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
+        let sent = if st.store.is_some() { wake_all_with_mask(wol_macs).await } else { 0 };
         return (sent, targets.len().saturating_sub(sent));
     }
 
@@ -1979,7 +1985,11 @@ pub async fn start_client_update(
                 skipped.push(id.clone());
                 continue;
             }
-            let wol = if wake && !h.online { h.wol_target() } else { None };
+            let wol = if wake && !h.online {
+                h.wol_target().map(|t| (t, h.wol_netmask()))
+            } else {
+                None
+            };
             job.add_target(id, wol.is_some(), now);
             wol_macs.extend(wol);
             if h.online {
@@ -2024,7 +2034,7 @@ pub async fn start_client_update(
         hub.audit.record(actor, "update.clients_start", target_ids, audit_detail);
         st.persist(&hub);
     }
-    let woken = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
+    let woken = if st.store.is_some() { wake_all_with_mask(wol_macs).await } else { 0 };
     for (id, ver) in &online {
         crate::transport::resume_client_update(&st.hub, &st.sessions, st.store.as_ref(), id, ver).await;
     }

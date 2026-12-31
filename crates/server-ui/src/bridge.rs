@@ -15,7 +15,7 @@ use elab_server_core::lesson::TeacherPrefs;
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
     LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop, send_actions,
-    start_live_server_tasks, stop_live_broadcast, wake_all,
+    start_live_server_tasks, stop_live_broadcast, wake_all_with_mask,
 };
 use elab_update::HostUpdateStatus;
 use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -1167,7 +1167,7 @@ async fn apply_ui_command(
             {
                 let mut h = hub.lock().await;
                 for id in &host_ids {
-                    match h.hosts.get(id).and_then(|x| x.wol_target()) {
+                    match h.hosts.get(id).and_then(|x| Some((x.wol_target()?, x.wol_netmask()))) {
                         Some(target) => targets.push(target),
                         None => unknown.push(id.clone()),
                     }
@@ -1177,7 +1177,7 @@ async fn apply_ui_command(
                 persist_hub_and_audit(store, &h);
             }
             let known = targets.len();
-            let unsent = known - wake_all(targets).await;
+            let unsent = known - wake_all_with_mask(targets).await;
             let problem = if !unknown.is_empty() {
                 let names = unknown.join(", ");
                 format!("Uyandırılamadı, MAC adresi bilinmiyor: {names} (bir kez açılıp bağlanınca öğrenilir).")

@@ -45,6 +45,7 @@ mod tests {
             locked: false,
             mac: "AA:BB:CC:11:22:33".into(),
             ip: "192.168.1.31".into(),
+            netmask: "255.255.255.0".into(),
             fg_app: "Word".into(),
             freeze: FreezeSummary {
                 supported: true,

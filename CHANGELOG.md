@@ -5,6 +5,16 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.3] - 2026-12-31
+
+### Eklendi
+
+- Öğrenci bilgisayarı uzaktan kontrol edilirken öğretmenin panosundaki metin ve kod Ctrl+V ile doğrudan öğrenciye yapıştırılabiliyor.
+
+### Düzeltildi
+
+- `/24` dışındaki ağlarda (örneğin `/21`) bilgisayarı uyandırma paketi gerçek alt ağ yayın adresine gönderiliyor ve geçici boş MAC/IP bilgileri eski kaydı silmiyor.
+
 ## [0.3.0-beta.2] - 2026-12-31
 
 ### Düzeltildi

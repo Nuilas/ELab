@@ -62,6 +62,8 @@ pub struct HostRecord {
     pub locked: bool,
     pub mac: String,
     pub ip: String,
+    #[serde(default)]
+    pub netmask: String,
     pub fg_app: String,
     pub freeze: FreezeSummary,
     pub folder_used_mb: u32,
@@ -95,6 +97,11 @@ impl HostRecord {
         Some((mac, self.ip.parse().ok()))
     }
 
+    /// Optional IPv4 subnet mask learned from the client's `Hello` (for directed WoL broadcast).
+    pub fn wol_netmask(&self) -> Option<std::net::Ipv4Addr> {
+        self.netmask.parse().ok()
+    }
+
     /// Offline placeholder created at enrollment time, before the first `Hello`.
     pub fn enrolled(id: &str, hostname: &str, cert_serial: &str, cert_sha256: &str) -> Self {
         Self {
@@ -110,6 +117,7 @@ impl HostRecord {
             locked: false,
             mac: String::new(),
             ip: String::new(),
+            netmask: String::new(),
             fg_app: String::new(),
             freeze: FreezeSummary::default(),
             folder_used_mb: 0,

@@ -278,9 +278,13 @@ mod win_impl {
         SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
         DestroyWindow, DispatchMessageW, DrawIconEx, EnumWindows, GWLP_USERDATA, GetClientRect,
@@ -845,6 +849,36 @@ mod win_impl {
         (x, y)
     }
 
+    fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(handle.0)) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                let max_units = elab_proto::remote::REMOTE_MAX_PASTE_BYTES * 2;
+                while len < max_units && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = if len == max_units && *ptr.add(len) != 0 {
+                    None
+                } else {
+                    String::from_utf16(std::slice::from_raw_parts(ptr, len)).ok()
+                };
+                let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(handle.0));
+                text
+            })();
+            let _ = CloseClipboard();
+            result.filter(|s| !s.is_empty() && s.len() <= elab_proto::remote::REMOTE_MAX_PASTE_BYTES)
+        }
+    }
+
     fn send_if_control(ctx: &mut WindowContext, ev: RemoteInputMsg) {
         let control = ctx.shared.lock().map(|s| s.control).unwrap_or(false);
         if control {
@@ -1100,12 +1134,33 @@ mod win_impl {
                         let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                         let scan = extract_scancode(lparam.0);
                         if ctx.shared.lock().map(|s| s.control).unwrap_or(false) {
-                            if down {
-                                ctx.pressed_keys.insert(vk, scan);
+                            // Intercept Ctrl+V on teacher side to paste teacher's text clipboard
+                            // straight into the student's active window without clobbering student clipboard.
+                            let pasted = if msg == WM_KEYDOWN && vk == 0x56 {
+                                let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
+                                let alt_down = unsafe { (GetKeyState(0x12) as u16 & 0x8000) != 0 };
+                                let shift_down = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
+                                if ctrl_down
+                                    && !alt_down
+                                    && !shift_down
+                                    && let Some(text) = read_clipboard_text(hwnd)
+                                {
+                                    send_if_control(ctx, RemoteInputMsg::Paste { text });
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
-                                ctx.pressed_keys.remove(&vk);
+                                false
+                            };
+                            if !pasted {
+                                if down {
+                                    ctx.pressed_keys.insert(vk, scan);
+                                } else {
+                                    ctx.pressed_keys.remove(&vk);
+                                }
+                                send_if_control(ctx, RemoteInputMsg::Key { vk, scan, down });
                             }
-                            send_if_control(ctx, RemoteInputMsg::Key { vk, scan, down });
                             true
                         } else {
                             false

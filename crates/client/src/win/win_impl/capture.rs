@@ -337,6 +337,60 @@ pub(super) fn inject_remote_input_win(ev: &RemoteInputMsg) {
                 },
             }
         }
+        RemoteInputMsg::Paste { ref text } => {
+            let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len().saturating_mul(2) + 4);
+            let key_ev = |vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: ELAB_INPUT_TAG,
+                    },
+                },
+            };
+            // Ensure teacher's held Ctrl does not turn pasted characters into shortcuts.
+            inputs.push(key_ev(0xA2, 0, KEYEVENTF_KEYUP)); // VK_LCONTROL
+            inputs.push(key_ev(0xA3, 0, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)); // VK_RCONTROL
+            inputs.push(key_ev(0x11, 0, KEYEVENTF_KEYUP)); // VK_CONTROL
+
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                        inputs.push(key_ev(0x0D, 0, KEYBD_EVENT_FLAGS(0)));
+                        inputs.push(key_ev(0x0D, 0, KEYEVENTF_KEYUP));
+                    }
+                    '\n' => {
+                        inputs.push(key_ev(0x0D, 0, KEYBD_EVENT_FLAGS(0)));
+                        inputs.push(key_ev(0x0D, 0, KEYEVENTF_KEYUP));
+                    }
+                    '\t' => {
+                        inputs.push(key_ev(0x09, 0, KEYBD_EVENT_FLAGS(0)));
+                        inputs.push(key_ev(0x09, 0, KEYEVENTF_KEYUP));
+                    }
+                    c => {
+                        let mut buf = [0u16; 2];
+                        let unicode_flag = KEYBD_EVENT_FLAGS(0x0004); // KEYEVENTF_UNICODE
+                        for unit in c.encode_utf16(&mut buf) {
+                            inputs.push(key_ev(0, *unit, unicode_flag));
+                            inputs.push(key_ev(0, *unit, unicode_flag | KEYEVENTF_KEYUP));
+                        }
+                    }
+                }
+            }
+            unsafe {
+                for chunk in inputs.chunks(64) {
+                    let _ = SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
+                }
+            }
+            return;
+        }
     };
     unsafe {
         let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);

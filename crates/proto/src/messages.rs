@@ -262,6 +262,8 @@ pub enum RemoteInputMsg {
     /// Vertical wheel, `WHEEL_DELTA` (120) units.
     Wheel { delta: i16, x: u16, y: u16 },
     Key { vk: u16, scan: u16, down: bool },
+    /// Teacher-to-student text paste injected via `SendInput` (`KEYEVENTF_UNICODE`).
+    Paste { text: String },
 }
 
 /// Phase 4 file manifest entry.
