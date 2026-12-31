@@ -476,20 +476,16 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
         items.push(pill("broadcast-banner".into(), mood, &icons::CAST, msg, actions, theme));
     }
     for r in &s.remote_sessions {
-        if s.broadcast_active && s.broadcast_source_host.as_deref() == Some(r.host_id.as_str()) {
+        if !r.stalled
+            || (s.broadcast_active && s.broadcast_source_host.as_deref() == Some(r.host_id.as_str()))
+        {
             continue;
         }
         let name = s.name_of(&r.host_id);
-        let (mood, msg) = if r.stalled {
-            (Mood::Warning, format!("{name}: görüntü 10 saniyedir gelmiyor"))
-        } else if r.control {
-            (Mood::Info, format!("{name} kontrol ediliyor"))
-        } else {
-            (Mood::Info, format!("{name} izleniyor"))
-        };
+        let msg = format!("{name}: görüntü 10 saniyedir gelmiyor");
         let id = r.host_id.clone();
         let stop = text_btn(format!("remote-stop-{id}"), "Bitir", Tone::Normal, theme, move |st| st.stop_remote_for(&id));
-        items.push(pill(format!("remote-banner-{}", r.host_id), mood, &icons::EYE, msg, vec![stop], theme));
+        items.push(pill(format!("remote-banner-{}", r.host_id), Mood::Warning, &icons::EYE, msg, vec![stop], theme));
     }
     let locked: Vec<String> = s.pcs.iter().filter(|p| p.status == PcStatus::Locked).map(|p| p.id.clone()).collect();
     if !locked.is_empty() {
@@ -541,7 +537,7 @@ pub(crate) fn now_strip_height(s: &AppState, width: f32) -> f32 {
     if s.broadcast_active {
         pills.push(words(40, 130.0));
     }
-    pills.extend(s.remote_sessions.iter().map(|_| words(24, 60.0)));
+    pills.extend(s.remote_sessions.iter().filter(|r| r.stalled).map(|_| words(36, 90.0)));
     if s.pcs.iter().any(|p| p.status == PcStatus::Locked) {
         pills.push(words(24, 80.0));
     }

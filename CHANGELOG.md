@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Çıkarıldı
+
+- Bir bilgisayarı izlerken ya da kontrol ederken üstte çıkan durum şeridi kaldırıldı (görüntü kesilirse uyarı yine gösterilir).
+
 ### Düzeltildi
 
 - Uygulama ilk açıldığında ekranı kaplayarak (büyütülmüş) ve varsayılan olarak açık temayla başlıyor.

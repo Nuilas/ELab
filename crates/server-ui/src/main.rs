@@ -982,7 +982,7 @@ mod tests {
         rt.frame(1.0);
         assert_eq!(rt.state.remote_sessions.len(), 1);
         assert!(rt.state.remote_sessions[0].control);
-        assert!(rt.find("remote-banner-PC-01").is_some());
+        assert!(rt.find("remote-banner-PC-01").is_none());
         assert!(rt.find("remote-toggle-PC-01").is_none());
 
         // Stalled state keeps banner visible with Stop button
