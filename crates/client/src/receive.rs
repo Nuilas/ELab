@@ -150,7 +150,12 @@ mod tests {
 
     #[test]
     fn files_are_written_as_they_arrive_and_answered_one_by_one() {
-        let base = std::env::temp_dir().join(format!("elab-receive-{}", uuid::Uuid::new_v4()));
+        // Under SYSTEM runners, `std::env::temp_dir()` calls `GetTempPath2W` which returns
+        // `C:\Windows\SystemTemp` (rejected by `safe_fs`). Honor `TEMP` set by CI first.
+        let temp_root = std::env::var_os("TEMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = temp_root.join(format!("elab-receive-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         // The temp path may contain a short name (`RUNNER~1`), which is refused on purpose.
         let base = std::fs::canonicalize(&base).unwrap();

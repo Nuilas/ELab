@@ -383,9 +383,17 @@ mod tests {
         file.finish()
     }
 
+    fn test_temp_root() -> PathBuf {
+        // Under SYSTEM runners, `std::env::temp_dir()` calls `GetTempPath2W` which returns
+        // `C:\Windows\SystemTemp` (rejected by `safe_fs`). Honor `TEMP` set by CI first.
+        std::env::var_os("TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
     #[test]
     fn writes_replace_atomically_and_reject_files_outside_the_root() {
-        let base = std::env::temp_dir().join(format!("elab-safefs-{}", uuid::Uuid::new_v4()));
+        let base = test_temp_root().join(format!("elab-safefs-{}", uuid::Uuid::new_v4()));
         let (inside, outside) = (base.join("iç"), base.join("dış"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -425,7 +433,7 @@ mod tests {
 
     #[test]
     fn folders_can_be_listed_created_renamed_and_deleted() {
-        let base = std::env::temp_dir().join(format!("elab-browse-{}", uuid::Uuid::new_v4()));
+        let base = test_temp_root().join(format!("elab-browse-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         // The temp path may contain a short name (`RUNNER~1`), which is refused on purpose.
         let base = PathBuf::from(plain_path(&std::fs::canonicalize(&base).unwrap()));
