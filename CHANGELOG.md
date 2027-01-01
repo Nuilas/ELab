@@ -9,12 +9,14 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 - Yapay zekâ aracının çalıştırdığı komut, onay isteğinde ve işlem kayıtlarında programı ve argümanlarıyla görünüyor.
 - Süresi dolan komut başlattığı programlarla birlikte kapatılıyor; öğrenci bilgisayarı sonraki komutları beklemede bırakmıyor.
+- Ekran yayınında slayt veya sayfa değiştikten sonra önceki görüntünün kısa süre geri gelmesi ve yeni katılan öğrencide eski görüntünün kalması düzeltildi.
+- Ekran yayınında çok ayrıntılı bir sayfaya geçince öğrenci ekranında oluşabilen bozuk görüntü düzeltildi.
 
 ## [0.3.1-beta.1] - 2027-01-01
 
 ### Düzeltildi
 
-- Ekran yayınında anında çizim ve 2 saniyelik anahtar kare aralığıyla gecikme ile bant genişliği düşürüldü.
+- Ekran yayınında kareler ekran yenilemesi beklenmeden çiziliyor.
 - Yayın imzalamada yığınsız mesaj ve H.264 birleştirmede yeniden kullanılan tampon eklendi.
 
 ## [0.3.0] - 2027-01-01

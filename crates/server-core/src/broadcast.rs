@@ -331,7 +331,8 @@ enum H264Step {
 /// keeps a blinking caret (~0.5 s) from triggering lossless passes.
 fn next_h264_step(unchanged: bool, still_ticks: u32, ticks_since_kf: u32, fps: u32) -> H264Step {
     if !unchanged || still_ticks < fps / 2 {
-        return if ticks_since_kf >= fps.saturating_mul(2) {
+        // One second, like the encoder's own GOP: a student who lost a packet waits this long.
+        return if ticks_since_kf >= fps {
             H264Step::Keyframe
         } else {
             H264Step::Delta
@@ -340,6 +341,11 @@ fn next_h264_step(unchanged: bool, still_ticks: u32, ticks_since_kf: u32, fps: u
     let lossless = still_ticks == fps
         || (still_ticks >= fps * 2 && (still_ticks - fps * 2).is_multiple_of(fps * 10));
     if lossless { H264Step::Lossless } else { H264Step::Skip }
+}
+
+/// Whether an Annex-B access unit contains an IDR slice (NAL type 5).
+fn has_idr(annex_b: &[u8]) -> bool {
+    annex_b.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5)
 }
 
 /// Packets of one lossless pass after which complex (photo-like) areas fall back to JPEG, so a
@@ -481,6 +487,10 @@ struct BroadcastEncoderState {
     h264_frame: EncodedVideoFrame,
     h264_frame_id: u16,
     h264_ticks_since_kf: u32,
+    /// A delta frame was too large to send: ask for a keyframe on the next tick.
+    h264_force_kf: bool,
+    /// Students miss a frame: deltas are useless to them until a real keyframe was sent.
+    h264_need_idr: bool,
     /// Ticks since the picture last changed or a keyframe reset its quality.
     h264_still_ticks: u32,
     /// This tick produced a lossless pass, which is sent paced instead of as one burst.
@@ -513,7 +523,9 @@ impl BroadcastEncoderState {
             h264_enc: None,
             h264_frame: EncodedVideoFrame::default(),
             h264_frame_id: 1,
-            h264_ticks_since_kf: target_fps.saturating_mul(2),
+            h264_ticks_since_kf: target_fps,
+            h264_force_kf: false,
+            h264_need_idr: false,
             h264_still_ticks: 0,
             still_pass: false,
             target_fps,
@@ -537,7 +549,7 @@ impl BroadcastEncoderState {
             self.target_fps = fps;
             // Rebuild H.264 encoder on the next frame with the new rate/GOP settings.
             self.h264_enc = None;
-            self.h264_ticks_since_kf = fps.saturating_mul(2);
+            self.h264_ticks_since_kf = fps;
         }
     }
 
@@ -554,12 +566,9 @@ impl BroadcastEncoderState {
 
     fn remember_frame(&mut self, unchanged: bool) {
         if !unchanged {
-            if self.frame_buf.stamp != 0 && self.prev_frame.len() == self.frame_buf.bgra.len() {
-                // Avoid copying ~8.3 MB per 1080p frame; the next capture overwrites `frame_buf`.
-                std::mem::swap(&mut self.frame_buf.bgra, &mut self.prev_frame);
-            } else {
-                self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
-            }
+            // Not swapped: `frame_buf` has to keep the picture its stamp stands for, because
+            // `CapturedFrame::set` and a frozen broadcast reuse it without copying again.
+            self.prev_frame.copy_from_slice(&self.frame_buf.bgra);
             self.prev_stamp = self.frame_buf.stamp;
         }
         self.has_prev = true;
@@ -617,7 +626,7 @@ impl BroadcastEncoderState {
             }
             let unchanged = self.is_unchanged();
             if let Some((_, _, enc)) = self.h264_enc.as_mut() {
-                let step = if force_full || !self.has_prev {
+                let step = if force_full || !self.has_prev || self.h264_force_kf {
                     H264Step::Keyframe
                 } else {
                     next_h264_step(
@@ -648,6 +657,18 @@ impl BroadcastEncoderState {
                 {
                     let max_chunk = elab_stream::MAX_SINGLE_MTU_PAYLOAD;
                     let total_chunks = self.h264_frame.annex_b.len().div_ceil(max_chunk);
+                    self.h264_force_kf = false;
+                    if self.h264_need_idr
+                        && total_chunks <= usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME)
+                    {
+                        // Hardware encoders answer a tick late, so `force_kf` proves nothing here.
+                        if !self.h264_frame.is_keyframe && !has_idr(&self.h264_frame.annex_b) {
+                            self.remember_frame(unchanged);
+                            self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
+                            return;
+                        }
+                        self.h264_need_idr = false;
+                    }
                     if total_chunks > 0
                         && total_chunks <= usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME)
                         && let Some(worker) = self.workers.first_mut()
@@ -691,10 +712,22 @@ impl BroadcastEncoderState {
                         };
                         return;
                     } else if total_chunks > usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME) {
-                        // Oversized keyframe exceeds UDP reassembly limit: mark `has_prev` and reset
-                        // tick counter so we do not spin endlessly forcing keyframes every tick.
+                        // Students refuse larger frames. The unused id shows them the gap, so they
+                        // wait for a keyframe instead of decoding deltas onto the wrong picture.
+                        self.h264_frame_id = self.h264_frame_id.wrapping_add(1);
+                        self.h264_need_idr = true;
                         self.remember_frame(unchanged);
-                        self.h264_ticks_since_kf = 0;
+                        if !self.h264_frame.is_keyframe && !has_idr(&self.h264_frame.annex_b) {
+                            self.h264_force_kf = true;
+                            return;
+                        }
+                        // Not even a keyframe fits: send the picture as tiles. A moving picture
+                        // tries the next keyframe in half a second, a still one not at all.
+                        self.h264_ticks_since_kf = self.target_fps / 2;
+                        if let Some(worker) = self.workers.first_mut() {
+                            worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
+                            self.still_pass = true;
+                        }
                         return;
                     }
                 }
@@ -1145,9 +1178,134 @@ mod tests {
             (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
         assert_eq!(lossless, [30, 60, 360]);
         assert!(!steps.contains(&H264Step::Keyframe));
-        // Moving pictures keep the two-second recovery interval.
-        assert_eq!(next_h264_step(false, 0, fps * 2 - 1, fps), H264Step::Delta);
-        assert_eq!(next_h264_step(false, 0, fps * 2, fps), H264Step::Keyframe);
+        // Moving pictures keep the one-second recovery interval.
+        assert_eq!(next_h264_step(false, 0, fps - 1, fps), H264Step::Delta);
+        assert_eq!(next_h264_step(false, 0, fps, fps), H264Step::Keyframe);
+    }
+
+    #[test]
+    fn still_picture_is_never_replaced_by_an_older_one() {
+        let (key, tag) = derive_stream_crypto("sess-1", &crate::rest::new_show_session_key_b64()).unwrap();
+        // The freeze switch hands buffers back and forth, so both ways are checked.
+        for freeze in [None, Some(Arc::new(BroadcastFreeze::default()))] {
+            let shown = Arc::new(AtomicU8::new(1));
+            let s = shown.clone();
+            let mut source: FrameCapturer = Arc::new(move |out: Option<&mut CapturedFrame>| {
+                let v = s.load(Ordering::Relaxed);
+                if let Some(out) = out {
+                    out.set(64, 64, u64::from(v), &[v; 64 * 64 * 4]);
+                }
+                true
+            });
+            if let Some(f) = &freeze {
+                source = freezable_capturer(source, f.clone(), None);
+            }
+            let factory: VideoEncoderFactory = Arc::new(|_, _, _| {
+                Some(Box::new(|bgra: &[u8], kf: bool, out: &mut EncodedVideoFrame| {
+                    *out = EncodedVideoFrame { is_keyframe: kf, annex_b: vec![bgra[0]] };
+                    true
+                }))
+            });
+            let worker = TileWorker::new(&key, tag).unwrap();
+            let mut enc = BroadcastEncoderState::new(vec![worker], Some(factory), 30, (64, 64));
+            let (stop, refresh) = (AtomicBool::new(false), AtomicBool::new(false));
+            // Every picture sent in `ticks` ticks, as video or as lossless tiles.
+            let mut sent = |ticks: usize| {
+                let mut seen = Vec::new();
+                for _ in 0..ticks {
+                    enc.h264_frame.annex_b.clear();
+                    enc.encode_next_frame(&source, &stop, &refresh);
+                    seen.extend(enc.h264_frame.annex_b.first());
+                    if enc.still_pass {
+                        seen.push(enc.frame_buf.bgra[0]);
+                    }
+                }
+                seen
+            };
+            assert_eq!(sent(1), [1]);
+            shown.store(2, Ordering::Relaxed);
+            assert_eq!(sent(1), [2]);
+            // 15 sharpening frames and the lossless passes after one and two seconds.
+            assert_eq!(sent(70), [2; 17]);
+            // A student who joins now gets the same picture.
+            refresh.store(true, Ordering::Relaxed);
+            assert_eq!(sent(40), [2; 17]);
+            if let Some(f) = &freeze {
+                shown.store(3, Ordering::Relaxed);
+                f.freeze();
+                assert_eq!(sent(1), [3]);
+                shown.store(4, Ordering::Relaxed);
+                assert_eq!(sent(40), [3; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_frame_leaves_a_gap_that_only_a_real_keyframe_closes() {
+        const BIG: usize =
+            elab_stream::MAX_SINGLE_MTU_PAYLOAD * elab_stream::MAX_H264_CHUNKS_PER_FRAME as usize + 1;
+        let (key, tag) = derive_stream_crypto("sess-1", &crate::rest::new_show_session_key_b64()).unwrap();
+        // A new picture on every capture.
+        let source: FrameCapturer = Arc::new(|out: Option<&mut CapturedFrame>| {
+            if let Some(out) = out {
+                let stamp = next_frame_stamp();
+                out.set(64, 64, stamp, &[stamp as u8; 64 * 64 * 4]);
+            }
+            true
+        });
+        // What the encoder returns next, and whether the last call asked for a keyframe.
+        let reply = Arc::new(std::sync::Mutex::new((true, 1usize)));
+        let asked = Arc::new(AtomicBool::new(false));
+        let (r, a) = (reply.clone(), asked.clone());
+        let factory: VideoEncoderFactory = Arc::new(move |_, _, _| {
+            let (r, a) = (r.clone(), a.clone());
+            Some(Box::new(move |_: &[u8], kf: bool, out: &mut EncodedVideoFrame| {
+                a.store(kf, Ordering::Relaxed);
+                let (is_keyframe, len) = *r.lock().unwrap();
+                *out = EncodedVideoFrame { is_keyframe, annex_b: vec![9; len] };
+                true
+            }))
+        });
+        let worker = TileWorker::new(&key, tag).unwrap();
+        let mut enc = BroadcastEncoderState::new(vec![worker], Some(factory), 30, (64, 64));
+        let (stop, refresh) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut opener = StreamOpener::new(&key, tag).unwrap();
+        // One tick: (keyframe requested, ids of the sent H.264 chunks, sent tiles).
+        let mut tick = |is_keyframe: bool, len: usize| {
+            *reply.lock().unwrap() = (is_keyframe, len);
+            enc.encode_next_frame(&source, &stop, &refresh);
+            let (mut ids, mut tiles) = (Vec::new(), 0);
+            for range in &enc.workers[0].pkt_ranges {
+                match opener.open_packet_event(&enc.workers[0].pkt_buf[range.clone()], 64, 64).unwrap() {
+                    StreamEvent::H264Chunk { frame_id, .. } => ids.push(frame_id),
+                    StreamEvent::Tile(_) => tiles += 1,
+                    StreamEvent::EndOfFrame { .. } => {}
+                }
+            }
+            (asked.load(Ordering::Relaxed), ids, tiles)
+        };
+        assert_eq!(tick(true, 1), (true, vec![1], 0));
+        assert_eq!(tick(false, 1), (false, vec![2], 0));
+        // Too large: nothing is sent, but its id is used up.
+        assert_eq!(tick(false, BIG), (false, vec![], 0));
+        // Hardware answers the request one tick late; that delta must not reach anybody.
+        assert_eq!(tick(false, 1), (true, vec![], 0));
+        assert_eq!(tick(true, 1), (false, vec![4], 0));
+        assert_eq!(tick(false, 1), (false, vec![5], 0));
+
+        // A keyframe that does not fit is replaced by tiles and tried again half a second later.
+        assert_eq!(tick(true, BIG), (false, vec![], 1));
+        for _ in 0..15 {
+            assert_eq!(tick(false, 1), (false, vec![], 0));
+        }
+        assert_eq!(tick(true, 1), (true, vec![7], 0));
+    }
+
+    #[test]
+    fn idr_is_found_by_its_nal_type() {
+        assert!(has_idr(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9]));
+        assert!(!has_idr(&[0, 0, 0, 1, 0x41, 0x65, 5, 5]));
+        assert!(!has_idr(&[]));
     }
 
     #[test]
