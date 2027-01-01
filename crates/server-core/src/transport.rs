@@ -21,8 +21,8 @@ use elab_pki::{LabCa, SpakeSide};
 use elab_proto::messages::{
     ClientAction, CollectNaming, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply,
     FgAppMsg, FreezeStateEvent, FxFileMeta, FxListingHeader, FxManifestHeader, FxPutHeader, HelloMsg,
-    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg, decode_list_header,
-    encode_list_header,
+    OverwritePolicy, PingMsg, PowerKind, RemoteInputMsg, RestrictEventMsg, ShowReportMsg,
+    decode_list_header, encode_list_header,
 };
 use elab_proto::remote::{RemoteCtlMsg, RemoteFrameHeader, validate_ctl};
 use elab_proto::{
@@ -325,6 +325,8 @@ pub struct ClientTx {
     pub lesson_tools: bool,
     /// `Hello.large_files`: files above [`OLD_CLIENT_MAX_FILE_BYTES`] may be sent.
     pub large_files: bool,
+    /// `Hello.stream_repair`: see [`crate::broadcast::RepairSupport`].
+    pub stream_repair: bool,
     /// Bounded `request_id -> (short action name, expected results)` ring for this session
     /// (dropped on disconnect). A file job answers once per file under one id.
     pending_actions: Arc<std::sync::Mutex<VecDeque<PendingAction>>>,
@@ -351,6 +353,25 @@ pub(crate) fn collect_broadcast_peer_ips(
     ips.sort_unstable();
     ips.dedup();
     ips
+}
+
+impl ActiveBroadcast {
+    /// Tells the sender who receives the broadcast. Called whenever a PC comes or goes.
+    pub(crate) fn sync_audience(&self, senders: &HashMap<String, ClientTx>) {
+        let Some(sender) = self.sender.as_ref() else { return };
+        sender.set_unicast_peers(collect_broadcast_peer_ips(senders, &self.excluded_hosts));
+        let mut viewers = senders
+            .iter()
+            .filter(|(id, tx)| tx.signed_stream && !self.excluded_hosts.contains(*id))
+            .map(|(_, tx)| tx.stream_repair)
+            .peekable();
+        let mut support = crate::broadcast::RepairSupport { any: false, all: viewers.peek().is_some() };
+        for repairs in viewers {
+            support.any |= repairs;
+            support.all &= repairs;
+        }
+        sender.set_repair(support);
+    }
 }
 
 /// Starts (or replaces) the live teacher screen broadcast over `7445/udp` (TTL=1, AES-256-GCM)
@@ -448,14 +469,16 @@ pub fn start_live_broadcast_with_source(
             options,
         )
     });
-    sessions.broadcast = Some(ActiveBroadcast {
+    let active = ActiveBroadcast {
         sender,
         start_msg: msg.clone(),
         excluded_hosts,
         source_host_id,
         source_label: None,
         freeze,
-    });
+    };
+    active.sync_audience(&sessions.senders);
+    sessions.broadcast = Some(active);
     msg
 }
 
@@ -683,6 +706,7 @@ impl ClientTx {
             file_browser: false,
             lesson_tools: false,
             large_files: false,
+            stream_repair: false,
             pending_actions: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
                 MAX_PENDING_ACTIONS_PER_HOST,
             ))),
@@ -1679,6 +1703,7 @@ where
         tx.file_browser = hello.file_browser;
         tx.lesson_tools = hello.lesson_tools;
         tx.large_files = hello.large_files;
+        tx.stream_repair = hello.stream_repair;
         let cfg = h.build_client_config_action(&host_id);
         let sites = h.build_client_sites_action(&host_id);
         if let Some(prev) = s.senders.insert(host_id.clone(), tx.clone()) {
@@ -1689,10 +1714,8 @@ where
             tx.offer_thumb_pace(false);
         }
         // Keep active broadcast's unicast peer list in sync when students connect/reconnect.
-        if let Some(active) = s.broadcast.as_ref()
-            && let Some(sender) = active.sender.as_ref()
-        {
-            sender.set_unicast_peers(collect_broadcast_peer_ips(&s.senders, &active.excluded_hosts));
+        if let Some(active) = s.broadcast.as_ref() {
+            active.sync_audience(&s.senders);
         }
         // A remote session of the previous connection cannot continue on this one.
         if s.remote.on_disconnect(&host_id).is_some() {
@@ -1809,6 +1832,16 @@ where
                         let mut h = hub.lock().await;
                         audit_and_persist(&mut h, store.as_deref(), &host_id, "remote.ended", &host_id, &e.reason);
                     }
+                }
+            }
+            FrameKind::ShowReport => {
+                if let Ok(report) = serde_json::from_str::<ShowReportMsg>(&frame.header_json)
+                    && let Some(active) = sessions.lock().await.broadcast.as_ref()
+                    && active.start_msg.session_id == report.session_id
+                    && !active.excluded_hosts.contains(&host_id)
+                    && let Some(sender) = active.sender.as_ref()
+                {
+                    sender.on_report(report.lost, report.expected, report.refresh);
                 }
             }
             FrameKind::RemoteFrame => {
@@ -2273,10 +2306,8 @@ where
             // Otherwise the card would show the screen from before a restart until someone logs on.
             s.thumbs.remove(&host_id);
             s.fail_file_work(&host_id);
-            if let Some(active) = s.broadcast.as_ref()
-                && let Some(sender) = active.sender.as_ref()
-            {
-                sender.set_unicast_peers(collect_broadcast_peer_ips(&s.senders, &active.excluded_hosts));
+            if let Some(active) = s.broadcast.as_ref() {
+                active.sync_audience(&s.senders);
             }
             let mut stop_broadcast_targets: Vec<ClientTx> = Vec::new();
             let mut stopped_student_broadcast = false;
@@ -2726,6 +2757,7 @@ mod tests {
             file_browser: true,
             lesson_tools: true,
             large_files: true,
+            stream_repair: true,
         };
         write_frame(
             &mut cli_mtls,
@@ -2813,6 +2845,7 @@ mod tests {
             file_browser: true,
             lesson_tools: true,
             large_files: true,
+            stream_repair: true,
         };
         write_frame(
             &mut cli,
@@ -2926,6 +2959,7 @@ mod tests {
             file_browser: true,
             lesson_tools: true,
             large_files: true,
+            stream_repair: true,
         };
         write_frame(
             &mut cli,
@@ -3080,6 +3114,7 @@ mod tests {
             file_browser: true,
             lesson_tools: true,
             large_files: true,
+            stream_repair: true,
         };
         write_frame(
             &mut cli,

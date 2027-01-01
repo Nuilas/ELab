@@ -180,7 +180,7 @@ Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran;
 
 #### İş Paketleri
 - [x] `crates/stream` (`#![forbid(unsafe_code)]`): yayın paket başlığı, 64×64 karo ve ayrı imleç mesajları, AES-256-GCM (yayın başına mTLS üzerinden taze anahtar, replay korumalı nonce), kare içi pacing.
-- [ ] `crates/stream`: RaptorQ FEC (%5–20 dinamik yedek) — henüz yazılmadı.
+- [x] `crates/stream`: H.264 kareleri için RaptorQ FEC (%5–20 dinamik yedek) ve öğrenciden yenileme isteği.
 - [ ] `crates/stream`: paket/karo/imleç ayrıştırıcıları için `cargo fuzz` hedefleri.
 - [x] `crates/client/src/screen/`:
   - DXGI Desktop Duplication yakalama (değişen/taşınan dikdörtgenler; `DXGI_ERROR_ACCESS_LOST` toparlama).

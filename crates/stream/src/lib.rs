@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ELab Phase 1b screen streaming: 64x64 lossless zstd tiles with
 //! AES-256-GCM authenticated encryption, sliding-window replay protection and the teacher's
-//! Ed25519 batch signature (`auth`).
+//! Ed25519 batch signature (`auth`). H.264 frames carry RaptorQ repair packets (`repair`).
 
 #![forbid(unsafe_code)]
 
 mod auth;
 pub mod pixels;
+mod repair;
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 pub use auth::{BatchSigner, MAX_BATCH, MAX_TRAILER_LEN};
+pub use repair::{MAX_REPAIR_PACKETS, repair_symbols};
 
 pub const TILE_SIZE: u16 = 64;
 pub const MAX_TILE_BGRA_BYTES: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 4;
@@ -22,6 +24,8 @@ pub const MAX_SINGLE_MTU_PAYLOAD: usize = 1200;
 /// Magic `x` value in the 8-byte encrypted inner header marking an H.264 Annex-B video chunk.
 /// Real tile `x` coordinates are <= 3840, so `0xFFFF` can never collide with a valid tile.
 pub const H264_MAGIC_X: u16 = 0xFFFF;
+/// Magic `x` value of a repair packet. Clients without repair drop it like a tile outside the screen.
+pub const REPAIR_MAGIC_X: u16 = 0xFFFE;
 /// High bit of the `h` field in an H.264 chunk header indicating an IDR keyframe access unit.
 pub const H264_KEYFRAME_FLAG: u16 = 0x8000;
 /// Hard cap on chunks per H.264 access unit (~614 KB max, prevents OOM DoS on corrupted headers).
@@ -288,6 +292,31 @@ impl StreamSealer {
         seal_into(&self.cipher, self.session_tag, seq, header, chunk, out)
     }
 
+    /// Seals repair packet `index` of an H.264 frame of `frame_len` bytes, see [`repair_symbols`].
+    /// Inner header: `[0xFFFE | frame_id | index | (chunk_total | keyframe_bit)]`, then the length of
+    /// the last chunk (`u16` BE) and the symbol.
+    pub fn seal_h264_repair_into(
+        &mut self,
+        seq: u64,
+        (frame_id, frame_len, is_keyframe): (u16, usize, bool),
+        index: u16,
+        symbol: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), StreamError> {
+        let chunks = frame_len.div_ceil(MAX_SINGLE_MTU_PAYLOAD);
+        if chunks == 0
+            || chunks > usize::from(MAX_H264_CHUNKS_PER_FRAME)
+            || index >= MAX_REPAIR_PACKETS
+            || symbol.len() > MAX_SINGLE_MTU_PAYLOAD
+        {
+            return Err(StreamError::CorruptPayload);
+        }
+        let last_len = (frame_len - (chunks - 1) * MAX_SINGLE_MTU_PAYLOAD) as u16;
+        let flags_total = chunks as u16 | if is_keyframe { H264_KEYFRAME_FLAG } else { 0 };
+        let payload = [&last_len.to_be_bytes()[..], symbol].concat();
+        seal_into(&self.cipher, self.session_tag, seq, [REPAIR_MAGIC_X, frame_id, index, flags_total], &payload, out)
+    }
+
     /// Seals a 36-byte authenticated `EndOfFrame` marker (`x=0, y=0, w=0, h=0`, empty payload)
     /// directly into `out` so the student viewer swaps its staging framebuffer into the visible
     /// framebuffer atomically with zero mid-frame tearing.
@@ -321,10 +350,21 @@ pub enum StreamEvent {
         is_keyframe: bool,
         data: Vec<u8>,
     },
+    /// Stands in for any lost chunk of its frame, see [`H264Reassembler::push_repair`].
+    H264Repair {
+        seq: u64,
+        frame_id: u16,
+        index: u16,
+        chunk_total: u16,
+        is_keyframe: bool,
+        last_len: u16,
+        symbol: Vec<u8>,
+    },
 }
 
 /// Bounded single-frame H.264 Annex-B reassembler on the student receiver.
-/// Emits a complete access unit ONLY when every chunk `0..chunk_total` of `frame_id` has arrived;
+/// Emits a complete access unit ONLY when every chunk `0..chunk_total` of `frame_id` has arrived or
+/// could be rebuilt from repair packets;
 /// drops partial frames cleanly when a newer `frame_id` begins (zero corrupted frames / zero OOM).
 #[derive(Default)]
 pub struct H264Reassembler {
@@ -337,6 +377,12 @@ pub struct H264Reassembler {
     slot_buf: Vec<u8>,
     /// Stored byte length for each chunk slot; `0` means not yet received.
     slot_lens: Vec<u16>,
+    /// Repair packets of the current frame `(index, symbol)` and the length of its last chunk.
+    repair: Vec<(u16, Vec<u8>)>,
+    last_len: u16,
+    /// Chunks lost and expected since the last [`Self::take_loss`].
+    lost: u32,
+    expected: u32,
 }
 
 impl H264Reassembler {
@@ -350,6 +396,13 @@ impl H264Reassembler {
         self.chunk_total = 0;
         self.received_count = 0;
         self.slot_lens.clear();
+        self.repair.clear();
+    }
+
+    /// Chunks that did not arrive, and all that should have, since the last call. Chunks that
+    /// repair packets replaced count as lost: the teacher needs to know how bad the network is.
+    pub fn take_loss(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.lost), std::mem::take(&mut self.expected))
     }
 
     /// Pushes one authenticated H.264 chunk. Returns `Some((is_keyframe, full_annex_b_bytes))`
@@ -383,36 +436,9 @@ impl H264Reassembler {
         {
             return None;
         }
-        let need_reset = if let Some(cur) = self.active_frame {
-            if frame_id != cur {
-                // Wrapping u16 order check: ignore late chunks from older frames.
-                let ahead = frame_id.wrapping_sub(cur);
-                if ahead == 0 || ahead >= 32_768 {
-                    return None;
-                }
-                true
-            } else if chunk_total != self.chunk_total {
-                return None;
-            } else {
-                false
-            }
-        } else {
-            true
-        };
-        if need_reset {
-            self.active_frame = Some(frame_id);
-            self.is_keyframe = is_keyframe;
-            self.chunk_total = chunk_total;
-            self.received_count = 0;
-            let count = usize::from(chunk_total);
-            self.slot_lens.clear();
-            self.slot_lens.resize(count, 0);
-            let required = count * MAX_SINGLE_MTU_PAYLOAD;
-            if self.slot_buf.len() < required {
-                self.slot_buf.resize(required, 0);
-            }
+        if !self.select_frame(frame_id, chunk_total, is_keyframe) {
+            return None;
         }
-
         let idx = usize::from(chunk_idx);
         if self.slot_lens[idx] == 0 {
             let off = idx * MAX_SINGLE_MTU_PAYLOAD;
@@ -420,21 +446,105 @@ impl H264Reassembler {
             self.slot_lens[idx] = data.len() as u16;
             self.received_count += 1;
         }
-        if self.received_count == self.chunk_total {
-            let count = usize::from(self.chunk_total);
-            let total_len: usize = self.slot_lens[..count].iter().map(|&l| usize::from(l)).sum();
+        self.finish_frame()
+    }
+
+    /// Pushes one authenticated repair packet. Returns the frame once enough packets of any kind
+    /// have arrived.
+    pub fn push_repair(
+        &mut self,
+        frame_id: u16,
+        index: u16,
+        (chunk_total, last_len): (u16, u16),
+        is_keyframe: bool,
+        symbol: Vec<u8>,
+    ) -> Option<(bool, Vec<u8>)> {
+        if chunk_total == 0
+            || chunk_total > MAX_H264_CHUNKS_PER_FRAME
+            || index >= MAX_REPAIR_PACKETS
+            || last_len == 0
+            || usize::from(last_len) > MAX_SINGLE_MTU_PAYLOAD
+            || symbol.len() != repair::symbol_len(chunk_total, usize::from(last_len))
+            || !self.select_frame(frame_id, chunk_total, is_keyframe)
+            || self.repair.iter().any(|(known, _)| *known == index)
+        {
+            return None;
+        }
+        self.last_len = last_len;
+        self.repair.push((index, symbol));
+        self.finish_frame()
+    }
+
+    /// Makes `frame_id` the current frame. `false`: the packet is late or contradicts the others.
+    fn select_frame(&mut self, frame_id: u16, chunk_total: u16, is_keyframe: bool) -> bool {
+        if let Some(cur) = self.active_frame {
+            if frame_id == cur {
+                // 0 after the frame was complete.
+                return chunk_total == self.chunk_total;
+            }
+            // Wrapping u16 order check: ignore late packets from older frames.
+            let ahead = frame_id.wrapping_sub(cur);
+            if ahead >= 32_768 {
+                return false;
+            }
+            self.count_loss();
+            // Nothing of the frames in between arrived, so their size is unknown.
+            self.lost = self.lost.saturating_add(u32::from(ahead - 1));
+            self.expected = self.expected.saturating_add(u32::from(ahead - 1));
+        }
+        self.active_frame = Some(frame_id);
+        self.is_keyframe = is_keyframe;
+        self.chunk_total = chunk_total;
+        self.received_count = 0;
+        self.repair.clear();
+        let count = usize::from(chunk_total);
+        self.slot_lens.clear();
+        self.slot_lens.resize(count, 0);
+        let required = count * MAX_SINGLE_MTU_PAYLOAD;
+        if self.slot_buf.len() < required {
+            self.slot_buf.resize(required, 0);
+        }
+        true
+    }
+
+    /// Counts the chunks of the current frame, which is over.
+    fn count_loss(&mut self) {
+        let missing = u32::from(self.chunk_total - self.received_count);
+        self.lost = self.lost.saturating_add(missing);
+        self.expected = self.expected.saturating_add(u32::from(self.chunk_total));
+    }
+
+    fn finish_frame(&mut self) -> Option<(bool, Vec<u8>)> {
+        let count = usize::from(self.chunk_total);
+        let full = if self.received_count == self.chunk_total {
+            let total_len: usize = self.slot_lens.iter().map(|&l| usize::from(l)).sum();
             let mut full = Vec::with_capacity(total_len);
-            for (i, &len) in self.slot_lens[..count].iter().enumerate() {
+            for (i, &len) in self.slot_lens.iter().enumerate() {
                 let off = i * MAX_SINGLE_MTU_PAYLOAD;
                 full.extend_from_slice(&self.slot_buf[off..off + usize::from(len)]);
             }
-            let kf = self.is_keyframe;
-            self.received_count = 0;
-            self.chunk_total = 0;
-            self.slot_lens.clear();
-            return Some((kf, full));
-        }
-        None
+            full
+        } else if !self.repair.is_empty() && usize::from(self.received_count) + self.repair.len() >= count {
+            let symbol = repair::symbol_len(self.chunk_total, usize::from(self.last_len));
+            let chunks = self.slot_lens.iter().enumerate().filter(|(_, len)| **len > 0).map(|(i, &len)| {
+                let off = i * MAX_SINGLE_MTU_PAYLOAD;
+                let mut data = self.slot_buf[off..off + usize::from(len)].to_vec();
+                data.resize(symbol, 0);
+                (i as u16, data)
+            });
+            let extra = self.repair.iter().map(|(index, data)| (self.chunk_total + index, data.clone()));
+            let mut full = repair::rebuild(self.chunk_total, symbol, chunks.chain(extra))?;
+            full.truncate((count - 1) * MAX_SINGLE_MTU_PAYLOAD + usize::from(self.last_len));
+            full
+        } else {
+            return None;
+        };
+        self.count_loss();
+        self.received_count = 0;
+        self.chunk_total = 0;
+        self.slot_lens.clear();
+        self.repair.clear();
+        Some((self.is_keyframe, full))
     }
 }
 
@@ -537,6 +647,29 @@ impl StreamOpener {
                 chunk_total,
                 is_keyframe,
                 data: payload.to_vec(),
+            });
+        }
+        if x == REPAIR_MAGIC_X {
+            let chunk_total = h & !H264_KEYFRAME_FLAG;
+            let Some((last_len, symbol)) = plain[8..].split_first_chunk::<2>() else {
+                return Err(StreamError::CorruptPayload);
+            };
+            if chunk_total == 0
+                || chunk_total > MAX_H264_CHUNKS_PER_FRAME
+                || w >= MAX_REPAIR_PACKETS
+                || symbol.is_empty()
+                || symbol.len() > MAX_SINGLE_MTU_PAYLOAD
+            {
+                return Err(StreamError::CorruptPayload);
+            }
+            return Ok(StreamEvent::H264Repair {
+                seq,
+                frame_id: y,
+                index: w,
+                chunk_total,
+                is_keyframe: (h & H264_KEYFRAME_FLAG) != 0,
+                last_len: u16::from_be_bytes(*last_len),
+                symbol: symbol.to_vec(),
             });
         }
         if x == 0 && y == 0 && w == 0 && h == 0 && plain.len() == 8 {
@@ -684,6 +817,76 @@ mod tests {
         let mut bomb = Vec::new();
         seal_into(&sealer.cipher, TAG, 3, [0, 0, 4, 4], &zstd_huge, &mut bomb).unwrap();
         assert_eq!(open_tile(&mut opener, &bomb, 1920), Err(StreamError::DecompressionBomb));
+    }
+
+    type Received = Option<(bool, Vec<u8>)>;
+
+    /// Sends `frame` through sealer and opener without the packets in `drop`, chunks first. Returns
+    /// what the student shows and the loss it counts.
+    fn frame_with_loss(frame: &[u8], repair: u16, drop: &[usize]) -> (Received, (u32, u32)) {
+        let mut sealer = StreamSealer::new(&KEY, TAG).unwrap();
+        let mut opener = StreamOpener::new(&KEY, TAG).unwrap();
+        let mut reassembler = H264Reassembler::new();
+        let total = frame.len().div_ceil(MAX_SINGLE_MTU_PAYLOAD) as u16;
+        let mut packets = Vec::new();
+        for (i, chunk) in frame.chunks(MAX_SINGLE_MTU_PAYLOAD).enumerate() {
+            let (mut out, seq) = (Vec::new(), packets.len() as u64 + 1);
+            sealer.seal_h264_chunk_into(seq, 7, i as u16, total, true, chunk, &mut out).unwrap();
+            packets.push(out);
+        }
+        for (i, symbol) in repair_symbols(frame, repair).iter().enumerate() {
+            let (mut out, seq) = (Vec::new(), packets.len() as u64 + 1);
+            sealer.seal_h264_repair_into(seq, (7, frame.len(), true), i as u16, symbol, &mut out).unwrap();
+            assert!(out.len() + MAX_TRAILER_LEN <= 1400, "{}", out.len());
+            packets.push(out);
+        }
+        let mut done = None;
+        for (_, packet) in packets.iter().enumerate().filter(|(i, _)| !drop.contains(i)) {
+            let full = match opener.open_packet_event(packet, 1920, 1080).unwrap() {
+                StreamEvent::H264Chunk { frame_id, chunk_idx, chunk_total, is_keyframe, data, .. } => {
+                    reassembler.push(frame_id, chunk_idx, chunk_total, is_keyframe, data)
+                }
+                StreamEvent::H264Repair { frame_id, index, chunk_total, is_keyframe, last_len, symbol, .. } => {
+                    reassembler.push_repair(frame_id, index, (chunk_total, last_len), is_keyframe, symbol)
+                }
+                other => panic!("{other:?}"),
+            };
+            assert!(full.is_none() || done.is_none(), "a frame is shown once");
+            done = done.or(full);
+        }
+        (done, reassembler.take_loss())
+    }
+
+    #[test]
+    fn lost_chunks_are_rebuilt_from_repair_packets() {
+        for len in [1usize, 700, 1200, 1201, 12_345, 1200 * 200] {
+            let frame: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8 + 1).collect();
+            let chunks = len.div_ceil(MAX_SINGLE_MTU_PAYLOAD);
+            // 5 % and 20 %: the first, the last and some in between.
+            for &percent in if chunks > 100 { &[5][..] } else { &[5, 20] } {
+                let count = (chunks * percent).div_ceil(100).min(usize::from(MAX_REPAIR_PACKETS));
+                let drop: Vec<usize> = (0..count).map(|i| chunks - 1 - i * (chunks - 1) / count.max(1)).collect();
+                let (got, (lost, expected)) = frame_with_loss(&frame, count as u16, &drop);
+                let (is_keyframe, got) = got.expect("rebuilt");
+                assert!(is_keyframe && got == frame, "{len} bytes, {percent} %");
+                let distinct = drop.iter().collect::<std::collections::BTreeSet<_>>().len();
+                assert_eq!((lost as usize, expected as usize), (distinct, chunks));
+            }
+        }
+        // One more than the repair packets make up for, and a frame without repair packets.
+        let frame = vec![5u8; 12_000];
+        assert_eq!(frame_with_loss(&frame, 2, &[1, 2, 3]).0, None);
+        assert_eq!(frame_with_loss(&frame, 0, &[1]).0, None);
+        assert_eq!(frame_with_loss(&frame, 2, &[]), (Some((true, frame)), (0, 10)));
+    }
+
+    #[test]
+    fn broken_repair_packets_are_dropped() {
+        let mut r = H264Reassembler::new();
+        assert_eq!(r.push_repair(1, 0, (2, 10), false, vec![1; 10]), None);
+        assert_eq!(r.push_repair(1, MAX_REPAIR_PACKETS, (1, 10), false, vec![1; 10]), None);
+        assert_eq!(r.push_repair(1, 0, (1, 0), false, vec![]), None);
+        assert_eq!(r.push_repair(1, 0, (MAX_H264_CHUNKS_PER_FRAME + 1, 1), false, vec![1; 1200]), None);
     }
 
     #[test]

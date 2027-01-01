@@ -283,13 +283,8 @@ pub async fn revoke_live_host(st: &SharedHub, actor: &str, id: &str) -> Result<(
             let _ = s.broadcast.take();
             stopped_student_broadcast = true;
             stop_broadcast_targets = s.senders.values().cloned().collect();
-        } else if let Some(active) = s.broadcast.as_ref()
-            && let Some(sender) = active.sender.as_ref()
-        {
-            sender.set_unicast_peers(crate::transport::collect_broadcast_peer_ips(
-                &s.senders,
-                &active.excluded_hosts,
-            ));
+        } else if let Some(active) = s.broadcast.as_ref() {
+            active.sync_audience(&s.senders);
         }
         s.thumbs.remove(id);
         s.fail_file_work(id);

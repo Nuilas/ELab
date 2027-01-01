@@ -247,6 +247,7 @@ pub struct BroadcastSender {
     unicast_peers: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
     mode: Arc<AtomicU8>,
     fps: Arc<AtomicU32>,
+    repair: Arc<RepairLink>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -265,6 +266,24 @@ impl BroadcastSender {
         }
     }
 
+    /// Repair packets are sent if `any` student uses them; keyframes become rare only if `all` do.
+    pub fn set_repair(&self, support: RepairSupport) {
+        self.repair.any.store(support.any, Ordering::Release);
+        self.repair.all.store(support.all, Ordering::Release);
+    }
+
+    /// Takes the report of one student. Nobody can raise the repair share above
+    /// [`MAX_REPAIR_PERCENT`] or get a keyframe more often than every [`KEYFRAME_REQUEST_INTERVAL`].
+    pub fn on_report(&self, lost: u32, expected: u32, refresh: bool) {
+        // A few packets say nothing about the network.
+        let of = expected.max(lost).max(100);
+        let loss = (u64::from(lost) * 1000 / u64::from(of)) as u32;
+        self.repair.worst_loss.fetch_max(loss, Ordering::AcqRel);
+        if refresh {
+            self.repair.wants_keyframe.store(true, Ordering::Release);
+        }
+    }
+
     /// Updates delivery mode (`Auto` / `Multicast` / `Unicast`) without restarting the stream.
     pub fn set_mode(&self, mode: BroadcastMode) {
         self.mode.store(mode.as_u8(), Ordering::Release);
@@ -274,6 +293,24 @@ impl BroadcastSender {
     pub fn set_fps(&self, fps: u32) {
         self.fps.store(normalize_broadcast_fps(fps), Ordering::Release);
     }
+}
+
+/// Which students can use repair packets and ask for a keyframe (`Hello::stream_repair`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepairSupport {
+    pub any: bool,
+    pub all: bool,
+}
+
+/// What the students report back, shared between [`BroadcastSender`] and its encoder.
+#[derive(Default)]
+struct RepairLink {
+    any: AtomicBool,
+    all: AtomicBool,
+    /// A student cannot show the picture until a new keyframe arrives.
+    wants_keyframe: AtomicBool,
+    /// Highest loss reported since the encoder last looked, in lost packets per thousand.
+    worst_loss: AtomicU32,
 }
 
 impl Drop for BroadcastSender {
@@ -327,7 +364,8 @@ enum H264Step {
 /// H.264 halves the colour resolution and has to fit a bit budget, which leaves small text hard to
 /// read. A picture that stands still (frozen, slide, document) therefore gets half a second of
 /// sharpening delta frames and after one second a lossless pass, repeated one second later and
-/// then every 10 s for PCs that lost packets. New PCs request their own keyframe. One second also
+/// then every 10 s for PCs that lost packets. A moving picture gets a keyframe after `keyframe_ticks`,
+/// see [`KEYFRAME_INTERVAL_SECS`]. New PCs request their own keyframe. One second also
 /// keeps a blinking caret (~0.5 s) from triggering lossless passes.
 ///
 /// A `calm` picture changes in a few tiles at most. It gets its lossless pass after the same second,
@@ -335,12 +373,11 @@ enum H264Step {
 fn next_h264_step(
     (unchanged, calm): (bool, bool),
     still_ticks: u32,
-    ticks_since_kf: u32,
+    (ticks_since_kf, keyframe_ticks): (u32, u32),
     fps: u32,
 ) -> H264Step {
     if !calm || still_ticks < fps / 2 {
-        // One second, like the encoder's own GOP: a student who lost a packet waits this long.
-        return if ticks_since_kf >= fps && (unchanged || !calm) {
+        return if ticks_since_kf >= keyframe_ticks && (unchanged || !calm) {
             H264Step::Keyframe
         } else {
             H264Step::Delta
@@ -372,6 +409,27 @@ const MAX_LOSSLESS_PACKETS: usize = 2_500;
 /// Packets per second of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles
 /// and Wi-Fi drops large bursts. It is spread over many ticks, so new pictures never wait for it.
 const PASS_PACKETS_PER_SEC: u32 = 4_000;
+/// Seconds between keyframes of a moving picture. One is as large as a second of video and costs the
+/// frames after it their quality, so they are rare as long as every student can ask for one. The
+/// encoder's own GOP is the same.
+pub const KEYFRAME_INTERVAL_SECS: u32 = 4;
+/// For this long after the start keyframes still come every second: the students join one by one.
+const JOIN_SECS: u32 = 5;
+/// Students who lost packets get a new keyframe at most this often (plan.md §13).
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
+/// Repair packets per 100 packets of a frame: the least, and the most however bad the network is.
+const MIN_REPAIR_PERCENT: u32 = 5;
+const MAX_REPAIR_PERCENT: u32 = 20;
+/// Students report every two seconds; after this time a loss that is not reported again is over.
+const LOSS_MEMORY: Duration = Duration::from_secs(5);
+
+/// Repair packets for a frame of `chunks` packets at this loss. Losing 1 % of the packets needs more
+/// than 1 % of repair, because a small frame easily loses two of its few packets.
+fn repair_count(chunks: usize, loss_per_mille: u32) -> u16 {
+    let percent = (MIN_REPAIR_PERCENT + loss_per_mille / 2).min(MAX_REPAIR_PERCENT);
+    (chunks * percent as usize).div_ceil(100).min(usize::from(elab_stream::MAX_REPAIR_PACKETS)) as u16
+}
+
 /// Packets per second of a large H.264 frame (~95 Mbit/s). A switch has to hold back what arrives
 /// faster than a student's 100 Mbit/s port empties, and small ones have room for only ~100 packets.
 const FRAME_PACKETS_PER_SEC: u32 = 8_500;
@@ -575,6 +633,12 @@ struct BroadcastEncoderState {
     h264_force_kf: bool,
     /// Students miss a frame: deltas are useless to them until a real keyframe was sent.
     h264_need_idr: bool,
+    repair: Arc<RepairLink>,
+    /// Loss the repair packets are sized for (per thousand), and since when.
+    loss: (u32, Instant),
+    last_request_kf: Option<Instant>,
+    /// Ticks since the start of the broadcast.
+    ticks: u32,
     /// Ticks since the picture last changed or a keyframe reset its quality.
     h264_still_ticks: u32,
     /// Packets that small changes may still take, see [`CALM_PACKETS_PER_SEC`].
@@ -646,9 +710,13 @@ impl BroadcastEncoderState {
             h264_enc: None,
             h264_frame: EncodedVideoFrame::default(),
             h264_frame_id: 1,
-            h264_ticks_since_kf: target_fps,
+            h264_ticks_since_kf: u32::MAX,
             h264_force_kf: false,
             h264_need_idr: false,
+            repair: Arc::default(),
+            loss: (0, Instant::now()),
+            last_request_kf: None,
+            ticks: 0,
             h264_still_ticks: 0,
             calm_credit: CALM_BURST,
             sharp: false,
@@ -680,8 +748,38 @@ impl BroadcastEncoderState {
             self.target_fps = fps;
             // Rebuild H.264 encoder on the next frame with the new rate/GOP settings.
             self.h264_enc = None;
-            self.h264_ticks_since_kf = fps;
+            self.h264_ticks_since_kf = u32::MAX;
         }
+    }
+
+    fn keyframe_ticks(&self) -> u32 {
+        if self.repair.all.load(Ordering::Acquire) && self.ticks > self.target_fps * JOIN_SECS {
+            self.target_fps * KEYFRAME_INTERVAL_SECS
+        } else {
+            self.target_fps
+        }
+    }
+
+    /// Whether to answer the students' request for a keyframe now. A sharp picture waits with it: its
+    /// lossless tiles reach every student, and a keyframe would only blur the text again.
+    fn take_keyframe_request(&mut self) -> bool {
+        let due = !self.sharp
+            && self.last_request_kf.is_none_or(|at| at.elapsed() >= KEYFRAME_REQUEST_INTERVAL)
+            && self.repair.wants_keyframe.swap(false, Ordering::AcqRel);
+        if due {
+            self.last_request_kf = Some(Instant::now());
+        }
+        due
+    }
+
+    /// The loss to size repair packets for. It rises at once and falls after [`LOSS_MEMORY`].
+    fn current_loss(&mut self) -> u32 {
+        let reported = self.repair.worst_loss.load(Ordering::Acquire);
+        if reported > self.loss.0 || self.loss.1.elapsed() >= LOSS_MEMORY {
+            self.repair.worst_loss.store(0, Ordering::Release);
+            self.loss = (reported, Instant::now());
+        }
+        self.loss.0
     }
 
     /// Whether the captured picture is the one in `prev_frame`.
@@ -813,6 +911,7 @@ impl BroadcastEncoderState {
             std::thread::sleep(left.min(CAPTURE_POLL));
         }
         self.tick_at = Instant::now();
+        self.ticks = self.ticks.saturating_add(1);
         let fw = self.frame_buf.width as usize;
         let fh = self.frame_buf.height as usize;
         let Some(frame_len) = fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) else {
@@ -846,10 +945,13 @@ impl BroadcastEncoderState {
                 && let Some(enc) = factory(w, h, self.target_fps)
             {
                 self.h264_enc = Some((w, h, enc));
-                self.h264_ticks_since_kf = self.target_fps;
+                self.h264_ticks_since_kf = u32::MAX;
             }
             let unchanged = self.is_unchanged();
-            let forced = force_full || !self.has_prev || self.h264_force_kf;
+            let asked = self.take_keyframe_request();
+            let forced = force_full || asked || !self.has_prev || self.h264_force_kf;
+            let keyframe_ticks = self.keyframe_ticks();
+            let loss = self.current_loss();
             let refill = (CALM_PACKETS_PER_SEC / self.target_fps) as usize;
             self.calm_credit = (self.calm_credit + refill).min(CALM_BURST);
             // The tiles that changed, already sealed into the first worker.
@@ -866,7 +968,7 @@ impl BroadcastEncoderState {
                     next_h264_step(
                         (unchanged, calm),
                         self.h264_still_ticks,
-                        self.h264_ticks_since_kf,
+                        (self.h264_ticks_since_kf, keyframe_ticks),
                         self.target_fps,
                     )
                 };
@@ -923,7 +1025,9 @@ impl BroadcastEncoderState {
                         }
                         let frame_id = self.h264_frame_id;
                         self.h264_frame_id = self.h264_frame_id.wrapping_add(1);
-                        let is_kf = self.h264_frame.is_keyframe || force_kf;
+                        // A late encoder answers `force_kf` with the next frame: a delta must not
+                        // pass for a keyframe, students would decode it onto the wrong picture.
+                        let is_kf = self.h264_frame.is_keyframe || has_idr(&self.h264_frame.annex_b);
                         let chunk_total_u16 = total_chunks as u16;
                         for (idx, chunk) in self.h264_frame.annex_b.chunks(max_chunk).enumerate() {
                             if stop_flag.load(Ordering::Relaxed) {
@@ -952,8 +1056,25 @@ impl BroadcastEncoderState {
                                 self.seq = next_seq;
                             }
                         }
+                        if self.repair.any.load(Ordering::Acquire) {
+                            let frame = &self.h264_frame.annex_b;
+                            let count = repair_count(total_chunks, loss);
+                            for (idx, symbol) in elab_stream::repair_symbols(frame, count).iter().enumerate() {
+                                let Some(next_seq) = self.seq.checked_add(1) else { break };
+                                let start = worker.pkt_buf.len();
+                                let id = (frame_id, frame.len(), is_kf);
+                                if worker
+                                    .sealer
+                                    .seal_h264_repair_into(self.seq, id, idx as u16, symbol, &mut worker.pkt_buf)
+                                    .is_ok()
+                                {
+                                    worker.pkt_ranges.push(start..worker.pkt_buf.len());
+                                    self.seq = next_seq;
+                                }
+                            }
+                        }
                         self.remember_frame(unchanged);
-                        self.h264_ticks_since_kf = if is_kf {
+                        self.h264_ticks_since_kf = if is_kf || force_kf {
                             0
                         } else {
                             self.h264_ticks_since_kf.saturating_add(1)
@@ -971,7 +1092,7 @@ impl BroadcastEncoderState {
                         }
                         // Not even a keyframe fits: send the picture as tiles. A moving picture
                         // tries the next keyframe in half a second, a still one not at all.
-                        self.h264_ticks_since_kf = self.target_fps / 2;
+                        self.h264_ticks_since_kf = keyframe_ticks - self.target_fps / 2;
                         if let Some(worker) = self.workers.first_mut() {
                             worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
                             self.send_rate = PASS_PACKETS_PER_SEC;
@@ -1145,6 +1266,8 @@ pub fn start_broadcast_sender(
     let target_fps = normalize_broadcast_fps(options.fps);
     let fps = Arc::new(AtomicU32::new(target_fps));
     let fps_ref = fps.clone();
+    let repair = Arc::new(RepairLink::default());
+    let repair_ref = repair.clone();
 
     let task = tokio::spawn(async move {
         let Ok(mcast) = msg.multicast_group.parse::<Ipv4Addr>() else {
@@ -1173,7 +1296,9 @@ pub fn start_broadcast_sender(
             12 + 8 + elab_stream::MAX_SINGLE_MTU_PAYLOAD + 16 + MAX_TRAILER_LEN,
         );
         let mut encoder =
-            Some(BroadcastEncoderState::new(workers, h264_factory, target_fps, (msg.width, msg.height)));
+            BroadcastEncoderState::new(workers, h264_factory, target_fps, (msg.width, msg.height));
+        encoder.repair = repair_ref;
+        let mut encoder = Some(encoder);
         let mut active_fps = target_fps;
         while !stop_flag.load(Ordering::Relaxed) {
             let desired_fps = normalize_broadcast_fps(fps_ref.load(Ordering::Acquire));
@@ -1257,6 +1382,7 @@ pub fn start_broadcast_sender(
         unicast_peers,
         mode,
         fps,
+        repair,
         task,
     }
 }
@@ -1412,15 +1538,15 @@ mod tests {
     fn unchanged_picture_is_sharpened_and_then_sent_lossless() {
         let fps = 30;
         // Keyframe just sent, picture never changes again.
-        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step((true, true), t, t, fps)).collect();
+        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step((true, true), t, (t, fps), fps)).collect();
         assert!(steps[..15].iter().all(|s| *s == H264Step::Delta));
         let lossless: Vec<_> =
             (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
         assert_eq!(lossless, [30, 60, 360]);
         assert!(!steps.contains(&H264Step::Keyframe));
-        // Moving pictures keep the one-second recovery interval.
-        assert_eq!(next_h264_step((false, false), 0, fps - 1, fps), H264Step::Delta);
-        assert_eq!(next_h264_step((false, false), 0, fps, fps), H264Step::Keyframe);
+        // Moving pictures get their keyframe on time.
+        assert_eq!(next_h264_step((false, false), 0, (fps * 4 - 1, fps * 4), fps), H264Step::Delta);
+        assert_eq!(next_h264_step((false, false), 0, (fps * 4, fps * 4), fps), H264Step::Keyframe);
     }
 
     #[test]
@@ -1520,6 +1646,7 @@ mod tests {
                     StreamEvent::H264Chunk { frame_id, .. } => ids.push(frame_id),
                     StreamEvent::Tile(_) => tiles += 1,
                     StreamEvent::EndOfFrame { .. } => {}
+                    StreamEvent::H264Repair { .. } => panic!("nobody uses repair packets"),
                 }
             }
             (asked.load(Ordering::Relaxed), ids, tiles)
@@ -1572,7 +1699,7 @@ mod tests {
             let (mut video, mut tiles) = (false, 0);
             for range in &enc.workers[0].pkt_ranges {
                 match opener.open_packet_event(&enc.workers[0].pkt_buf[range.clone()], SIDE, SIDE).unwrap() {
-                    StreamEvent::H264Chunk { .. } => video = true,
+                    StreamEvent::H264Chunk { .. } | StreamEvent::H264Repair { .. } => video = true,
                     StreamEvent::Tile(t) => {
                         tiles += 1;
                         for (i, line) in t.bgra.chunks_exact(usize::from(t.w) * 4).enumerate() {
@@ -1689,6 +1816,63 @@ mod tests {
             let (waited, seen) = run(&mut enc);
             assert!(waited >= tick && waited < tick * 2 && seen == 1, "{waited:?} {seen}");
         }
+    }
+
+    #[test]
+    fn keyframes_are_rare_only_while_every_student_can_ask_for_one() {
+        const FPS: usize = 30;
+        let (key, tag) = derive_stream_crypto("sess-1", &crate::rest::new_show_session_key_b64()).unwrap();
+        // A new picture on every capture.
+        let source: FrameCapturer = Arc::new(|out: Option<&mut CapturedFrame>| {
+            if let Some(out) = out {
+                let stamp = next_frame_stamp();
+                out.set(64, 64, stamp, &[stamp as u8; 64 * 64 * 4]);
+            }
+            true
+        });
+        let factory: VideoEncoderFactory = Arc::new(|_, _, _| {
+            Some(Box::new(|_: &[u8], kf: bool, out: &mut EncodedVideoFrame| {
+                *out = EncodedVideoFrame { is_keyframe: kf, annex_b: vec![9; 30_000] };
+                true
+            }))
+        });
+        let mut enc =
+            BroadcastEncoderState::new(vec![TileWorker::new(&key, tag).unwrap()], Some(factory), 30, (64, 64));
+        let link = Arc::new(RepairLink::default());
+        enc.repair = link.clone();
+        let (stop, refresh) = (AtomicBool::new(false), AtomicBool::new(false));
+        // Packets of each tick, and the ticks with a keyframe.
+        let mut run = |ticks: usize| {
+            let mut keyframes = Vec::new();
+            for i in 0..ticks {
+                enc.encode_next_frame(&source, &stop, &refresh);
+                if enc.h264_frame.is_keyframe {
+                    keyframes.push(i);
+                }
+            }
+            (enc.workers[0].pkt_ranges.len(), keyframes)
+        };
+        // Old clients only: 25 chunks without repair packets and a keyframe every second.
+        let (packets, keyframes) = run(FPS * 10);
+        assert_eq!((packets, keyframes.len()), (25, 10), "{keyframes:?}");
+        link.any.store(true, Ordering::Relaxed);
+        assert_eq!(run(1).0, 27);
+        link.all.store(true, Ordering::Relaxed);
+        let (_, keyframes) = run(FPS * 12);
+        assert_eq!(keyframes.len(), 3, "{keyframes:?}");
+
+        // Only the first request is answered at once.
+        let (_, due) = run(FPS);
+        assert!(due.len() <= 1);
+        link.wants_keyframe.store(true, Ordering::Relaxed);
+        assert_eq!(run(3).1, [0]);
+        link.wants_keyframe.store(true, Ordering::Relaxed);
+        assert!(run(FPS).1.is_empty());
+        // Loss makes the next frame safer, up to the limit.
+        link.worst_loss.store(1000, Ordering::Relaxed);
+        assert_eq!(run(1).0, 25 + 5);
+        assert_eq!((repair_count(25, 0), repair_count(25, 10), repair_count(1, 0)), (2, 3, 1));
+        assert_eq!(repair_count(512, 1000), 103);
     }
 
     #[test]

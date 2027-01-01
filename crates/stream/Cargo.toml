@@ -13,4 +13,5 @@ zstd.workspace = true
 jpeg-encoder.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true
+raptorq.workspace = true
 thiserror.workspace = true

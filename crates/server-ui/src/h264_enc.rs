@@ -231,7 +231,7 @@ mod win_impl {
         unsafe {
             let codec_api: Option<ICodecAPI> = mft.cast().ok();
             let target_bps = if fps >= 60 { 10_000_000u32 } else { 6_000_000u32 };
-            let gop_frames = fps.max(15);
+            let gop_frames = fps.max(15) * elab_server_core::broadcast::KEYFRAME_INTERVAL_SECS;
             let apply_low_latency = |api: &ICodecAPI| {
                 let v_true = VARIANT::from(true);
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
@@ -242,8 +242,9 @@ mod win_impl {
                 let v_zero = VARIANT::from(0u32);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_zero);
-                // Caps a keyframe at roughly 125-190 KB. 300 kbit (37 KB) left 1080p text unreadable.
-                let v_buf = VARIANT::from(if fps >= 60 { 1_500_000u32 } else { 1_000_000u32 });
+                // Measured with NVENC and scrolling text: keyframes of ~300 KB instead of ~650 KB, which
+                // is ~25 ms on a student's 100 Mbit/s port. 250 kbit and less blur the text visibly.
+                let v_buf = VARIANT::from(400_000u32);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
                 let v_gop = VARIANT::from(gop_frames);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);

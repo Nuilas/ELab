@@ -15,6 +15,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Ekran yayınında öğretmen yazarken veya fareyi gezdirirken öğrenci ekranındaki yazı artık bulanıklaşmıyor.
 - Ekran yayınında görüntü netleşirken oluşan kısa takılma kaldırıldı; ekrandaki değişiklik beklemeden gönderiliyor.
 - Ekran yayınında sayfa değişirken küçük ağ anahtarlarında (switch) görüntünün donmasına yol açan paket kaybı azaltıldı.
+- Ekran yayınında ağda paket kaybolunca görüntü artık donmuyor; kaybolan parçalar öğrenci bilgisayarında onarılıyor.
+- Ekran yayınında kaydırılan yazılar ve hareketli görüntüler daha net, gecikme daha düşük.
 
 ## [0.3.1-beta.1] - 2027-01-01
 

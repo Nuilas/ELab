@@ -25,7 +25,7 @@ use elab_proto::messages::{
     FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
     FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, HelloMsg,
     MAX_LISTING_ENTRIES, NO_USER_ON_SCREEN, PingMsg,
-    RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
+    RestrictEventMsg, ShowReportMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
 use elab_proto::validate::{ensure_not_system_folder, validate_lesson_url, validate_program};
 use elab_proto::{
@@ -1332,6 +1332,7 @@ async fn run_session<IO>(
         file_browser: true,
         lesson_tools: true,
         large_files: true,
+        stream_repair: true,
     };
     if !write_session_frame(&mut wr, &frame_of(FrameKind::Hello, &hello)).await {
         return;
@@ -1623,6 +1624,7 @@ async fn run_session<IO>(
                                 teacher_key,
                                 bind_v4,
                                 ui_pipe.clone(),
+                                fx_out_tx.clone(),
                             )));
                         }
                     }
@@ -2020,6 +2022,55 @@ fn stream_fx_get_frames(req: &FxGetHeader, tx: &mpsc::Sender<Frame>) -> Result<F
     Ok(summary)
 }
 
+/// Decides when the teacher hears about lost broadcast packets.
+struct LossReporter {
+    session_id: String,
+    asked_at: Option<std::time::Instant>,
+    reported_at: std::time::Instant,
+    lost: u32,
+    expected: u32,
+}
+
+impl LossReporter {
+    /// Packet loss is reported at most this often, and not at all while nothing is lost.
+    const EVERY: Duration = Duration::from_secs(2);
+    /// Pause before asking for a keyframe again. The teacher limits how many are really sent.
+    const ASK_AGAIN: Duration = Duration::from_secs(1);
+
+    fn new(session_id: String, now: std::time::Instant) -> Self {
+        Self { session_id, asked_at: None, reported_at: now, lost: 0, expected: 0 }
+    }
+
+    /// `stuck`: nothing can be shown until the next keyframe.
+    fn next(&mut self, now: std::time::Instant, stuck: bool, (lost, expected): (u32, u32)) -> Option<ShowReportMsg> {
+        self.lost = self.lost.saturating_add(lost);
+        self.expected = self.expected.saturating_add(expected);
+        if !stuck {
+            self.asked_at = None;
+        }
+        let refresh = stuck && self.asked_at.is_none_or(|at| now.duration_since(at) >= Self::ASK_AGAIN);
+        let due = now.duration_since(self.reported_at) >= Self::EVERY;
+        if due && self.lost == 0 && !refresh {
+            // A long quiet time must not hide a burst that comes later.
+            self.reported_at = now;
+            self.expected = 0;
+        }
+        if !refresh && !(due && self.lost > 0) {
+            return None;
+        }
+        self.reported_at = now;
+        if refresh {
+            self.asked_at = Some(now);
+        }
+        Some(ShowReportMsg {
+            session_id: self.session_id.clone(),
+            lost: std::mem::take(&mut self.lost),
+            expected: std::mem::take(&mut self.expected),
+            refresh,
+        })
+    }
+}
+
 /// Phase 1b UDP `7445` multicast receiver decrypting AES-256-GCM + replay-checked stream packets
 /// and forwarding decoded 64x64 BGRA tiles to the user-session broadcast display window.
 async fn run_multicast_receiver(
@@ -2027,6 +2078,7 @@ async fn run_multicast_receiver(
     teacher_key: [u8; 32],
     local_v4: Ipv4Addr,
     ui_pipe: Arc<crate::win::UiPipeHandle>,
+    reports: mpsc::Sender<Frame>,
 ) {
     let Ok(mcast) = start.multicast_group.parse::<Ipv4Addr>() else { return };
     let Ok(raw_key) = B64.decode(start.session_key_b64.as_bytes()) else { return };
@@ -2063,51 +2115,53 @@ async fn run_multicast_receiver(
     let mut h264_reasm = elab_stream::H264Reassembler::new();
     let mut last_h264_frame_id: Option<u16> = None;
     let mut h264_awaiting_keyframe = true;
+    let mut reporter = LossReporter::new(start.session_id.clone(), std::time::Instant::now());
     let mut buf = vec![0u8; 65_535];
     loop {
         match sock.recv_from(&mut buf).await {
             Ok((n, _)) => {
-                if let Ok(ev) = opener.open_packet_event(&buf[..n], start.width, start.height) {
-                    match ev {
-                        elab_stream::StreamEvent::H264Chunk {
-                            frame_id,
-                            chunk_idx,
-                            chunk_total,
-                            is_keyframe,
-                            data,
-                            ..
-                        } => {
-                            if let Some((kf, full_au)) =
-                                h264_reasm.push_slice(frame_id, chunk_idx, chunk_total, is_keyframe, &data)
-                            {
-                                let jumped = last_h264_frame_id
-                                    .is_some_and(|prev| frame_id != prev.wrapping_add(1));
-                                if kf {
-                                    h264_awaiting_keyframe = false;
-                                } else if jumped || h264_awaiting_keyframe {
-                                    h264_awaiting_keyframe = true;
-                                    continue;
-                                }
-                                last_h264_frame_id = Some(frame_id);
-                                ui_pipe.send(&PipeCommand::ShowH264 {
-                                    is_keyframe: kf,
-                                    data: full_au,
-                                });
-                            }
-                        }
-                        elab_stream::StreamEvent::EndOfFrame { .. } => {
-                            ui_pipe.send(&PipeCommand::ShowCommit);
-                        }
-                        elab_stream::StreamEvent::Tile(tile) => {
-                            ui_pipe.send(&PipeCommand::ShowTile {
-                                x: tile.x,
-                                y: tile.y,
-                                w: tile.w,
-                                h: tile.h,
-                                bgra: tile.bgra,
-                            });
-                        }
+                let Ok(ev) = opener.open_packet_event(&buf[..n], start.width, start.height) else { continue };
+                let (frame_id, full) = match ev {
+                    elab_stream::StreamEvent::H264Chunk {
+                        frame_id, chunk_idx, chunk_total, is_keyframe, data, ..
+                    } => (frame_id, h264_reasm.push_slice(frame_id, chunk_idx, chunk_total, is_keyframe, &data)),
+                    elab_stream::StreamEvent::H264Repair {
+                        frame_id, index, chunk_total, is_keyframe, last_len, symbol, ..
+                    } => (
+                        frame_id,
+                        h264_reasm.push_repair(frame_id, index, (chunk_total, last_len), is_keyframe, symbol),
+                    ),
+                    elab_stream::StreamEvent::EndOfFrame { .. } => {
+                        ui_pipe.send(&PipeCommand::ShowCommit);
+                        continue;
                     }
+                    elab_stream::StreamEvent::Tile(tile) => {
+                        ui_pipe.send(&PipeCommand::ShowTile {
+                            x: tile.x,
+                            y: tile.y,
+                            w: tile.w,
+                            h: tile.h,
+                            bgra: tile.bgra,
+                        });
+                        continue;
+                    }
+                };
+                let Some((kf, data)) = full else { continue };
+                let jumped = last_h264_frame_id.is_some_and(|prev| frame_id != prev.wrapping_add(1));
+                if kf {
+                    h264_awaiting_keyframe = false;
+                } else if jumped {
+                    h264_awaiting_keyframe = true;
+                }
+                if !h264_awaiting_keyframe {
+                    last_h264_frame_id = Some(frame_id);
+                    ui_pipe.send(&PipeCommand::ShowH264 { is_keyframe: kf, data });
+                }
+                let stuck = h264_awaiting_keyframe || ui_pipe.awaits_h264_keyframe();
+                let report = reporter.next(std::time::Instant::now(), stuck, h264_reasm.take_loss());
+                if let Some(report) = report {
+                    // A full queue means the connection is stuck; the next frame asks again.
+                    let _ = reports.try_send(frame_of(FrameKind::ShowReport, &report));
                 }
             }
             Err(e)
@@ -2128,6 +2182,26 @@ async fn run_multicast_receiver(
 #[cfg(test)]
 mod collect_pattern_tests {
     use super::*;
+
+    #[test]
+    fn teacher_hears_about_loss_but_is_not_flooded() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut r = LossReporter::new("s".into(), start);
+        let mut next = |ms, stuck, loss| r.next(at(ms), stuck, loss).map(|m| (m.lost, m.expected, m.refresh));
+        // A picture that cannot be shown is reported at once, then once a second.
+        assert_eq!(next(0, true, (0, 0)), Some((0, 0, true)));
+        assert_eq!((next(20, true, (1, 10)), next(900, true, (0, 10))), (None, None));
+        assert_eq!(next(1000, true, (0, 10)), Some((1, 30, true)));
+        // Shown again: loss alone is summed up for two seconds.
+        assert_eq!(next(1100, false, (2, 10)), None);
+        assert_eq!(next(3000, false, (0, 10)), Some((2, 20, false)));
+        // Nothing lost, nothing sent, and the quiet time does not water down what comes after it.
+        assert_eq!((next(6000, false, (0, 9000)), next(6100, false, (5, 10))), (None, None));
+        assert_eq!(next(8000, false, (0, 90)), Some((5, 100, false)));
+        // The next loss is asked about at once again.
+        assert_eq!(next(8100, true, (1, 10)), Some((1, 10, true)));
+    }
 
     #[cfg(windows)]
     #[test]

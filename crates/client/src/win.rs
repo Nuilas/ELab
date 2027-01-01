@@ -417,6 +417,12 @@ impl UiPipeHandle {
         }
     }
 
+    /// The student's window shows nothing new until the next keyframe.
+    pub fn awaits_h264_keyframe(&self) -> bool {
+        // Without a logged-on user nobody takes the frames, and no keyframe would change that.
+        self.is_helper_connected() && self.h264_awaiting_keyframe.load(StdOrdering::Acquire)
+    }
+
     pub fn set_helper_connected(&self, connected: bool) {
         self.helper_connected.store(connected, StdOrdering::Release);
     }
@@ -526,6 +532,8 @@ impl UiPipeHandle {
             });
             let mut front: Vec<PipeCommand> = Vec::new();
             if let Some((width, height, windowed)) = show {
+                // The new helper's decoder can start with a keyframe only.
+                self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
                 front.push(PipeCommand::ShowStart { width, height, windowed });
             }
             if overlay.is_some() {

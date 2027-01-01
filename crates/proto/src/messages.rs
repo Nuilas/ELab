@@ -66,6 +66,10 @@ pub struct HelloMsg {
     /// refuse one above 200 MB.
     #[serde(default)]
     pub large_files: bool,
+    /// The client uses the repair packets of a broadcast and asks for a new keyframe when they were
+    /// not enough ([`ShowReportMsg`]). For older clients keyframes are sent every second.
+    #[serde(default)]
+    pub stream_repair: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +260,17 @@ pub struct ShowStartMsg {
     #[serde(default)]
     pub sign_pub_b64: String,
     pub windowed: bool,
+}
+
+/// Student to teacher during a broadcast: packet loss, or a picture that cannot be shown without a
+/// new keyframe.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShowReportMsg {
+    pub session_id: String,
+    /// Packets that did not arrive, and all that should have, since the last report.
+    pub lost: u32,
+    pub expected: u32,
+    pub refresh: bool,
 }
 
 /// Remote control input (plan.md §13: mouse position normalized 0..=65535 over the remote

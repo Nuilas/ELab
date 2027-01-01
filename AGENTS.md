@@ -72,7 +72,7 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 | `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, öğrenci pencereleri `paint`/`student_ui` ve ders araçları `lesson`; `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `receive` (gelen dosyaları parça parça diske yazma), `restrict`, `update_flow` |
 | `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu, `changelog` (`CHANGELOG.md` okuma); `src/bin/epkg.rs` imzalama ve sürüm notu aracı |
 | `crates/updater` | `elab-updater.exe`: öğretmen PC güncelleyici servisi `ELabGuncelleyici` (GitHub yoklama, kurulum) |
-| `crates/stream` | Ekran akışı paketleri (AES-256-GCM, tekrar penceresi) |
+| `crates/stream` | Ekran akışı paketleri (AES-256-GCM, tekrar penceresi), `repair` (H.264 karelerinde RaptorQ kayıp onarımı) |
 | `tools/netcheck` | Aşama 0 ağ testi |
 | `installer/ELab.iss` | Inno Setup kurulum paketi |
 | `.github/workflows` | `ci.yml` (dev/main/PR), `release.yml` (etiket → imzalı `.epkg`, beta = ön sürüm) |
