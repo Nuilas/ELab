@@ -32,6 +32,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path 'C:\elab-cargo-target' | Out-Null
           "CARGO_TARGET_DIR=C:\elab-cargo-target" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # git yoksa checkout depoyu zip olarak indirir; dosya saatleri saatlerce eski görünür ve Cargo
+          # değişen kaynağı derlenmiş sayar. Tarih yenilenince yalnız kendi crate'lerimiz yeniden derlenir.
+          $now = Get-Date
+          Get-ChildItem crates, tools -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
 
       - name: Test workspace (unit + headless Rune UI)
         shell: pwsh
