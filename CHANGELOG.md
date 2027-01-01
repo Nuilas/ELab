@@ -17,6 +17,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Ekran yayınında sayfa değişirken küçük ağ anahtarlarında (switch) görüntünün donmasına yol açan paket kaybı azaltıldı.
 - Ekran yayınında ağda paket kaybolunca görüntü artık donmuyor; kaybolan parçalar öğrenci bilgisayarında onarılıyor.
 - Ekran yayınında kaydırılan yazılar ve hareketli görüntüler daha net, gecikme daha düşük.
+- Ekran yayını ekran kartı kullanan öğrenci bilgisayarlarında daha çabuk çözülüp gösteriliyor.
 
 ## [0.3.1-beta.1] - 2027-01-01
 

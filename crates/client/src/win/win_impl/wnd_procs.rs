@@ -152,6 +152,16 @@ pub(super) fn refresh_stale_staging() {
     if !SHOW_STAGING_STALE.swap(false, Ordering::AcqRel) {
         return;
     }
+    // `WM_PAINT` borrows the picture for the upload (~1 ms). Without it the tiles would be drawn
+    // onto an older picture.
+    for _ in 0..40 {
+        let borrowed = SHOW_USE_NV12.load(Ordering::Acquire)
+            && SHOW_NV12.lock().is_ok_and(|nv| nv.data.is_empty());
+        if !borrowed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let Ok(mut staging) = SHOW_STAGING.lock() else { return };
     if SHOW_USE_NV12.load(Ordering::Acquire)
         && let Ok(nv) = SHOW_NV12.lock()
