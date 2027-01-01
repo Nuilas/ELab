@@ -5,7 +5,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
-## [0.2.1] - 2027-01-01
+## [0.3.0] - 2027-01-01
 
 ### Eklendi
 
