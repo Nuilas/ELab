@@ -62,6 +62,8 @@ pub struct HostRecord {
     pub locked: bool,
     pub mac: String,
     pub ip: String,
+    #[serde(default)]
+    pub netmask: String,
     pub fg_app: String,
     pub freeze: FreezeSummary,
     pub folder_used_mb: u32,
@@ -95,6 +97,11 @@ impl HostRecord {
         Some((mac, self.ip.parse().ok()))
     }
 
+    /// Optional IPv4 subnet mask learned from the client's `Hello` (for directed WoL broadcast).
+    pub fn wol_netmask(&self) -> Option<std::net::Ipv4Addr> {
+        self.netmask.parse().ok()
+    }
+
     /// Offline placeholder created at enrollment time, before the first `Hello`.
     pub fn enrolled(id: &str, hostname: &str, cert_serial: &str, cert_sha256: &str) -> Self {
         Self {
@@ -110,6 +117,7 @@ impl HostRecord {
             locked: false,
             mac: String::new(),
             ip: String::new(),
+            netmask: String::new(),
             fg_app: String::new(),
             freeze: FreezeSummary::default(),
             folder_used_mb: 0,
@@ -186,7 +194,11 @@ pub struct ServerHub {
     pub ca_key_pem: String,
     pub admin_token: String,
     pub mcp_token: String,
+    pub mcp_enabled: bool,
+    pub mcp_bind: String,
+    pub mcp_port: u16,
     pub mcp_screenshot_enabled: bool,
+    pub mcp_exec_enabled: bool,
     pub emergency_hotkey: String,
     pub emergency_hash: String,
     pub unlock_on_disconnect: bool,
@@ -223,7 +235,11 @@ impl ServerHub {
             ca_key_pem: ca.key_pem,
             admin_token: admin_token.into(),
             mcp_token: mcp_token.into(),
-            mcp_screenshot_enabled: false,
+            mcp_enabled: false,
+            mcp_bind: "127.0.0.1".into(),
+            mcp_port: 7081,
+            mcp_screenshot_enabled: true,
+            mcp_exec_enabled: false,
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
             unlock_on_disconnect: true,
@@ -294,7 +310,8 @@ impl ServerHub {
     ) {
         let clean_req = elab_proto::sanitize_display_text(request_id, 64);
         let clean_action = elab_proto::sanitize_display_text(action, 32);
-        let clean_msg = elab_proto::sanitize_display_text(raw_message, 200);
+        let max_msg = if clean_action == "exec" { 3500 } else { 200 };
+        let clean_msg = elab_proto::sanitize_display_text(raw_message, max_msg);
         if let Some(host) = self.hosts.get_mut(host_id) {
             host.last_result = Some(LastCommandResult {
                 request_id: clean_req,

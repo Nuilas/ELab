@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Drawing of what the student sees from ELab: lock screen, teacher message, countdown.
+//! Drawing of what the student sees from ELab: lock screen and teacher message.
 //! Pure GDI on the device context it gets, without any window state.
 
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -16,7 +16,6 @@ const TEXT_FONT: &str = "Segoe UI";
 const ICON_FONT: &str = "Segoe MDL2 Assets";
 const ICON_LOCK: &str = "\u{E72E}";
 const ICON_MESSAGE: &str = "\u{E8BD}";
-const ICON_TIMER: &str = "\u{E916}";
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
@@ -30,14 +29,8 @@ const ACCENT_ON_NIGHT: COLORREF = rgb(0x6F, 0xA8, 0xFF);
 const WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
 const INK: COLORREF = rgb(0x1B, 0x23, 0x30);
 const LINE: COLORREF = rgb(0xC4, 0xCE, 0xDC);
-const AMBER: COLORREF = rgb(0xFF, 0xC1, 0x4D);
-const RED: COLORREF = rgb(0xC4, 0x24, 0x2B);
-
-/// Seconds before the end in which the countdown changes its colour.
-const LAST_SECONDS: u64 = 60;
 
 pub const NOTICE_WIDTH: i32 = 480;
-pub const TIMER_HEIGHT: i32 = 52;
 
 pub fn px(dpi: i32, v: i32) -> i32 {
     v * dpi / 96
@@ -109,7 +102,7 @@ unsafe fn round_box(dc: HDC, rc: &RECT, fill: COLORREF, line: COLORREF, radius: 
     }
 }
 
-/// Draws into memory first, so that a window that repaints every second does not flicker.
+/// Draws into memory first, so that a repaint does not flicker.
 ///
 /// # Safety
 /// `dc` must be a valid device context that covers `rc`.
@@ -229,80 +222,5 @@ pub unsafe fn notice_card(dc: HDC, dpi: i32, l: &NoticeLayout, message: &str, wa
             round_box(dc, &open, WHITE, LINE, px(dpi, 8));
             text(dc, "Bağlantıyı aç", label, ACCENT, &mut open.clone(), centered);
         }
-    }
-}
-
-pub fn clock_text(left: u64) -> String {
-    match left / 3600 {
-        0 => format!("{:02}:{:02}", left / 60, left % 60),
-        hours => format!("{hours}:{:02}:{:02}", left / 60 % 60, left % 60),
-    }
-}
-
-fn timer_faces(dpi: i32) -> (Face, Face) {
-    (
-        Face { name: TEXT_FONT, px: px(dpi, 26), weight: 700 },
-        Face { name: TEXT_FONT, px: px(dpi, 16), weight: 400 },
-    )
-}
-
-fn timer_clock(left: u64) -> String {
-    if left == 0 { "Süre doldu".to_owned() } else { clock_text(left) }
-}
-
-/// Width of the countdown for this text. Digits keep their width, so it does not tremble.
-///
-/// # Safety
-/// `dc` must be a valid device context.
-pub unsafe fn timer_width(dc: HDC, dpi: i32, label: &str, left: u64) -> i32 {
-    let (clock_face, label_face) = timer_faces(dpi);
-    let measure = |s: &str, face: Face| {
-        let mut rc = RECT::default();
-        unsafe { text(dc, s, face, WHITE, &mut rc, DT_SINGLELINE | DT_CALCRECT) };
-        rc.right - rc.left
-    };
-    let digits: String = timer_clock(left).chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
-    let label_w = if label.is_empty() { 0 } else { measure(label, label_face).min(px(dpi, 420)) + px(dpi, 14) };
-    px(dpi, 18 + 24 + 12 + 20) + measure(&digits, clock_face) + label_w
-}
-
-/// # Safety
-/// `dc` must be a valid device context that covers `rc`.
-pub unsafe fn timer_pill(dc: HDC, rc: RECT, dpi: i32, label: &str, left: u64) {
-    let (clock_face, label_face) = timer_faces(dpi);
-    let (back, clock_color, soft) = match left {
-        0 => (RED, WHITE, WHITE),
-        1..=LAST_SECONDS => (NIGHT, AMBER, NIGHT_TEXT),
-        _ => (NIGHT, WHITE, NIGHT_MUTED),
-    };
-    let line = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
-    let icon = Face { name: ICON_FONT, px: px(dpi, 22), weight: 400 };
-    unsafe {
-        fill(dc, &rc, back);
-        let mut at = RECT { left: rc.left + px(dpi, 18), ..rc };
-        text(dc, ICON_TIMER, icon, clock_color, &mut at.clone(), line);
-        at.left += px(dpi, 24 + 12);
-        let clock = timer_clock(left);
-        text(dc, &clock, clock_face, clock_color, &mut at.clone(), line);
-        if !label.is_empty() {
-            let mut measured = RECT::default();
-            text(dc, &clock, clock_face, clock_color, &mut measured, DT_SINGLELINE | DT_CALCRECT);
-            at.left += measured.right - measured.left + px(dpi, 14);
-            at.right -= px(dpi, 18);
-            text(dc, label, label_face, soft, &mut at, line);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clock_shows_hours_only_when_needed() {
-        assert_eq!(clock_text(5), "00:05");
-        assert_eq!(clock_text(10 * 60), "10:00");
-        assert_eq!(clock_text(3600 + 2 * 60 + 3), "1:02:03");
-        assert_eq!(timer_clock(0), "Süre doldu");
     }
 }

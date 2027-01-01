@@ -6,6 +6,7 @@ pub mod freeze;
 pub mod h264_dec;
 pub mod net;
 pub mod os_exec;
+pub mod receive;
 pub mod remote;
 pub mod restrict;
 pub mod state;

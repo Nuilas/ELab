@@ -59,7 +59,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Dağıtım kanalı | **GitHub**, herkese açık repo `Nuilas/ELab` (2026-12-15; repo 2026-12-20) | Sürümler GitHub Releases'ta. Derleme GitHub Actions'ta yapılır, geliştirici PC'sinden yayın çıkmaz |
 | Güncelleme | **Otomatik, yalnız GitHub'dan** (2026-12-20, öğretmen kararı; 2026-12-16 kararının yerini alır) | Öğretmen PC'de `ELabGuncelleyici` servisi yeni sürümü kendisi indirir ve doğrular; en üst barda "Yeniden başlat" düğmesi çıkar, tıklayınca UAC'siz kurulur ve ELab yeniden açılır. **"Dosyadan güncelle" yok.** Ayarlar'da Sürüm ekranı. İmza: Ed25519 `.epkg` (minisign biçimi kullanılmaz). Ayrıntı §8.1 |
 | Öğrenci PC güncellemesi | **Kendiliğinden ve yeniden başlatmadan** (2026-12-20) | Sunucu güncellenince eski sürümdeki PC'lere kendiliğinden dağıtır; istemci exe'yi değiştirip `uwfmgr file commit` ile kalıcı yapar, 3–5 sn kesinti, açık çalışma kaybolmaz. Sistem değişikliği isteyen nadir sürümler iki yeniden başlatmalı akışa düşer, yalnız PC boştayken (§8.1) |
-| Dallar ve kanallar | **`dev` geliştirme, `main` kararlı**; Kararlı / Test güncelleme kanalı (2026-12-20) | `main` korumalı, yalnız PR ile; `vX.Y.Z` etiketi tüm okullara, `vX.Y.Z-beta.N` ön sürümü yalnız Test kanalındaki laba gider. Ayrıntı [docs/GELISTIRME.md](docs/GELISTIRME.md) |
+| Dallar ve kanallar | **`dev` geliştirme, `main` kararlı**; Kararlı / Test güncelleme kanalı (2026-12-20) | `main` korumalı, yalnız PR ile; `vX.Y.Z` etiketi tüm okullara, `vX.Y.Z-beta.N` ön sürümü yalnız Test kanalındaki laba gider. İki kanal arasında sürüm numarasına bakmadan geçilir (2026-12-23, §8.1). Ayrıntı [docs/GELISTIRME.md](docs/GELISTIRME.md) |
 | Uzaktan kontrol | **Pilot öncesi zorunlu** (2026-12-16, öğretmen kararı: "olmazsa olmaz") | Öğretmen bir öğrenci PC'sinin ekranını canlı izler ve fare/klavyesini kullanır (`SendInput`, yardımcı kullanıcı oturumunda). İlk sürüm: kayıpsız karo yolu (DXGI veya GDI yakalama + 64×64 zstd, TLS 1:1); H.264 hızlandırma sonraki adım. Güvenlik §13 "Ekran aktarımı → Güvenlik" aynen geçerli (yalnız öğretmen arayüzü, öğrencide gösterge, audit, MCP'ye kapalı) |
 | Arayüz sekmeleri | **Oda Düzeni, Dosyalar ve İlk Açılış Sihirbazı pilot öncesi tamamlanır** (2026-12-16, öğretmen kararı) | §8 (Oda Düzeni `layout.json`, Dosyalar `FileTree` + `_liste.csv`) ve §10 sihirbaz adımları pilot kabul ölçütüne girer; statik bilgi kutusu kabul edilmez |
 
@@ -144,14 +144,14 @@ Aşama 0'da isteğe bağlı olarak 1–2 PC'de Veyon denenir; RAM ve kullanım k
 crates/proto/          çerçeve, mesajlar (messages), doğrulama (validate), uzaktan izleme protokolü (remote)  #![forbid(unsafe_code)]
 crates/pki/            CA, CSR imzalama, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları (tls)    #![forbid(unsafe_code)]
 crates/server-core/    hub, transport (TLS/kayıt/oturum), rest (127.0.0.1:7080), store, approval (MCP onayı), audit,
-                       files (toplama/dağıtma), lesson (geri sayım, öğretmen tercihleri), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
+                       files (toplama/dağıtma), lesson (öğretmen tercihleri, kayıtlı listeler), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
 crates/server-ui/      ELab.exe: Rune arayüzü — main, model (durum), bridge (server-core köprüsü), class (hedef ve ders komutları), shell (komut çubuğu, menüler),
                        monitor (kart/oda/liste), details (sağ panel), tools (küçük pencereler), palette (Ctrl+K), views (Ayarlar), file_manager, release_notes, theme, icons,
                        capture (ana ekran: DXGI, yedek GDI), source_capture (seçilen ekran/pencere: Windows.Graphics.Capture), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
 crates/client/         elab-client.exe (install | uninstall | service | ui | update-apply): net (oturum), os_exec (OS işlemleri),
                        win (tüm unsafe Win32: servis, pipe, yardımcı, oturum jetonu), freeze (UWF), restrict (USB/WFP/hosts),
                        files, remote (karo fark/zstd + oturum kapısı), h264_dec, state, update_flow
-crates/update/         .epkg biçimi, Ed25519 doğrulama, SemVer/geri düşürme, güncelleme faz durumu; bin/epkg.rs imzalama aracı  #![forbid(unsafe_code)]
+crates/update/         .epkg biçimi, Ed25519 doğrulama, SemVer/geri düşürme ve kanal kuralı, güncelleme faz durumu; bin/epkg.rs imzalama aracı  #![forbid(unsafe_code)]
 crates/updater/        elab-updater.exe: öğretmen PC güncelleyici servisi ELabGuncelleyici (GitHub yoklama, WinHTTP, kurulum) (§8.1)
 crates/stream/         ekran yayını paketleri (AES-256-GCM, tekrar penceresi)  #![forbid(unsafe_code)]
 crates/elabctl/        elabctl.exe: CLI (clap) + `mcp` alt komutu + REST istemcisi
@@ -345,16 +345,16 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 
 ## 8. Sunucu (öğretmen uygulaması — arayüz ve kullanım)
 
-**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar, komutun kime gideceğini her an görür ve ders sırasında ana ekrandan çıkmaz.
+**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar ve ders sırasında ana ekrandan çıkmaz.
 
 **Dört ilke:**
 1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
-2. **Önce hedef.** Sol üstteki kutu komutun kime gideceğini yazar. Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
-3. **Durum görünür kalır.** Süren her şey (yayın, süre, kilit, internet engeli, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. Bildirim baloncuğuyla kaybolmaz.
+2. **Önce hedef.** Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Seçim kartlarda ve sağ panelde görünür; sol üstteki hedef kutusu kaldırıldı (2026-12-23 kararı). Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
+3. **Durum görünür kalır.** Süren her şey (yayın, kilit, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. İnternet, USB ve site engelini kendi düğmeleri yazar; şeritte ayrıca bildirim çıkmaz (2026-12-23 kararı). Bildirim baloncuğuyla kaybolmaz.
 4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, hosts gibi terimler yer almaz.
 
 **Ana ekran:**
-- **Komut çubuğu:** hedef · Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Süre · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
+- **Komut çubuğu:** Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
 - **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
 - **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Fare tekerleği kartları büyütüp küçültür (en çok 960 piksel, öğrenciden gelen görüntünün genişliği); `Shift` ile tekerlek kaydırır. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
 - **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
@@ -369,11 +369,10 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 | Sayfa ya da program açma | Yalnız `http(s)` adresi; program için yalnız ad ya da yerel `.exe` yolu, argümansız. Öğrencinin kendi oturumunda ve yetkisiyle çalışır. Sık kullanılanlar kaydedilir |
 | Programları kapatma | Pencerelere kapanması söylenir; kaydedilmemiş iş varsa program öğrenciye sorar. Zorla kapatma yok |
 | Ses | Varsayılan çıkış aygıtı sessize alınır ya da açılır |
-| Süre | Öğrencide üstte geri sayım; sonradan bağlanan PC kalan süreyi alır. Uzatılabilir, erken bitirilebilir |
 | Kilit yazısı | Kilit ekranına o derse özel yazı; sık kullanılanlar kaydedilir |
 | Rastgele öğrenci | Açık PC'lerden birini seçer; istenirse ekranı sınıfa gösterilir |
 | Ekranı kaydet | O anki ekran `Belgeler\ELab Ekran Görüntüleri` klasörüne yazılır; yalnız öğretmen basınca, otomatik kayıt yok |
-| Normale dön | Yayın, süre, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
+| Normale dön | Yayın, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
 
 Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalışır. Tercihler (kayıtlı öğeler, gruplar, tema, görünüm) öğretmen PC'sinde tutulur.
 
@@ -403,15 +402,15 @@ Güncelleme **yalnız GitHub Releases'tan** gelir; "Dosyadan güncelle" yoktur (
 
 **Öğretmen PC akışı:**
 1. **Yoklama:** servis açılıştan 30 dk sonra, sonra 24 saatte bir `api.github.com/repos/<repo>/releases` sorgular; Sürüm ekranındaki "Şimdi kontrol et" anında sorar. WinHTTP kullanılır (Windows proxy ayarı ve sertifika deposu kendiliğinden; ek HTTP kütüphanesi yok). GitHub'a yalnız sürüm sorgusu gider; User-Agent `ELab/<sürüm>`, okul/PC/öğrenci bilgisi yok.
-2. **Kanal:** *Kararlı* (varsayılan) yalnız normal Release'leri, *Test* ön sürümleri (`vX.Y.Z-beta.N`) de görür. Kanal Ayarlar → Güncelleme ve yedek'ten seçilir. SemVer sırası: `0.2.0-beta.1 < 0.2.0-beta.2 < 0.2.0`.
-3. **Hazırlık (sorulmadan):** daha yeni sürüm varsa yalnız `ELab-<sürüm>.epkg` (içinde `ELab-Setup.exe`) indirilir, Ed25519 imzası gömülü anahtarla doğrulanır ve `C:\Program Files\ELab\guncelleme\` içinde bekletilir. Bu klasör bilerek Program Files altındadır: standart kullanıcı yazamaz (`%ProgramData%` alt klasörü `Users: dosya oluştur` iznini devralırdı ve doğrulanmış kurulum dosyası SYSTEM çalıştırmadan önce değiştirilebilirdi). İstemci paketi ayrıca indirilmez: Release iş akışı `elab-client-<sürüm>.epkg`'yi kurulumun içine `{app}\elab-client.epkg` olarak gömer. Servis yeniden başlarsa önceden indirilmiş ve hâlâ doğrulanan paket ağsız "hazır" olur.
+2. **Kanal:** *Kararlı* (varsayılan) yalnız normal Release'leri, *Test* ön sürümleri (`vX.Y.Z-beta.N`) de görür. Kanal Ayarlar → Güncelleme ve yedek'ten seçilir. SemVer sırası: `0.2.0-beta.1 < 0.2.0-beta.2 < 0.2.0`. **Kanal değiştirme (2026-12-23 kararı; okulda denenmedi):** çalışan sürüm betaysa Kararlı kanal son kararlı sürümü numarası küçük olsa da verir (alt sınır `SWITCH_FLOOR` = `0.2.0`); düğme "Kararlı sürüme geç" olur. Test kanalı yalnız daha yeni sürüm verir. Kural tek yerdedir (`elab_update::check_upgrade_version`); öğretmen servisi ve öğrenci PC'si aynı işlevi kullanır, imza ve özet denetimi değişmez.
+3. **Hazırlık (sorulmadan):** kanalın verdiği sürüm varsa yalnız `ELab-<sürüm>.epkg` (içinde `ELab-Setup.exe`) indirilir, Ed25519 imzası gömülü anahtarla doğrulanır ve `C:\Program Files\ELab\guncelleme\` içinde bekletilir. Bu klasör bilerek Program Files altındadır: standart kullanıcı yazamaz (`%ProgramData%` alt klasörü `Users: dosya oluştur` iznini devralırdı ve doğrulanmış kurulum dosyası SYSTEM çalıştırmadan önce değiştirilebilirdi). İstemci paketi ayrıca indirilmez: Release iş akışı `elab-client-<sürüm>.epkg`'yi kurulumun içine `{app}\elab-client.epkg` olarak gömer. Servis yeniden başlarsa önceden indirilmiş ve hâlâ doğrulanan paket ağsız "hazır" olur.
 4. **Bildirim:** ELab.exe en üst barda yeşil düğme gösterir: `↻ ELab <sürüm> hazır — Yeniden başlat`.
 5. **Yeniden başlat:** ELab.exe `elab-updater.exe`'nin `%TEMP%\elab-relaunch-<pid>.exe` kopyasını kullanıcı haklarıyla `relaunch` kipinde başlatır, servise parametresiz `install` gönderir (named pipe) ve kapanır. Servis paketi **kurmadan hemen önce yeniden** doğrular, `ELab-Setup-<sürüm>.exe`'yi çıkarır ve kendi kopyası `guncelleme\elab-updater-run.exe` ile `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` çalıştırır (kopya, Setup'ın `elab-updater.exe`'yi değiştirebilmesi için). Kurulum servisi durdurur, dosyaları yazar, `elab-updater.exe install` ile servisi yeniden kaydedip başlatır; sonuç `guncelleme\son-kurulum.json`'a yazılır. Yardımcı servis yeni sürümü bildirince (ya da kurulum hatasını görünce, en çok 15 dk) ELab.exe'yi açar. Kesinti 10–20 sn; bilgisayar yeniden başlamaz, öğrenci PC'leri kendiliğinden yeniden bağlanır. `CreateProcessAsUser` gerekmez: oturumda çalışan yardımcıyı ELab kendisi başlatır.
 6. **Sürüm notları (2026-12-23, öğretmen isteği; okulda denenmedi):** ELab yeni sürümle ilk açıldığında "ELab güncellendi" penceresi Eklendi / Düzeltildi / Çıkarıldı bölümlerini gösterir; atlanan sürümler varsa hepsi listelenir. Pencere kapatılınca sürüm `config.json`'a (`notes_seen_version`) yazılır ve bir daha açılmaz; kapatılmadan elektrik giderse yeniden açılır. Yeni kurulumda açılmaz. Metin `CHANGELOG.md`'den derlemeye gömülür (internet gerekmez); GitHub Release metni de aynı dosyadan üretilir. Yazım kuralı: `docs/GELISTIRME.md` §13.
 7. **Sürüm kartı (Ayarlar → Güncelleme ve yedek):** kurulu sürüm, protokol sürümü, kanal, GitHub'daki son sürüm ve notları, son kontrol zamanı, güncelleme durumu (yok / indiriliyor / hazır / hata: …), öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et".
 
 **Öğrenci PC akışı (yeniden başlatmasız, 2026-12-20):**
-1. ELab.exe yeni sürümle açılınca kurulumla gelen `elab-client.epkg`'yi doğrular (imza + sürüm ELab'ın kendi sürümüne eşit olmalı), bellekte tutar ve **eski sürümdeki her çevrimiçi PC'ye kendiliğinden** gönderir (mevcut mTLS oturumu, 16 KB parçalar, toplu veri kuyruğu). Sonradan bağlanan eski sürümlü PC bağlanınca güncellenir. Öğrenci PC'si internete çıkmaz. Öğrenci PC'leri kanal seçmez: bağlı oldukları ELab'ın sürümünü alırlar.
+1. ELab.exe yeni sürümle açılınca kurulumla gelen `elab-client.epkg`'yi doğrular (imza + sürüm ELab'ın kendi sürümüne eşit olmalı), bellekte tutar ve **eski sürümdeki her çevrimiçi PC'ye kendiliğinden** gönderir (mevcut mTLS oturumu, 16 KB parçalar, toplu veri kuyruğu). Sonradan bağlanan eski sürümlü PC bağlanınca güncellenir. Öğretmen testten kararlıya döndüyse beta çalıştıran PC'ler de aynı yoldan kararlı sürüme iner. Öğrenci PC'si internete çıkmaz. Öğrenci PC'leri kanal seçmez: bağlı oldukları ELab'ın sürümünü alırlar.
 2. Servis imzayı kendisi doğrular (sunucuya güvenmez), `update-apply` sürecini başlatır: servis durur → eski exe `elab-client.old.exe` olur → yeni exe yerine konur → **UWF açıksa** her iki dosya `uwfmgr file commit` ile kalıcı diske yazılır ve yerindeki dosyanın özeti paketle karşılaştırılır → servis yeni sürümle başlar.
 3. **Doğrulama:** yeni servis 2 dk içinde çalışıp sunucuya doğru sürümle bağlanmazsa eski exe geri konur ve o da commit edilir (**geri alma**). Kesinti 3–5 sn: öğrenci ekranındaki yardımcı bir an kapanıp açılır, öğrencinin açık programları ve çalışması etkilenmez; bu yüzden ders sırasında da yapılır.
 4. Kartta "güncel ✓ / geri alındı ⚠ / hata".
@@ -553,11 +552,11 @@ elabctl files      put --host id YEREL_YOL UZAK_YOL           # (yapılmadı; ar
 | GET | `/api/hosts/{id}/screenshot` | tam boyut anlık görüntü (audit'li) |
 | POST | `/api/actions` | `{action, text, timeout_s, targets:{all,room,ids}, dry_run}`; `action`: `lock`, `unlock`, `message`, `shutdown`, `reboot`, `logoff`, `wake` |
 | POST | `/api/actions` | `action: "bench"`, `params.op`: `lock` / `thumb` / `screenshot` → gecikme ölçümü (§7 "Ölçüm") |
-| GET | `/api/update` | mevcut / en son sürüm, sürüm notları, eski sürümdeki istemciler |
+| GET | `/api/update` | mevcut / en son sürüm, sürüm notları, istemci sürümleri (`needs_update`: bu ELab'ın sürümüne geçecek PC) |
 | POST | `/api/update/check` | GitHub'ı şimdi yokla |
 | POST | `/api/update/restart` | hazır sürümü kur, ELab'ı yeniden aç |
 | PUT | `/api/update/channel` | `{channel: "stable"\|"beta"}` |
-| POST | `/api/update/clients` | `{targets, dry_run}`; eski sürümdeki PC'leri şimdi günceller (paket yalnız GitHub'dan indirilmiş ve doğrulanmış olandır; dosya yolu kabul edilmez) |
+| POST | `/api/update/clients` | `{targets, dry_run}`; eski ya da test sürümündeki PC'leri şimdi bu sürüme geçirir (paket yalnız GitHub'dan indirilmiş ve doğrulanmış olandır; dosya yolu kabul edilmez) |
 | DELETE | `/api/update/clients` | açık güncelleme işini iptal et |
 | GET / PUT | `/api/layout` | oda düzeni (kart konumları) |
 | GET | `/api/approvals/{id}` | MCP onay isteğinin durumu (bekliyor / onaylandı / reddedildi) |
@@ -1130,19 +1129,20 @@ Dosya dağıtımı, toplama ve tek PC dosya aktarımı öğretmenin ders akış�
 #### Tek pencere (2026-12-22 kararı)
 Gönderme, toplama ve tek PC aktarımı ayrı pencereler değil, **tek pencerededir** (`server-ui/src/file_manager.rs`):
 - Üstte üç iş ayrıdır: **Sınıfa gönder**, **Sınıftan topla**, **Tek bilgisayar**. Alt satır düğmenin ne yapacağını ya da neyin eksik olduğunu yazar; aktarım sürerken hız, miktar ve (göndermede) kalan süre, bitince sonuç görünür.
-- **Sınıfa gönder:** solda öğretmen PC'sinin klasörleri gezilir (yanda Masaüstü, Belgeler, İndirilenler ve diskler), altında gönderilecekler listesi durur. İşaretlenen dosya ve klasörler bu listeye girer ve klasör değişse de kalır; Windows Gezgini'nden de sürüklenebilir. Sağa sürüklenen hemen gönderilir. Dosya/klasör seçme penceresi kullanılmaz (2026-12-22 kararı: klasörler pencerenin içinde görünür). Aynı adlı ikinci öğe eklenmez, 64 MB'ı aşan dosya kırmızı görünür ve gönderimi durdurur. Sağda hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur, elle yazma yalnız "Başka klasör…" ile açılır) ve PC listesi vardır; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır. Kapalı PC'ler tek satırda toplanır.
+- **Sınıfa gönder:** solda öğretmen PC'sinin klasörleri gezilir (yanda Masaüstü, Belgeler, İndirilenler ve diskler), altında gönderilecekler listesi durur. İşaretlenen dosya ve klasörler bu listeye girer ve klasör değişse de kalır; Windows Gezgini'nden de sürüklenebilir. Sağa sürüklenen hemen gönderilir. Dosya/klasör seçme penceresi kullanılmaz (2026-12-22 kararı: klasörler pencerenin içinde görünür). Aynı adlı ikinci öğe eklenmez. Boyut sınırı yoktur; süren gönderim "Gönderimi durdur" ile kesilir. Sağda hedef klasör (`Masaüstü` hazır gelir, son kullanılanlar düğme olur, elle yazma yalnız "Başka klasör…" ile açılır) ve PC listesi vardır; her PC'nin yüzdesi, sonucu ya da hata nedeni kendi satırındadır. Kapalı PC'ler tek satırda toplanır.
 - **Tek bilgisayar:** solda öğretmen PC'sinin diski (Masaüstü'nde açılır; geri/ileri/yukarı, yol, arama, sıralama, çoklu seçim), sağda o PC'nin diski (klasöre girme, yeni klasör, yeniden adlandırma, silme). Sürükle-bırak iki yönde ve Windows Gezgini'nden sağa çalışır.
-- **Sınıftan topla:** solda klasör, kayıt yeri (Windows'un klasör seçme penceresinden), kaydet uyarısı ve kilit seçimi, sağda PC listesi vardır; dosya türü sorulmaz, program ve kısayol dışındaki her dosya alınır (tür süzgeci yalnız `elabctl`'de), atlanan program/kısayol sonuçta not olarak yazar; "İçine bak" bir PC'nin o klasörünü açar.
+- **Sınıftan topla:** solda klasör, kayıt yeri (Windows'un klasör seçme penceresinden), klasörlerin adı (bilgisayar adıyla / öğrenci adıyla, altında örneğiyle), kaydet uyarısı ve kilit seçimi, sağda PC listesi vardır; dosya türü sorulmaz, program ve kısayol dışındaki her dosya alınır (tür süzgeci yalnız `elabctl`'de), atlanan program/kısayol sonuçta not olarak yazar; "İçine bak" bir PC'nin o klasörünü açar.
 - Bir PC'de hata olursa "Başarısızlara yeniden gönder" yalnız o PC'lere, yalnız eksik dosyaları gönderir.
 - Klasör eşitleme ve uzaktan dosya düzenleme yoktur.
 
 #### 1. Dosya gönder
-- Dosya ve/veya klasör seçilir, hedef klasör ve PC'ler belirlenir, "Gönder" denir. Tek seferde en çok 500 dosya, dosya başına 64 MB, toplam 200 MB.
+- Dosya ve/veya klasör seçilir, hedef klasör ve PC'ler belirlenir, "Gönder" denir. Tek seferde en çok 500 dosya; boyut sınırı yoktur (2026-12-23 kararı). Dosyalar belleğe alınmadan 1 MB'lık bloklarla diskten okunur. `Hello`'da `large_files` bildirmeyen eski istemciye 200 MB'tan büyük dosya gönderilmez, güncellenmesi istenir.
+- **Durdurma:** "Gönderimi durdur" kalan dosyaları keser; öğrenci PC'si yarım dosyayı siler, tamamlananlar kalır. "Başarısızlara yeniden gönder" yalnız eksikleri yollar.
 - **Var olan dosya:** "üzerine yaz / atla / yeni adla kaydet" hedef klasörün altında bir kez seçilir (varsayılan: yeni adla kaydet), hepsine uygulanır. Eski istemci yalnız üzerine yazabildiği için diğer seçeneklerde güncellenmesi istenir. Hedef klasör gönderimden önce boşaltılmaz (2026-12-15 kararı).
 - Sunucu son gönderimi (klasör, dosya adları, PC'ler) hatırlar; "Topla" penceresi bunları hazır getirir.
 - **Taşıma:** 3 veya daha fazla PC'ye giden 5 MB'tan büyük gönderim `crates/stream` içindeki **blok bazlı güvenilir çok noktaya yayın** kipini kullanır (1–4 MB RaptorQ kaynak blokları, AES-256-GCM, blok bazlı bitmap NACK/tamamlama TLS'ten, en yavaş PC'nin disk yazma hızına göre hız sınırı/backpressure — 1b'deki kayıplı gerçek zamanlı video akışından ayrıdır). Örneğin 15 PC'ye 500 MB ağdan tek kez gider. Daha küçük gönderimler ve çok noktaya yayının çalışmadığı ağ, TLS toplu veri kuyruğundan 16 KB parçalarla gider. Kilit, mesaj gibi komutlar aktarım sürerken bekletilmez.
 - **Ekran yayınıyla aynı anda:** öğretmen ekranı yayınlanırken çok noktaya yayınla dosya da gönderilirse yayın önceliklidir; dosya aktarımı kalan banda göre hız sınırıyla (pacing) gider, yayın takılmaz.
-- Her dosya SHA-256 ile doğrulanır. Dosya önce aynı klasörde geçici adla yazılır, doğrulanınca yeniden adlandırılır; yarım dosya kalmaz.
+- Her dosya SHA-256 ile doğrulanır. Dosya geldikçe aynı klasörde geçici adla diske yazılır, doğrulanınca yeniden adlandırılır; yarım dosya kalmaz.
 - `.exe .msi .bat .cmd .ps1 .vbs .js .lnk .scr` gönderilirken onay penceresi çıkar.
 
 #### 2. Topla
@@ -1160,9 +1160,9 @@ Kayıtlı "ödev işlemi" tanımı yoktur (2026-12-15 kararı); her toplamada pe
 - Toplanan dosyaların içeriği hiçbir yerde açılmaz, yalnız kopyalanır.
 
 #### Toplananların adlandırılması
-Her toplama, kaynak klasörün adıyla (ör. `Sınav`, `Excel`) ve **tarih-saatli ayrı klasöre** iner; hiçbir dosyanın üzerine yazılmaz, aynı PC'yi kullanan şubeler karışmaz. Seçenek: **"PC adına göre"** veya **"öğrencinin klasörüne göre"**.
+Her toplama, kaynak klasörün adıyla (ör. `Sınav`, `Excel`) ve **tarih-saatli ayrı klasöre** iner; hiçbir dosyanın üzerine yazılmaz, aynı PC'yi kullanan şubeler karışmaz. Seçenek (Topla'da "Klasörler"): **"Bilgisayar adıyla"** veya **"Öğrenci adıyla"**.
 
-PC adına göre:
+Bilgisayar adıyla:
 ```
 Toplanan\Excel\2026-12-15 10.40\
    PC-01\tablo.xlsx
@@ -1170,7 +1170,7 @@ Toplanan\Excel\2026-12-15 10.40\
    _liste.csv
 ```
 
-Öğrencinin klasörüne göre: öğrenci, seçilen klasörün içinde kendi adıyla bir klasör açar (`Masaüstü\Sınav\Ahmet Yılmaz\cevap.docx`); toplamada bu ad klasörleri doğrudan alınır, araya PC adı girmez:
+Öğrenci adıyla: öğrenci, seçilen klasörün içinde kendi adıyla bir klasör açar (`Masaüstü\Sınav\Ahmet Yılmaz\cevap.docx`); toplamada bu ad klasörleri doğrudan alınır, araya PC adı girmez:
 ```
 Toplanan\Sınav\2026-12-15 10.40\
    Ahmet Yılmaz\cevap.docx
@@ -1224,7 +1224,7 @@ Toplanan\Sınav\2026-12-15 10.40\
   - Dosyalar yalnız o toplamanın tarih-saatli klasörünün içine yazılır.
   - Öğrencinin yazdığı ad klasörleri temizlenir: yasak karakterler atılır, baştaki/sondaki boşluk ve nokta silinir, en çok 100 karakter; temizlenince boş kalan ad `_adsız` olur. Türkçe karakterler korunur.
 - **A08 / güvenilmeyen dosya:** öğrenciden gelen her dosya öğretmen PC'ye yazıldıktan hemen sonra NTFS Alternate Data Stream olarak **`Zone.Identifier`** (`[ZoneTransfer]\r\nZoneId=3`, Mark-of-the-Web) eklenir: Office korumalı görünümde açar, SmartScreen uyarır ve Defender gerçek zamanlı koruması dosyayı doğrudan tarar (yavaş senkron COM `IAttachmentExecute` darboğazı olmadan). `.exe .msi .bat .cmd .ps1 .vbs .js .lnk .scr .hta .dll` ile `.url .scf .library-ms .pif .com .wsf .reg .jar .iso` gibi çalıştırılabilir, kısayol ve disk görüntüsü türleri (tam liste: `validate.rs`) ve `desktop.ini` toplamada varsayılan olarak alınmaz (Topla penceresinden açılabilir, uyarıyla).
-- **A04 / kaynak tüketimi:** toplamada PC başına en çok 200 MB ve 500 dosya, işlem başına en çok 4 GB; sınır dolunca kalan PC'ler sonuç listesinde "toplanamadı" görünür. Öğretmen diskinde boş alan ön denetimi **henüz yazılmadı** (yazma hatası dosya başına bildirilir). `fx_manifest`'te bildirilenden fazla gelen veri bağlantıyı düşürür.
+- **A04 / kaynak tüketimi:** göndermede boyut sınırı yoktur; öğrenci PC'si yazmadan önce boş alanı, donuk birimde 64 MB ve üstü için ayrıca UWF overlay'inde 1024 MB pay kalacağını denetler, yetmezse o PC nedeniyle reddeder. Toplamada PC başına en çok 200 MB ve 500 dosya, işlem başına en çok 4 GB; sınır dolunca kalan PC'ler sonuç listesinde "toplanamadı" görünür. Öğretmen diskinde boş alan ön denetimi **henüz yazılmadı** (yazma hatası dosya başına bildirilir). `fx_manifest`'te bildirilenden fazla gelen veri bağlantıyı düşürür.
 - **Bütünlük:** her dosya SHA-256 ile doğrulanır; doğrulanmayan dosya atılır, sonuç listesinde "bozuk" görünür.
 - **MCP:** dosya göndermek ve toplamak MCP'ye kapalıdır (kayıtlı ödev işlemi olmadığı için ajana yol vermek gerekirdi; 2026-12-15). Öğrenci dosyaları dışarıdaki bir yapay zekâya aktarılmaz. `elabctl files` ve REST yalnız öğretmen token'ıyla çalışır. Her gönderim, toplama, silme ve tek PC işlemi audit'e yazılır (dosya adları ve sayılar; içerik değil).
 
@@ -1263,7 +1263,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | **USB depolama engelleme** | USB bellek/disk/telefon (MTP) Gezgin'de görünmez; klavye/fare etkilenmez; takılınca öğretmene bildirim | 3 |
 | **Yasaklı site listesi** | Öğretmenin listesindeki sitelere girilemez (hosts dosyası); liste Ayarlar → "Engelli siteler"de | 3 |
 | **Web kamerası kapatma** | Sınıf PC'lerinde kamera devre dışı | 3 |
-| **Öğrenci araç çubuğu** | Ders başlığı, hedefler, kalan süre *(yalnız kalan süre kodda, 2026-12-23, §8)* (izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
+| **Öğrenci araç çubuğu** | Ders başlığı, hedefler (kalan süre ve izinli site listesi yok, aşağıdaki "Alınmayanlar") | 4 |
 | **Dosya dağıtımı** | Seçili PC'lere istenen klasöre dosya/klasör gönder; büyük dosya çok noktaya yayınla tek seferde | 4 |
 | **Dosya toplama** | Seçilen klasörü topla; PC adına veya öğrencinin ad klasörüne göre, önce kaydet uyarısı (kayıtlı ödev işlemi yok) (§13 "Aşama 4 — Dosya gönderme ve toplama") | 4 |
 | **Dosya aktarımı (tek PC)** | Öğretmen ↔ bir öğrenci PC'si arasında iki bölmeli dosya penceresi, bütün disk | 4 |
@@ -1291,6 +1291,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | Yazdırma yönetimi (onay, sayfa kotası, aç/kapat) | Gerek yok: öğrenciler yazıcı kullanmıyor (2026-12-15 kararı). ELab yazıcıyla ilgili hiçbir şey yapmaz |
 | Yardım isteği düğmesi (Bitirdim / Yardım lazım / Acil) | Öğretmen kararıyla iptal (2026-12-15) |
 | Zamanlı ders planı | Öğretmen kararıyla iptal (2026-12-15) |
+| Öğrenci ekranında geri sayım (Süre düğmesi) | 0.2.0'da vardı; öğretmen kararıyla kaldırıldı, gerek yok (2026-12-23) |
 | Ayrı "ekranı karart" modu | Gerek yok; kilit ekranındaki kilit işareti yeterli (2026-12-15) |
 | Ödül yıldızları, duygu durumu sorgusu | Düşük öncelik; ileride istenirse Aşama 4'e eklenir |
 

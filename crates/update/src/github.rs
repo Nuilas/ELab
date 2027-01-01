@@ -6,6 +6,8 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use crate::{check_upgrade_version, is_older};
+
 /// `GET` this (newest first, includes pre-releases); the channel filters locally.
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Nuilas/ELab/releases?per_page=20";
 /// Asset downloads must come from GitHub (they redirect to its CDN, which WinHTTP follows).
@@ -30,6 +32,17 @@ impl Channel {
         match self {
             Self::Stable => "stable",
             Self::Beta => "beta",
+        }
+    }
+
+    /// Whether this channel offers `target` to a PC that runs `current`. Stable takes a PC with
+    /// a test release back even to a lower number; Test only moves forward.
+    pub fn offers(self, current: &str, target: &str) -> bool {
+        match self {
+            Self::Stable => {
+                Version::parse(target).is_ok_and(|t| t.pre.is_empty()) && check_upgrade_version(current, target).is_ok()
+            }
+            Self::Beta => is_older(current, target),
         }
     }
 }
@@ -90,11 +103,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Newest release on `channel` that is strictly newer than `current` and carries a server
+/// Newest release that `channel` offers to `current` (see [`Channel::offers`]) and that carries a server
 /// package from our own release download path. Drafts never count; a tag that is not
 /// `v<semver>` is ignored rather than guessed at.
 pub fn select_release(releases: &[GhRelease], channel: Channel, current: &str) -> Option<ReleaseChoice> {
-    let cur = Version::parse(current).ok()?;
+    Version::parse(current).ok()?;
     let mut best: Option<(Version, ReleaseChoice)> = None;
     for r in releases {
         if r.draft || (r.prerelease && channel == Channel::Stable) {
@@ -104,7 +117,7 @@ pub fn select_release(releases: &[GhRelease], channel: Channel, current: &str) -
         let Ok(ver) = Version::parse(ver_str) else { continue };
         // A tag marked pre-release must carry a pre-release version and vice versa: a stable
         // channel must never install `0.3.0-beta.1` because someone forgot the checkbox.
-        if r.prerelease != !ver.pre.is_empty() || ver <= cur {
+        if r.prerelease != !ver.pre.is_empty() || !channel.offers(current, ver_str) {
             continue;
         }
         let want = server_asset_name(ver_str);
@@ -164,6 +177,24 @@ mod tests {
         // Beta lab moves on to the final release once it is out.
         let rs2 = vec![rel("v0.3.0", false, false), rel("v0.3.0-beta.2", true, false)];
         assert_eq!(select_release(&rs2, Channel::Beta, "0.3.0-beta.2").unwrap().version, "0.3.0");
+    }
+
+    #[test]
+    fn stable_channel_takes_a_test_lab_back_and_test_never_goes_back() {
+        let rs = vec![
+            rel("v0.3.0-beta.2", true, false),
+            rel("v0.2.1", false, false),
+            rel("v0.2.0", false, false),
+            rel("v0.1.0", false, false),
+        ];
+        let pick = |channel, current| select_release(&rs, channel, current).map(|c| c.version);
+        assert_eq!(pick(Channel::Stable, "0.3.0-beta.2").as_deref(), Some("0.2.1"));
+        assert_eq!(pick(Channel::Stable, "0.3.0"), None);
+        assert_eq!(pick(Channel::Beta, "0.3.0-beta.2"), None);
+        assert_eq!(pick(Channel::Beta, "0.3.0-beta.3"), None);
+        assert_eq!(pick(Channel::Beta, "0.2.1").as_deref(), Some("0.3.0-beta.2"));
+        assert_eq!(select_release(&rs[3..], Channel::Stable, "0.3.0-beta.2"), None);
+        assert!(!Channel::Stable.offers("0.2.0", "0.3.0-beta.2"));
     }
 
     #[test]

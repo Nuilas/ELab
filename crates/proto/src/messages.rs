@@ -62,6 +62,10 @@ pub struct HelloMsg {
     /// drop these commands without an answer.
     #[serde(default)]
     pub lesson_tools: bool,
+    /// The client writes received files as they arrive. Older clients keep a file in memory and
+    /// refuse one above 200 MB.
+    #[serde(default)]
+    pub large_files: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,20 +220,18 @@ pub enum ClientAction {
     /// about unsaved work.
     CloseApps,
     Mute { on: bool },
-    /// Countdown on the student's screen; 0 seconds removes it.
-    Timer { seconds: u32, text: String },
+    /// Runs an approved command with fixed arguments (never shell-joined).
+    Exec {
+        program: String,
+        args: Vec<String>,
+        timeout_s: u16,
+    },
 }
-
-/// Longest countdown (6 hours).
-pub const MAX_TIMER_SECS: u32 = 6 * 3600;
 
 impl ClientAction {
     /// Commands that only clients with `HelloMsg::lesson_tools` know.
     pub fn needs_lesson_tools(&self) -> bool {
-        matches!(
-            self,
-            Self::OpenUrl { .. } | Self::OpenApp { .. } | Self::CloseApps | Self::Mute { .. } | Self::Timer { .. }
-        )
+        matches!(self, Self::OpenUrl { .. } | Self::OpenApp { .. } | Self::CloseApps | Self::Mute { .. })
     }
 }
 
@@ -266,6 +268,8 @@ pub enum RemoteInputMsg {
     /// Vertical wheel, `WHEEL_DELTA` (120) units.
     Wheel { delta: i16, x: u16, y: u16 },
     Key { vk: u16, scan: u16, down: bool },
+    /// Teacher-to-student text paste injected via `SendInput` (`KEYEVENTF_UNICODE`).
+    Paste { text: String },
 }
 
 /// Phase 4 file manifest entry.

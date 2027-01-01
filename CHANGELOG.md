@@ -5,6 +5,181 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.2.1] - 2027-01-01
+
+### Eklendi
+
+- Öğrencilere her boyutta dosya gönderilebiliyor ve süren gönderim durdurulabiliyor.
+- Öğretmen ekran yayını sırasında öğrenci bilgisayarlarının ve monitörlerinin uykuya geçmesi engelleniyor.
+- Uzaktan kontrolde öğretmenin panosundaki metin ve kod Ctrl+V ile doğrudan öğrenciye yapıştırılabiliyor.
+- Ayarlar MCP sekmesi ve sabit argümanlı mTLS komut çalıştırma eklendi.
+
+### Düzeltildi
+
+- Öğrenci ekran yayını D3D11 NV12 GPU hattı ve yavaş DXVA otomatik CPU çözme geçişiyle 60 FPS akıcı hale getirildi.
+- H.264 yayında düşen kare sonrası video alanındaki bozulmalar IDR keyframe bekleme kapısıyla giderildi.
+- Öğretmen ekran yayınında fare imleci öğrenci bilgisayarlarında görünüyor ve 30/60 FPS geçişi canlı uygulanıyor.
+- Uzaktan kontrolde yönetici yetkili pencerelere tıklama ve güncel bilgisayar adı gösterimi düzeltildi.
+- Kurulum sihirbazında varsayılan rol Öğrenci Bilgisayarı yapıldı; MCP kimlik doğrulama ve token gizleme düzeltildi.
+- Uykudan uyanan öğrenci bilgisayarı yeniden bağlanıyor; geniş ağlarda uyandırma paketi gerçek ağ adresine gönderiliyor.
+
+### Çıkarıldı
+
+- Bir bilgisayarı izlerken veya kontrol ederken üstte çıkan durum şeridi ve KVKK ekran görüntüsü anahtarı kaldırıldı.
+
+## [0.3.0-beta.20] - 2027-01-01
+
+### Düzeltildi
+
+- Yavaş DXVA sürücülerinde (GT 730 vb.) 60 FPS takılmasını önlemek için kare süresi 14 ms üstünde kaldığında otomatik CPU H.264 çözmeye geçiş eklendi.
+
+## [0.3.0-beta.19] - 2027-01-01
+
+### Eklendi
+
+- H.264 çözücü teşhis satırına ProcessInput ve toplam kare işleme süresi eklendi.
+
+## [0.3.0-beta.18] - 2027-01-01
+
+### Düzeltildi
+
+- H.264 boru hattında NV12 yükleme kilidi dışarı alındı ve kuyruk eşiği yükseltilerek 60 FPS yayında kare düşmesi ve takılma giderildi.
+
+## [0.3.0-beta.17] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ağ ve boru hattı kuyruklarında H.264 kare düşüşünü sayan geçici teşhis sayaçları eklendi.
+
+## [0.3.0-beta.16] - 2027-01-01
+
+### Düzeltildi
+
+- H.264 çözücü örnek süresi 60 FPS ile hizalandı ve teşhis satırına giriş/çıkış kare hızı ile bekleme sayaçları eklendi.
+
+## [0.3.0-beta.15] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+### Düzeltildi
+
+- Öğretmen ekran yayınında (DXGI, GDI ve ekran/pencere yakalama) öğretmenin fare imleci öğrenci bilgisayarlarında görünüyor.
+
+## [0.3.0-beta.14] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+## [0.3.0-beta.13] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+## [0.3.0-beta.12] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+## [0.3.0-beta.11] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+## [0.3.0-beta.10] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci istemcisine H.264 çözme ve renk dönüştürme süresini ölçen geçici teşhis sayacı eklendi.
+
+## [0.3.0-beta.9] - 2027-01-01
+
+### Eklendi
+
+- Öğretmen ekran yayını sırasında öğrenci bilgisayarlarının ve monitörlerinin uykuya geçmesi engelleniyor; yayın bitince normal uyku süresine dönülüyor.
+
+### Çıkarıldı
+
+- Ayarlar Genel ve MCP sekmelerindeki Ekran görüntüsü (KVKK) anahtarı kaldırıldı; yerel MCP ekran görüntüsü doğrudan açık.
+
+### Düzeltildi
+
+- H.264 yayında düşen kare sonrası video alanındaki bozulmalar IDR keyframe bekleme kapısıyla giderildi; MCP exec çıktıları 3500 karaktere kadar korunuyor.
+- MCP exec izni açıkken komutlar öğretmen onayı beklemeden doğrudan çalışıyor.
+- Yayın sürerken Ayarlar'dan 30 FPS / 60 FPS geçişi artık o anki yayına anında uygulanıyor.
+- Kurulum sihirbazında (setup) varsayılan rol seçimi Öğrenci Bilgisayarı yapıldı.
+- Ayarlar MCP sekmesinde token yalnız Göster açıldığında görünür yapıldı ve kimlik doğrulama yalnız Authorization Bearer başlığıyla sadeleştirildi.
+
+## [0.3.0-beta.7] - 2027-01-01
+
+### Düzeltildi
+
+- HTTP MCP sunucusunun iç REST çağrılarında oluşan 401 yetki hatası düzeltildi.
+
+## [0.3.0-beta.6] - 2027-01-01
+
+### Çıkarıldı
+
+- Bir bilgisayarı izlerken ya da kontrol ederken üstte çıkan durum şeridi kaldırıldı (görüntü kesilirse uyarı yine gösterilir).
+
+### Düzeltildi
+
+- Uzaktan kontrolde yönetici yetkili pencerelere (Aygıt Yöneticisi, Görev Yöneticisi vb.) tıklama ve yazma çalışıyor.
+- Adı değiştirilen öğrenci bilgisayarının yeni adı öğretmen uygulamasında güncel olarak görünüyor.
+- Uygulama ilk açıldığında ekranı kaplayarak (büyütülmüş) ve varsayılan olarak açık temayla başlıyor.
+
+## [0.3.0-beta.5] - 2026-12-31
+
+### Eklendi
+
+- Ayarlar'a MCP sekmesi eklendi; HTTP MCP sunucusunun adresi, portu, token şifresi ve izinleri ayarlanabiliyor.
+- mTLS üzerinden sabit argümanlı komut çalıştırma eklendi; MCP üzerinden açık olsa bile her komut öğretmen onayı ister.
+
+## [0.3.0-beta.4] - 2026-12-31
+
+### Eklendi
+
+- Öğrenci bilgisayarı uzaktan kontrol edilirken öğretmenin panosundaki metin ve kod Ctrl+V ile doğrudan öğrenciye yapıştırılabiliyor.
+
+### Düzeltildi
+
+- Geniş ağlarda (örneğin /21) uyandırma paketi gerçek ağ adresine gönderiliyor ve geçici boş ağ bilgileri eski kaydı silmiyor.
+
+## [0.3.0-beta.2] - 2026-12-31
+
+### Düzeltildi
+
+- Uykudan uyanan öğrenci bilgisayarı yeniden bağlanıp tekrar çevrimiçi oluyor.
+
+### Çıkarıldı
+
+- Ayarlar menüsünde dışarı taşan "Aktif" yazısı; süren güncelleme Güncelleme ve yedek sayfasında görünüyor.
+
+## [0.3.0-beta.1] - 2026-12-24
+
+### Eklendi
+
+- Öğrencilere her boyutta dosya gönderilebiliyor; öğrenci bilgisayarları da güncellenince 200 MB'tan büyükler gider.
+- Süren dosya gönderimi "Gönderimi durdur" düğmesiyle kesilebiliyor.
+- Test sürümünden Kararlı sürüme, sürüm numarası küçük olsa da dönülebiliyor; öğrenci bilgisayarları da birlikte geçiyor.
+
+### Düzeltildi
+
+- Toplanan dosyaların klasör adı seçeneği anlaşılır oldu: bilgisayar adıyla ya da öğrenci adıyla.
+- Ayarlar simgesi yenilendi.
+
+### Çıkarıldı
+
+- Süre düğmesi ve öğrenci ekranındaki geri sayım.
+- İnternet kapatılınca kartların üstünde çıkan bildirim; durum İnternet düğmesinde yazıyor.
+- Sol üstte komutun kime gideceğini yazan kutu; seçilen bilgisayarlar kartlarda ve sağ panelde görünüyor.
+- Dosya gönderirken dosya başına 64 MB ve toplam 200 MB sınırı.
+
 ## [0.2.0] - 2026-12-23
 
 ### Eklendi

@@ -226,6 +226,14 @@ pub fn install_main_window_icon_watcher() {
     }
 }
 
+/// Copies a UTF-8 string into the Windows clipboard (`CF_UNICODETEXT`).
+pub fn copy_text_to_clipboard(text: &str) {
+    #[cfg(windows)]
+    win_impl::copy_text_to_clipboard(text);
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
 /// Synchronizes the main window's Win32 DWM title bar and outer border with the active theme.
 /// No-op when `colors` has not changed since the last application.
 #[cfg(windows)]
@@ -278,16 +286,23 @@ mod win_impl {
         SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
         DestroyWindow, DispatchMessageW, DrawIconEx, EnumWindows, GWLP_USERDATA, GetClientRect,
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
         ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindowVisible, KillTimer,
         LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, MoveWindow, PostQuitMessage, RegisterClassW,
-        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+        SW_SHOWNA,
         SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
         TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
         WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -845,6 +860,60 @@ mod win_impl {
         (x, y)
     }
 
+    pub(super) fn copy_text_to_clipboard(text: &str) {
+        const CF_UNICODETEXT: u32 = 13;
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(
+                        CF_UNICODETEXT,
+                        Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                    );
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(handle.0)) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                let max_units = elab_proto::remote::REMOTE_MAX_PASTE_BYTES * 2;
+                while len < max_units && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = if len == max_units && *ptr.add(len) != 0 {
+                    None
+                } else {
+                    String::from_utf16(std::slice::from_raw_parts(ptr, len)).ok()
+                };
+                let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(handle.0));
+                text
+            })();
+            let _ = CloseClipboard();
+            result.filter(|s| !s.is_empty() && s.len() <= elab_proto::remote::REMOTE_MAX_PASTE_BYTES)
+        }
+    }
+
     fn send_if_control(ctx: &mut WindowContext, ev: RemoteInputMsg) {
         let control = ctx.shared.lock().map(|s| s.control).unwrap_or(false);
         if control {
@@ -1100,12 +1169,33 @@ mod win_impl {
                         let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                         let scan = extract_scancode(lparam.0);
                         if ctx.shared.lock().map(|s| s.control).unwrap_or(false) {
-                            if down {
-                                ctx.pressed_keys.insert(vk, scan);
+                            // Intercept Ctrl+V on teacher side to paste teacher's text clipboard
+                            // straight into the student's active window without clobbering student clipboard.
+                            let pasted = if msg == WM_KEYDOWN && vk == 0x56 {
+                                let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
+                                let alt_down = unsafe { (GetKeyState(0x12) as u16 & 0x8000) != 0 };
+                                let shift_down = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
+                                if ctrl_down
+                                    && !alt_down
+                                    && !shift_down
+                                    && let Some(text) = read_clipboard_text(hwnd)
+                                {
+                                    send_if_control(ctx, RemoteInputMsg::Paste { text });
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
-                                ctx.pressed_keys.remove(&vk);
+                                false
+                            };
+                            if !pasted {
+                                if down {
+                                    ctx.pressed_keys.insert(vk, scan);
+                                } else {
+                                    ctx.pressed_keys.remove(&vk);
+                                }
+                                send_if_control(ctx, RemoteInputMsg::Key { vk, scan, down });
                             }
-                            send_if_control(ctx, RemoteInputMsg::Key { vk, scan, down });
                             true
                         } else {
                             false
@@ -1427,12 +1517,14 @@ mod win_impl {
             }
             let my_pid = GetCurrentProcessId();
             let mut applied: HashSet<isize> = HashSet::new();
+            let mut maximized_once = false;
 
             struct EnumState<'a> {
                 pid: u32,
                 big: HICON,
                 small: HICON,
                 applied: &'a mut HashSet<isize>,
+                maximized_once: &'a mut bool,
             }
 
             unsafe extern "system" fn enum_cb(
@@ -1470,6 +1562,10 @@ mod win_impl {
                             if let Some(colors) = initial_colors {
                                 apply_window_frame_theme(hwnd, colors);
                             }
+                            if !*st.maximized_once {
+                                *st.maximized_once = true;
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
                             if !st.big.0.is_null() {
                                 let _ = SendMessageW(
                                     hwnd,
@@ -1500,7 +1596,13 @@ mod win_impl {
                     )))
                     .as_bool()
                 });
-                let mut state = EnumState { pid: my_pid, big, small, applied: &mut applied };
+                let mut state = EnumState {
+                    pid: my_pid,
+                    big,
+                    small,
+                    applied: &mut applied,
+                    maximized_once: &mut maximized_once,
+                };
                 let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState<'_> as isize));
                 // Poll every 10 ms right after startup so the EXE icon replaces Rune's default
                 // window icon immediately; then relax to 1 s in case the window is reopened from tray.

@@ -262,6 +262,9 @@ pub struct UiPipeHandle {
     pending_emergency: Mutex<Vec<(String, String)>>,
     /// Bounded queue of remote tile chunks emitted by the verified user helper.
     pending_remote_tiles: Mutex<VecDeque<RemoteTilesReply>>,
+    /// Set when an H.264 P-frame is dropped from the pipe queue so subsequent P-frames are
+    /// skipped until the next IDR keyframe instead of smearing against a stale reference.
+    h264_awaiting_keyframe: StdAtomicBool,
     /// Set whenever `push_remote_tiles` evicts a chunk due to queue overflow so the service can
     /// request a fresh full keyframe from the helper instead of leaving stale tiles on screen.
     remote_tiles_dropped: StdAtomicBool,
@@ -276,8 +279,6 @@ pub struct UiPipeHandle {
     service_mode: StdAtomicBool,
     /// The verified helper is connected to the command pipe.
     helper_connected: StdAtomicBool,
-    /// Running countdown `(end, text)`, shown again with the time that is left.
-    sticky_timer: Mutex<Option<(std::time::Instant, String)>>,
     tool_seq: std::sync::atomic::AtomicU64,
     /// Answers `(id, ok, message)` nobody has picked up yet.
     tool_results: Mutex<VecDeque<(u64, bool, String)>>,
@@ -311,11 +312,13 @@ impl UiPipeHandle {
                 }
             }
             PipeCommand::ShowStart { width, height, windowed } => {
+                self.h264_awaiting_keyframe.store(false, StdOrdering::Release);
                 if let Ok(mut g) = self.sticky_show.lock() {
                     *g = Some((*width, *height, *windowed));
                 }
             }
             PipeCommand::ShowStop => {
+                self.h264_awaiting_keyframe.store(false, StdOrdering::Release);
                 if let Ok(mut g) = self.sticky_show.lock() {
                     *g = None;
                 }
@@ -339,12 +342,6 @@ impl UiPipeHandle {
                     sq.clear();
                     sq.push(PipeCommand::RemoteStop);
                     self.secure_cv.notify_one();
-                }
-            }
-            PipeCommand::Timer { seconds, text } => {
-                if let Ok(mut g) = self.sticky_timer.lock() {
-                    let end = std::time::Instant::now() + Duration::from_secs(u64::from(*seconds));
-                    *g = (*seconds > 0).then(|| (end, text.clone()));
                 }
             }
             PipeCommand::RemoteInput { .. } => {
@@ -372,10 +369,15 @@ impl UiPipeHandle {
             // queued video frames, and never let >6 stale H.264 frames accumulate into multi-second lag.
             if let PipeCommand::ShowH264 { is_keyframe, .. } = cmd {
                 if *is_keyframe {
+                    self.h264_awaiting_keyframe.store(false, StdOrdering::Release);
                     q.retain(|c| !matches!(c, PipeCommand::ShowH264 { .. }));
                 } else {
+                    if self.h264_awaiting_keyframe.load(StdOrdering::Acquire) {
+                        return;
+                    }
                     let queued_h264 = q.iter().filter(|c| matches!(c, PipeCommand::ShowH264 { .. })).count();
-                    if queued_h264 >= 6 {
+                    if queued_h264 >= 18 {
+                        self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
                         return;
                     }
                 }
@@ -391,13 +393,19 @@ impl UiPipeHandle {
                             | PipeCommand::RemoteInput { .. }
                     )
                 }) {
-                    q.remove(pos);
+                    let evicted = q.remove(pos);
+                    if matches!(evicted, PipeCommand::ShowH264 { .. }) {
+                        self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
+                    }
                 } else if matches!(
                     cmd,
                     PipeCommand::ShowTile { .. }
                         | PipeCommand::ShowH264 { .. }
                         | PipeCommand::RemoteInput { .. }
                 ) {
+                    if matches!(cmd, PipeCommand::ShowH264 { .. }) {
+                        self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
+                    }
                     // Queue is full of critical commands: drop the incoming transient frame/input.
                     return;
                 } else {
@@ -428,9 +436,7 @@ impl UiPipeHandle {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let waiting = self.pending.lock().is_ok_and(|q| {
-                q.iter().any(|c| {
-                    matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. } | PipeCommand::Timer { .. })
-                })
+                q.iter().any(|c| matches!(c, PipeCommand::Lock { .. } | PipeCommand::ShowMessage { .. }))
             });
             if self.helper_connected.load(StdOrdering::Acquire) && !waiting {
                 return ScreenDelivery::Delivered;
@@ -505,10 +511,6 @@ impl UiPipeHandle {
         let overlay = self.sticky_overlay.lock().ok().and_then(|g| g.clone());
         let show = self.sticky_show.lock().ok().and_then(|g| *g);
         let remote = self.sticky_remote.lock().ok().and_then(|g| *g);
-        let timer = self.sticky_timer.lock().ok().and_then(|g| g.clone()).and_then(|(end, text)| {
-            let left = end.saturating_duration_since(std::time::Instant::now()).as_secs();
-            (left > 0).then_some(PipeCommand::Timer { seconds: left as u32, text })
-        });
         if let Ok(mut q) = self.pending.lock() {
             q.retain(|c| {
                 !matches!(
@@ -520,10 +522,9 @@ impl UiPipeHandle {
                         | PipeCommand::ShowStop
                         | PipeCommand::RemoteStart { .. }
                         | PipeCommand::RemoteStop
-                        | PipeCommand::Timer { .. }
                 )
             });
-            let mut front: Vec<PipeCommand> = timer.into_iter().collect();
+            let mut front: Vec<PipeCommand> = Vec::new();
             if let Some((width, height, windowed)) = show {
                 front.push(PipeCommand::ShowStart { width, height, windowed });
             }
@@ -1054,20 +1055,6 @@ mod tests {
         assert!(p.is_locked());
         p.send(&PipeCommand::Unlock);
         assert!(!p.is_locked());
-    }
-
-    #[test]
-    fn a_countdown_is_replayed_with_the_time_that_is_left() {
-        let p = UiPipeHandle::new();
-        p.send(&PipeCommand::Timer { seconds: 600, text: "Etkinlik".into() });
-        let _ = p.drain_queued();
-        p.replay_sticky_state();
-        let q = p.drain_queued();
-        assert!(matches!(&q[..], [PipeCommand::Timer { seconds: 595..=600, text }] if text == "Etkinlik"), "{q:?}");
-        p.send(&PipeCommand::Timer { seconds: 0, text: String::new() });
-        let _ = p.drain_queued();
-        p.replay_sticky_state();
-        assert!(p.drain_queued().is_empty());
     }
 
     #[test]

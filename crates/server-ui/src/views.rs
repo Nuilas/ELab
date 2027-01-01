@@ -438,9 +438,10 @@ fn settings_tab_matches(tab: SettingsTab, query: &str) -> bool {
     let keywords = match tab {
         SettingsTab::Freeze => "dondurma uwf overlay bakım çöz temizle labveri o:",
         SettingsTab::Restrictions => "kısıtlama site engel hosts oyun alan adı uwf",
-        SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp kvkk gizlilik",
+        SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp",
         SettingsTab::Enroll => "kayıt kaldırma istemci kod pin pc",
         SettingsTab::Security => "güvenlik ca sertifika parmak izi anahtar",
+        SettingsTab::Mcp => "mcp ai ajan yapay zeka port adres token şifre auth exec komut ssh",
         SettingsTab::Maintenance => "güncelleme yedek sürüm github kanal test kararlı yeniden başlat backup",
         SettingsTab::Audit => "denetim kayıt log geçmiş olay",
     };
@@ -664,40 +665,6 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 .build(k)
                                 .key("sw-unlock-disc"),
                         ),
-                )
-                .child(settings_row_divider(sp))
-                .child(
-                    row()
-                        .w_full()
-                        .px(16.0)
-                        .py(14.0)
-                        .center_y()
-                        .gap(12.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(2.0)
-                                .child(
-                                    text("MCP üzerinden ekran görüntüsüne izin ver (KVKK)")
-                                        .font(k.ty.small_medium)
-                                        .color(c.text_base),
-                                )
-                                .child(
-                                    text("Varsayılan kapalı: öğrenci ekranı dış yapay zekâ araçlarına aktarılmaz.")
-                                        .font(k.ty.small)
-                                        .color(c.text_muted),
-                                ),
-                        )
-                        .child(
-                            Switch::new(s.mcp_screenshot_enabled)
-                                .label(if s.mcp_screenshot_enabled { "Açık" } else { "Kapalı" })
-                                .on_toggle(|st: &mut AppState| {
-                                    st.mcp_screenshot_enabled = !st.mcp_screenshot_enabled;
-                                    st.sync_settings_to_bridge();
-                                })
-                                .build(k)
-                                .key("sw-mcp-shot"),
-                        ),
                 ),
         )
 }
@@ -905,8 +872,35 @@ fn client_version_summary(s: &AppState) -> String {
     if unknown > 0 {
         out.push_str(&format!(" · Bilinmiyor: {unknown}"));
     }
-    out.push_str(" · Eski sürümdeki PC'ler bağlandığında yeniden başlatılmadan kendiliğinden güncellenir.");
+    out.push_str(" · Eski ya da test sürümündeki PC'ler bağlandığında yeniden başlatılmadan bu sürüme geçer.");
     out
+}
+
+/// The channel offers a stable release with a lower number than the running test release.
+fn goes_back(u: &elab_update::ipc::UpdaterStatus, running: &str) -> bool {
+    u.ready_version.as_deref().is_some_and(|v| elab_update::is_older(v, running))
+}
+
+/// What the updater has, under the running version; `None` while its button already says it.
+fn update_state_text(u: &elab_update::ipc::UpdaterStatus, running: &str) -> Option<String> {
+    use elab_update::ipc::UpdaterState as S;
+    match u.state {
+        S::Idle => match &u.available {
+            Some(r) => Some(format!("{} kullanılabilir", r.version)),
+            None => (u.last_check_unix > 0).then(|| "Bu kanalda yeni sürüm yok.".to_owned()),
+        },
+        S::Ready => {
+            let version = u.ready_version.as_deref().unwrap_or("Yeni sürüm");
+            let failed = if u.last_error.is_empty() { "" } else { " (son denetim başarısız)" };
+            Some(if goes_back(u, running) {
+                format!("Kararlı sürüm {version} hazır; kurulunca Test sürümünden çıkılır{failed}")
+            } else {
+                format!("{version} kuruluma hazır{failed}")
+            })
+        }
+        S::Error => Some(format!("Hata: {}", u.last_error)),
+        S::Checking | S::Downloading | S::Installing => None,
+    }
 }
 
 /// Ayarlar → Güncelleme ve yedek: installed/latest version, release notes, update button, channel.
@@ -915,21 +909,10 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     use elab_update::ipc::UpdaterState as S;
     let c = &k.c;
 
-    let status_sub: Option<String> = match (&s.updater, &s.updater_error) {
-        (_, Some(_)) => None,
-        (None, None) => None,
-        (Some(u), None) => match u.state {
-            S::Idle => u.available.as_ref().map(|r| format!("{} kullanılabilir", r.version)),
-            S::Checking => None,
-            S::Downloading => None,
-            S::Ready => Some(format!(
-                "{} kuruluma hazır{}",
-                u.ready_version.as_deref().unwrap_or("Yeni sürüm"),
-                if u.last_error.is_empty() { "" } else { " (son denetim başarısız)" }
-            )),
-            S::Installing => None,
-            S::Error => Some(format!("Hata: {}", u.last_error)),
-        },
+    let running = env!("CARGO_PKG_VERSION");
+    let status_sub = match (&s.updater, &s.updater_error) {
+        (Some(u), None) => update_state_text(u, running),
+        _ => None,
     };
 
     let update_btn = if s.restart_pending
@@ -959,7 +942,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .on_press(|_: &mut AppState| {})
                 .build(k)
                 .key("btn-check-updates"),
-            S::Ready => Button::new("Yeniden başlat ve güncelle")
+            S::Ready => Button::new(if goes_back(u, running) { "Kararlı sürüme geç" } else { "Yeniden başlat ve güncelle" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .on_press(AppState::restart_for_update)
@@ -986,7 +969,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .min_w(0.0)
         .gap(2.0)
         .child(
-            text(format!("ELab {}", env!("CARGO_PKG_VERSION")))
+            text(format!("ELab {running}"))
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         );
@@ -1084,7 +1067,7 @@ fn version_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             ));
         card = card.child(settings_row_divider(sp)).child(settings_row(
             "Güncelleme kanalı",
-            "Test kanalı yalnız deneme laboratuvarı için önerilir.",
+            "Yeni özellikler önce Test'te çıkar. Kararlı'ya istediğiniz zaman dönebilirsiniz.",
             chan_seg,
             k,
         ));
@@ -1214,6 +1197,185 @@ fn client_update_card(job: &UpdateJobSummary, sp: SettingsPalette, k: &Kit) -> E
             ),
         );
     }
+    card
+}
+
+fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
+    let c = &k.c;
+    let url = format!("http://{}:{}/mcp", s.mcp_bind, s.mcp_port);
+    let tok_display = if s.mcp_token_visible {
+        s.mcp_token.clone()
+    } else if s.mcp_token.is_empty() {
+        "—".into()
+    } else {
+        "•".repeat(24)
+    };
+    let is_public = s.mcp_bind.trim() == "0.0.0.0" || s.mcp_bind.trim() == "::";
+
+    let mut card = col()
+        .w_full()
+        .gap(10.0)
+        .child(settings_group_title("MCP Sunucusu (AI Ajan)", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "HTTP MCP sunucusu",
+                    format!("Durum: {} · Uç nokta: {url}", s.mcp_status),
+                    Switch::new(s.mcp_enabled)
+                        .label(if s.mcp_enabled { "Açık" } else { "Kapalı" })
+                        .on_toggle(AppState::toggle_mcp_enabled)
+                        .build(k)
+                        .key("sw-mcp-enabled"),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Dinleme adresi",
+                    "Varsayılan 127.0.0.1 (yalnız bu bilgisayar). Ağdan erişim için LAN IP yazın.",
+                    TextInput::new(&s.mcp_bind_edit)
+                        .text_style(k.ty.small)
+                        .placeholder("127.0.0.1")
+                        .label("MCP adresi")
+                        .width(None)
+                        .on_edit(|st: &mut AppState| &mut st.mcp_bind_edit)
+                        .build(k)
+                        .w(160.0)
+                        .key("inp-mcp-bind"),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(settings_row(
+                    "Port",
+                    "AI ajanın bağlanacağı TCP portu (varsayılan 7081).",
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.mcp_port_edit)
+                                .text_style(k.ty.small)
+                                .placeholder("7081")
+                                .label("MCP portu")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.mcp_port_edit)
+                                .build(k)
+                                .w(90.0)
+                                .key("inp-mcp-port"),
+                        )
+                        .child(
+                            Button::new("Kaydet")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::save_mcp_settings)
+                                .build(k)
+                                .key("btn-mcp-save"),
+                        ),
+                    k,
+                )),
+        );
+
+    if is_public {
+        card = card.child(
+            Callout::new()
+                .variant(CalloutVariant::Neutral)
+                .title("Genel ağ dinleme uyarısı")
+                .description("0.0.0.0 tüm ağ arayüzlerinden bağlantı kabul eder. Güçlü bir şifre/token kullanın ve yalnız güvenilir ağda açın.")
+                .build(k)
+                .w_full(),
+        );
+    }
+
+    card = card
+        .child(el().h(6.0))
+        .child(settings_group_title("Kimlik Doğrulama (Token / Şifre)", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "Bearer Token / Şifre",
+                    "AI ajan Authorization: Bearer <token> başlığıyla bağlanır.",
+                    text(tok_display).font(k.ty.mono).color(c.text_muted),
+                    k,
+                ))
+                .child(settings_row_divider(sp))
+                .child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(if s.mcp_token_visible {
+                            TextInput::new(&s.mcp_token_edit)
+                                .text_style(k.ty.small)
+                                .placeholder("Yeni şifre/token (en az 16 karakter)")
+                                .label("MCP token")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.mcp_token_edit)
+                                .build(k)
+                                .grow(1.0)
+                                .key("inp-mcp-token")
+                        } else {
+                            el()
+                                .grow(1.0)
+                                .h(32.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(6.0)
+                                .fill(c.bg_base)
+                                .border(1.0, sp.card_border)
+                                .child(
+                                    text("•".repeat(24))
+                                        .font(k.ty.mono)
+                                        .color(c.text_muted),
+                                )
+                                .key("inp-mcp-token-masked")
+                        })
+                        .child(
+                            Button::new(if s.mcp_token_visible { "Gizle" } else { "Göster" })
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| st.mcp_token_visible = !st.mcp_token_visible)
+                                .build(k)
+                                .key("btn-mcp-tok-vis"),
+                        )
+                        .child(
+                            Button::new("Kopyala")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| {
+                                    let tok = st.mcp_token.clone();
+                                    if !tok.is_empty() {
+                                        crate::remote_viewer::copy_text_to_clipboard(&tok);
+                                        st.status_banner = Some("MCP token panoya kopyalandı.".into());
+                                    }
+                                })
+                                .build(k)
+                                .key("btn-mcp-tok-copy"),
+                        )
+                        .child(
+                            Button::new("Yenile")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::regenerate_mcp_token)
+                                .build(k)
+                                .key("btn-mcp-tok-regen"),
+                        ),
+                ),
+        )
+        .child(el().h(6.0))
+        .child(settings_group_title("İzinler", k))
+        .child(
+            omp_card(sp)
+                .child(settings_row(
+                    "Komut çalıştırma (exec)",
+                    "Öğrenci PC'de mTLS üzerinden sabit argümanlı komut çalıştırır. Açıkken öğretmen onayı istemeden doğrudan çalışır.",
+                    Switch::new(s.mcp_exec_enabled)
+                        .label(if s.mcp_exec_enabled { "Açık" } else { "Kapalı" })
+                        .on_toggle(AppState::toggle_mcp_exec_enabled)
+                        .build(k)
+                        .key("sw-mcp-exec"),
+                    k,
+                )),
+        );
     card
 }
 
@@ -1377,12 +1539,6 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
     let c = &k.c;
     let sp = SettingsPalette::for_mode(dark);
     let enroll_badge = s.enroll_open.then_some(("Açık", BadgeVariant::Accent));
-    let maint_badge = s
-        .update_job
-        .as_ref()
-        .filter(|j| !j.is_finished())
-        .map(|_| ("Aktif", BadgeVariant::Warning));
-
     let alarm_cnt = s.alarm_ids().len();
     let alarm_badge = (alarm_cnt > 0).then_some(("Alarm", BadgeVariant::Danger));
     type NavSpec<'a> = (SettingsTab, &'static rune::Icon, Option<(&'a str, BadgeVariant)>);
@@ -1390,11 +1546,12 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         (SettingsTab::General, &icons::SETTINGS, None),
         (SettingsTab::Enroll, &icons::PLUS, enroll_badge),
     ];
-    let sys_items: [NavSpec<'_>; 5] = [
+    let sys_items: [NavSpec<'_>; 6] = [
         (SettingsTab::Freeze, &icons::SNOW, alarm_badge),
         (SettingsTab::Restrictions, &icons::SITES, None),
         (SettingsTab::Security, &icons::KEY, None),
-        (SettingsTab::Maintenance, &icons::REFRESH, maint_badge),
+        (SettingsTab::Mcp, &icons::SETTINGS, s.mcp_enabled.then_some(("Açık", BadgeVariant::Accent))),
+        (SettingsTab::Maintenance, &icons::REFRESH, None),
         (SettingsTab::Audit, &icons::LIST, None),
     ];
 
@@ -1520,6 +1677,7 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         SettingsTab::General => settings_general_tab(s, sp, k),
         SettingsTab::Enroll => settings_enroll_tab(s, sp, k),
         SettingsTab::Security => settings_security_tab(s, sp, k),
+        SettingsTab::Mcp => settings_mcp_tab(s, sp, k),
         SettingsTab::Maintenance => settings_maintenance_tab(s, sp, k),
         SettingsTab::Audit => settings_audit_tab(s, sp, k),
     };
@@ -1552,4 +1710,27 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         .child(sidebar)
         .child(el().w(1.0).h_full().fill(sp.divider).a11y_hidden())
         .child(right_pane)
+}
+
+#[cfg(test)]
+mod tests {
+    use elab_update::ipc::{UpdaterState, UpdaterStatus};
+
+    use super::*;
+
+    #[test]
+    fn update_text_tells_the_way_back_from_an_update() {
+        let ready = UpdaterStatus {
+            state: UpdaterState::Ready,
+            ready_version: Some("0.2.1".into()),
+            ..Default::default()
+        };
+        assert!(!goes_back(&ready, "0.2.0") && goes_back(&ready, "0.3.0-beta.1"));
+        assert_eq!(update_state_text(&ready, "0.2.0").unwrap(), "0.2.1 kuruluma hazır");
+        assert!(update_state_text(&ready, "0.3.0-beta.1").unwrap().starts_with("Kararlı sürüm 0.2.1 hazır"));
+        let mut idle = UpdaterStatus::default();
+        assert_eq!(update_state_text(&idle, "0.2.0"), None, "nothing was looked up yet");
+        idle.last_check_unix = 1;
+        assert_eq!(update_state_text(&idle, "0.2.0").unwrap(), "Bu kanalda yeni sürüm yok.");
+    }
 }

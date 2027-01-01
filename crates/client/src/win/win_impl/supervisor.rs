@@ -838,8 +838,37 @@ pub(super) fn spawn_helper_with_handle(exe_path: &Path, updating: bool) -> Resul
         WTSQueryUserToken(session_id, &mut user_token)
             .map_err(|e| format!("WTSQueryUserToken başarısız: {e}"))?;
 
+        // Enable UIAccess on a duplicated primary token so teacher-injected SendInput works on
+        // elevated windows (Device Manager, Task Manager, admin shells) without elevating the
+        // student's actual user privileges. Falls back to the raw token if unsupported.
+        let spawn_token = {
+            let mut dup = HANDLE::default();
+            if DuplicateTokenEx(
+                user_token,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut dup,
+            )
+            .is_ok()
+            {
+                let ui_access: u32 = 1;
+                let _ = SetTokenInformation(
+                    dup,
+                    windows::Win32::Security::TokenUIAccess,
+                    (&ui_access as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = CloseHandle(user_token);
+                dup
+            } else {
+                user_token
+            }
+        };
+
         let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
-        let env_ok = CreateEnvironmentBlock(&mut env_block, Some(user_token), false).is_ok()
+        let env_ok = CreateEnvironmentBlock(&mut env_block, Some(spawn_token), false).is_ok()
             && !env_block.is_null();
 
         let mut cmdline = wide(&if updating {
@@ -857,7 +886,7 @@ pub(super) fn spawn_helper_with_handle(exe_path: &Path, updating: bool) -> Resul
         };
         let mut pi = PROCESS_INFORMATION::default();
         let res = CreateProcessAsUserW(
-            Some(user_token),
+            Some(spawn_token),
             PCWSTR::null(),
             Some(PWSTR(cmdline.as_mut_ptr())),
             None,
@@ -872,7 +901,7 @@ pub(super) fn spawn_helper_with_handle(exe_path: &Path, updating: bool) -> Resul
         if env_ok {
             let _ = DestroyEnvironmentBlock(env_block);
         }
-        let _ = CloseHandle(user_token);
+        let _ = CloseHandle(spawn_token);
         res.map_err(|e| format!("CreateProcessAsUserW başarısız: {e}"))?;
         // Lock helper process DACL immediately so Task Manager / taskkill cannot terminate it.
         harden_process_dacl(pi.hProcess);

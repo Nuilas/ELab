@@ -32,7 +32,7 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
 
 ## Ana Ekran
-Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Kime gideceği sol üstte yazar.
+Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Seçilenler kartlarda işaretli durur ve sağ panelde yazar.
 
 | İş | Nasıl |
 |---|---|
@@ -40,14 +40,13 @@ Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince
 | Kart boyutu | Fare tekerleği yukarı büyütür, aşağı küçültür (ya da **−** / **+**); **Sığdır** hepsini ekrana sığdırır. Sığmayan kartlar `Shift` + tekerlekle kaydırılır |
 | Kilitleme | **Kilitle**; yanındaki okla kilit ekranına özel yazı |
 | Sayfa ya da program açma | **Aç**; sık kullanılanlar listeye kaydedilir. Aynı menüden açık programlar kapatılır |
-| Süre | **Süre**; öğrenci ekranında geri sayım |
 | İnternet, USB, siteler, ses | Üstteki düğmeler; o anki durumu kendileri yazar |
 | Oda düzeni | Oda görünümü → **Yerleşimi düzenle** → kartları sürükle |
 | Tek bilgisayar | Kartı seç: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme sağ panelde |
-| Ders sonu | **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkar |
+| Ders sonu | **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkar |
 | Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
 
-Süren işler (yayın, süre, kilit, internet engeli) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma, ses ve süre öğrenci programının da güncel olmasını ister.
+Süren işler (yayın, kilit) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
 
 ## Ekran Yayını
 Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.
@@ -81,10 +80,10 @@ Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken d
 - En üst barda **"↻ ELab X hazır — Yeniden başlat"** düğmesi çıkar. Tıklayınca kurulum UAC sormadan yapılır ve ELab yeni sürümle açılır (10–20 sn; bilgisayar yeniden başlamaz).
 - Güncellemeden sonraki ilk açılışta **"ELab güncellendi"** penceresi yeni sürümde eklenenleri, düzeltilenleri ve çıkarılanları bir kez gösterir. Sonradan: **Ayarlar → Güncelleme ve yedek → Sürüm notları**.
 - Öğretmen ELab'ı güncellenince öğrenci PC'leri **kendiliğinden ve yeniden başlatmadan** güncellenir: yeni `elab-client.exe` yerine konur, dondurma açıksa `uwfmgr file commit` ile kalıcı yapılır; 2 dk içinde bağlanmazsa eski sürüme dönülür. Öğrencinin açık çalışması etkilenmez.
-- **Ayarlar → Güncelleme ve yedek → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**).
+- **Ayarlar → Güncelleme ve yedek → Sürüm kartı:** kurulu ve GitHub'daki son sürüm, sürüm notları, öğrenci PC'lerinin sürüm dağılımı, "Şimdi kontrol et", kanal seçimi (**Kararlı** / **Test**). Test sürümündeyken Kararlı seçilirse son kararlı sürüm, numarası küçük olsa da iner ve "Kararlı sürüme geç" ile kurulur; öğrenci PC'leri de onu izler. En eski dönüş `0.2.0`'dır.
 - GitHub'a yalnız sürüm sorgusu gider; okul, PC veya öğrenci bilgisi gönderilmez. Öğrenci PC'leri internete çıkmaz, paketi öğretmen PC'sinden alır.
 
-**Güvenlik (fail-closed):** paketler (`.epkg`) yalnız GitHub Actions'ta Ed25519 ile imzalanır; açık anahtar derleme anında exe'lere gömülür. Gömülü anahtar olmayan (yerel) derleme hiçbir güncellemeyi kabul etmez. Sürüm geri düşürme, bileşen takası (istemci↔sunucu) ve bozuk paket reddedilir.
+**Güvenlik (fail-closed):** paketler (`.epkg`) yalnız GitHub Actions'ta Ed25519 ile imzalanır; açık anahtar derleme anında exe'lere gömülür. Gömülü anahtar olmayan (yerel) derleme hiçbir güncellemeyi kabul etmez. Bileşen takası (istemci↔sunucu), bozuk paket ve sürüm geri düşürme reddedilir; tek istisna, test sürümünden imzalı bir kararlı sürüme dönüştür.
 
 > **İlk kurulum:** GitHub'dan çıkan ilk sürüm her PC'ye bir kez elle kurulur (`ELab-Setup.exe`); sonrası otomatiktir.
 
@@ -181,22 +180,21 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
     - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
 18. **Dosyalar** penceresi:
-    - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; 64 MB'tan büyük dosya kırmızı görünmeli ve gönderimi durdurmalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
+    - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; birkaç GB'lık bir dosya gönderilir (dondurma açıkken yer yetmezse o PC nedenini yazmalı), "Gönderimi durdur" denince öğrencide yarım dosya kalmamalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
     - Tüm sınıf: kaydet uyarısı açıkken ve kapalıyken 5'ten fazla PC'den toplanır; "Alınanları aç" doğru klasörü açar.
     - Tek PC: diskinde gezilir, dosya iki yöne sürüklenir, klasör oluşturulur, adı değiştirilir, silinir. Öğrencide "Öğretmen dosyalarına erişiyor" görünür. `C:\Windows` ve `C:\Program Files` listede olmamalı.
     - Windows Gezgini'nden sağ bölmeye dosya bırakılır.
-19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (üst sınır 500 dosya, PC başına 200 MB, toplam 4 GB; aynı anda 4 PC).
-20. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır.
+19. `files send` / `files collect` → `Zone.Identifier` (MOTW) ve SHA-256 doğrulaması; 100'den fazla dosyayla da denenir (gönderme: en çok 500 dosya, boyut sınırı yok; toplama: 500 dosya, PC başına 200 MB, toplam 4 GB, aynı anda 4 PC).
+20. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır. Ardından kanal Kararlı yapılır: "Kararlı sürüme geç" önce öğretmen ELab'ını, sonra öğrenci PC'lerini son kararlı sürüme indirmeli; kayıtlı PC'ler ve ayarlar yerinde kalmalı.
 
 **F. Ders araçları** (öğrenci programı da yeni sürüm olmalı)
 21. **Aç**: web sayfası, `Excel` gibi bir program adı ve kayıtlı bir öğe; olmayan program adı kartta hata göstermeli. **Programları kapat**: kaydedilmemiş belge varken program öğrenciye sormalı.
-22. **Süre**: 1 dakikalık sayaç; bir PC sayaç sürerken yeniden başlatılır, kalan süreyi göstermeli. Uzatma ve erken bitirme.
-23. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
-24. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
-25. **Normale dön**: yayın, süre, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
+22. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
+23. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
+24. **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
 
 **G. Kaldırma**
-26. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
+25. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
 
 ## Güvenlik ve KVKK Notları
 - Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.

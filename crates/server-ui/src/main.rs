@@ -396,7 +396,6 @@ const SCENES: &[Scene] = &[
     ("several", |s: &mut AppState| s.select_group("Ön sıra")),
     ("palette", AppState::open_palette),
     ("message", |s: &mut AppState| s.open_tool(class::Tool::Message)),
-    ("timer", |s: &mut AppState| s.open_tool(class::Tool::Timer)),
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
     ("shortcuts", |s: &mut AppState| s.open_tool(class::Tool::Shortcuts)),
     ("two-pcs", |s: &mut AppState| s.pcs.truncate(2)),
@@ -417,6 +416,18 @@ const SCENES: &[Scene] = &[
     ("general", |s: &mut AppState| s.open_settings_tab(SettingsTab::General)),
     ("security", |s: &mut AppState| s.open_settings_tab(SettingsTab::Security)),
     ("updates", |s: &mut AppState| s.open_settings_tab(SettingsTab::Maintenance)),
+    #[cfg(any(test, debug_assertions))]
+    ("back-to-stable", |s: &mut AppState| {
+        s.updater = Some(elab_update::ipc::UpdaterStatus {
+            state: elab_update::ipc::UpdaterState::Ready,
+            ready_version: Some("0.1.0".into()),
+            last_check_unix: 1,
+            ..Default::default()
+        });
+        s.open_settings_tab(SettingsTab::Maintenance);
+    }),
+    #[cfg(any(test, debug_assertions))]
+    ("sending", AppState::show_running_send),
     ("audit", |s: &mut AppState| s.open_settings_tab(SettingsTab::Audit)),
     ("menu-lock", |s: &mut AppState| s.open_menu(class::MenuKind::Lock, [220.0, 94.0])),
     ("menu-broadcast", |s: &mut AppState| s.open_menu(class::MenuKind::Broadcast, [280.0, 94.0])),
@@ -431,7 +442,6 @@ const SCENES: &[Scene] = &[
     ("lesson", |s: &mut AppState| {
         s.mcp_pending_approval = None;
         s.toggle_broadcast();
-        s.start_timer(10);
     }),
     ("calm", |s: &mut AppState| {
         s.mcp_pending_approval = None;
@@ -519,7 +529,6 @@ mod tests {
         let rt = headless_rt();
         assert!(rt.find("title-bar").is_some());
         assert!(rt.find("ribbon-bar").is_some());
-        assert!(rt.find("target-box").is_some());
         assert!(rt.find("details-panel").is_some());
         assert!(rt.find("settings-modal-dialog").is_none());
         assert!(rt.find("alarm-banner").is_some());
@@ -781,6 +790,8 @@ mod tests {
         assert!(rt.find("fm-places").is_none(), "nothing to pick on the teacher PC while collecting");
         rt.click("fm-by-student");
         assert!(rt.state.files.by_student_folder);
+        rt.click("fm-by-pc");
+        assert!(!rt.state.files.by_student_folder);
         rt.click("fm-out-dir-pick");
         assert!(rt.file_dialog().is_some_and(|(kind, _)| kind == rune::FileDialogKind::Folder));
         rt.resolve_file_dialog(Some(r"D:\Sınav".into())).unwrap();
@@ -802,8 +813,6 @@ mod tests {
         assert!(rt.state.settings_open);
         assert_eq!(rt.state.settings_tab, SettingsTab::General);
         assert!(rt.find("settings-modal-dialog").is_some());
-        click(&mut rt, "sw-mcp-shot");
-        assert!(rt.state.mcp_screenshot_enabled);
 
         click(&mut rt, "st-tab-Restrictions");
         assert_eq!(rt.state.settings_tab, SettingsTab::Restrictions);
@@ -866,6 +875,20 @@ mod tests {
         assert!(rt.find("btn-retry-update").is_some());
         rt.click("btn-cancel-update");
         assert!(rt.state.update_job.is_none());
+    }
+
+    #[test]
+    fn a_running_send_can_be_stopped() {
+        let mut state = AppState::sample_lab();
+        state.show_running_send();
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("fm-stop").is_some() && rt.find("fm-retry").is_none());
+        rt.state.set_files_mode(file_manager::Mode::Collect);
+        rt.invalidate();
+        rt.frame(1.0);
+        assert!(rt.find("fm-stop").is_none(), "collecting is another job");
     }
 
     fn release(version: &str, entry: &str) -> elab_update::changelog::Release {
@@ -957,7 +980,7 @@ mod tests {
         rt.frame(1.0);
         assert_eq!(rt.state.remote_sessions.len(), 1);
         assert!(rt.state.remote_sessions[0].control);
-        assert!(rt.find("remote-banner-PC-01").is_some());
+        assert!(rt.find("remote-banner-PC-01").is_none());
         assert!(rt.find("remote-toggle-PC-01").is_none());
 
         // Stalled state keeps banner visible with Stop button
@@ -1003,8 +1026,11 @@ mod tests {
         assert!(rt.state.broadcast_active);
         assert_eq!(rt.state.broadcast_targets, vec!["PC-01".to_owned(), "PC-04".to_owned()]);
 
-        click(&mut rt, "act-select-none");
+        click(&mut rt, "many-none");
         assert!(rt.state.selected_ids.is_empty());
+        click(&mut rt, "pc-PC-01");
+        click(&mut rt, "act-select-none");
+        assert!(rt.state.selected_ids.is_empty(), "one PC can be let go from its panel");
         click(&mut rt, "act-select-all");
         assert_eq!(rt.state.selected_ids.len(), 14);
         assert!(!rt.state.is_selected("PC-09"), "only those shown");
@@ -1018,28 +1044,16 @@ mod tests {
         click(&mut rt, "pc-PC-03");
         click(&mut rt, "act-wan");
         assert!(rt.state.pcs.iter().all(|p| p.wan_blocked == (p.id == "PC-03")));
-        assert!(rt.find("internet-banner").is_some());
-        click(&mut rt, "now-internet");
+        click(&mut rt, "act-wan");
         assert!(rt.state.pcs.iter().all(|p| !p.wan_blocked));
     }
 
     #[test]
-    fn small_windows_open_and_send() {
+    fn a_small_window_opens_from_the_command_bar() {
         let mut rt = headless_rt();
-        for (button, field) in [("act-msg-modal", "inp-message"), ("act-timer", "inp-timer-minutes")] {
-            click(&mut rt, button);
-            rt.frame(1.0);
-            assert!(rt.find(field).is_some(), "{field}");
-            rt.state.close_tool();
-            rt.invalidate();
-            rt.frame(2.0);
-        }
-        rt.click("act-timer");
-        rt.click("timer-10");
-        assert!(rt.state.timer.as_ref().is_some_and(|t| t.left_secs() > 590));
-        assert!(rt.find("timer-banner").is_some());
-        rt.click("timer-stop");
-        assert!(rt.state.timer.is_none());
+        click(&mut rt, "act-msg-modal");
+        rt.frame(1.0);
+        assert!(rt.find("inp-message").is_some());
     }
 
     #[test]

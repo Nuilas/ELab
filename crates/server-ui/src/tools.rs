@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The small windows of the main screen: message, lock note, open a page or program, countdown,
-//! names, groups, the drawn PC, shortcuts; and the question before something is lost.
+//! The small windows of the main screen: message, lock note, open a page or program, names,
+//! groups, the drawn PC, shortcuts; and the question before something is lost.
 
 #![forbid(unsafe_code)]
 
@@ -217,60 +217,6 @@ fn open(s: &AppState, theme: &AppTheme) -> El {
         ]))
 }
 
-fn timer(s: &AppState, theme: &AppTheme) -> El {
-    let (k, c) = (&theme.kit, &theme.kit.c);
-    let mut minutes = row().w_full().gap(8.0).flex_wrap();
-    for m in [5, 10, 15, 20, 30, 40] {
-        let b = col()
-            .key(format!("timer-{m}"))
-            .role("button")
-            .label(format!("{m} dakika"))
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .size(62.0, 54.0)
-            .center()
-            .radius(k.radius.md)
-            .border(1.0, theme.colors.card_border)
-            .on_press(move |st: &mut AppState| st.start_timer(m))
-            .child(text(m.to_string()).font(k.ty.body_medium).color(c.text_base))
-            .child(text("dk").font(k.ty.small).color(c.text_muted));
-        minutes = minutes.child(k.surface_state(b, rune_kit_core::State::Rest, theme.colors.card, c.hover, c.pressed, true));
-    }
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(field(
-            "inp-timer-text",
-            &s.timer_edit,
-            "Yazı (isteğe bağlı), ör. Uygulama süresi",
-            false,
-            k,
-            |st| &mut st.timer_edit,
-            |_| {},
-        ))
-        .child(minutes)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    field(
-                        "inp-timer-minutes",
-                        &s.minutes_edit,
-                        "Başka bir süre (dakika)",
-                        false,
-                        k,
-                        |st| &mut st.minutes_edit,
-                        AppState::start_typed_timer,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(button("btn-timer", "Başlat", ButtonVariant::Contrast, k, AppState::start_typed_timer)),
-        )
-}
-
 fn one_name(
     s: &AppState,
     placeholder: &str,
@@ -339,7 +285,6 @@ pub(crate) fn tool_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<El>
         Some(Tool::Message) => (to("Mesaj"), message(s, theme)),
         Some(Tool::LockNote) => (to("Yazıyla kilitle"), lock_note(s, theme)),
         Some(Tool::Open) => (to("Aç"), open(s, theme)),
-        Some(Tool::Timer) => (to("Süre başlat"), timer(s, theme)),
         Some(Tool::Alias(id)) => {
             let host = id.clone();
             let help = format!("Kartta ve listede bu ad görünür. Boş bırakırsanız {id} yazar.");

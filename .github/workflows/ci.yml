@@ -14,7 +14,7 @@ env:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64, openrunner]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -22,11 +22,26 @@ jobs:
         with:
           components: clippy
 
-      # Hedef klasörü önbelleğe al: her koşuda tam workspace derlemesi 20+ dk sürüyordu.
+      # Bulut koşularında hedef klasörü önbelleğe al; self-hosted'da upload süresini atlayıp yerel sabit dizini kullan.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ runner.environment != 'self-hosted' }}
+
+      - name: Yerel sıcak Cargo önbelleğini ayarla
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'C:\elab-cargo-target' | Out-Null
+          "CARGO_TARGET_DIR=C:\elab-cargo-target" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Test workspace (unit + headless Rune UI)
-        run: cargo test --workspace --locked --no-fail-fast
+        shell: pwsh
+        run: |
+          if ($env:TEMP -match '^C:\\(Windows|ProgramData)') {
+            New-Item -ItemType Directory -Force -Path 'C:\elab-ci-temp' | Out-Null
+            $env:TEMP = 'C:\elab-ci-temp'
+            $env:TMP = 'C:\elab-ci-temp'
+          }
+          cargo test --workspace --locked --no-fail-fast
 
       - name: Clippy check
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

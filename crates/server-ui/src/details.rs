@@ -330,7 +330,8 @@ fn one_pc(s: &AppState, pc: &PcEntry, theme: &AppTheme) -> El {
                         .child(text(pc.name().to_owned()).font(k.ty.body_medium).color(c.text_base).w_full().truncate())
                         .child(text(sub).font(k.ty.small).color(c.text_muted).w_full().truncate()),
                 )
-                .child(icon_btn("pc-alias", &icons::PENCIL, "Ad ver", false, theme, move |st| st.open_tool(Tool::Alias(alias.clone())))),
+                .child(icon_btn("pc-alias", &icons::PENCIL, "Ad ver", false, theme, move |st| st.open_tool(Tool::Alias(alias.clone()))))
+                .child(icon_btn("act-select-none", &icons::CLEAR, "Seçimi kaldır (Esc)", false, theme, AppState::clear_selection)),
         )
         .child(picture);
 

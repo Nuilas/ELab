@@ -307,8 +307,179 @@ fn dxgi_capture_primary(out: Option<&mut CapturedFrame>) -> bool {
     if st.last.bgra.is_empty() {
         return false;
     }
-    out.set(st.last.width, st.last.height, st.last.stamp, &st.last.bgra);
+    let (raw_w, raw_h) = st
+        .staging
+        .as_ref()
+        .map(|(w, h, _)| (*w as i32, *h as i32))
+        .unwrap_or((i32::from(st.last.width), i32::from(st.last.height)));
+    let cur = current_cursor_snapshot();
+    let cur_stamp = cursor_frame_stamp(st.last.stamp, cur.sig);
+    let prev_stamp = out.stamp;
+    out.set(st.last.width, st.last.height, cur_stamp, &st.last.bgra);
+    if out.stamp != prev_stamp {
+        draw_cursor_on_frame(out, raw_w, raw_h, cur.info);
+    }
     true
+}
+
+#[cfg(windows)]
+struct CursorSnapshot {
+    info: Option<(windows::Win32::UI::WindowsAndMessaging::HICON, i32, i32)>,
+    sig: u64,
+}
+
+#[cfg(windows)]
+fn current_cursor_snapshot() -> CursorSnapshot {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, HICON};
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` is set; `ci` is a valid local out-parameter.
+    if unsafe { GetCursorInfo(&mut ci) }.is_ok()
+        && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+        && !ci.hCursor.0.is_null()
+    {
+        let x = ci.ptScreenPos.x;
+        let y = ci.ptScreenPos.y;
+        let h = ci.hCursor.0 as usize as u64;
+        // Pack position + cursor handle into a stable signature so pointer moves break the frame stamp.
+        let sig = ((x as u32 as u64) << 32) ^ (y as u32 as u64) ^ h.rotate_left(17) ^ 1;
+        CursorSnapshot {
+            info: Some((HICON(ci.hCursor.0), x, y)),
+            sig,
+        }
+    } else {
+        CursorSnapshot { info: None, sig: 0 }
+    }
+}
+
+#[cfg(windows)]
+fn cursor_frame_stamp(base_stamp: u64, cursor_sig: u64) -> u64 {
+    use std::sync::Mutex;
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    let Ok(mut g) = LAST.lock() else {
+        return elab_server_core::broadcast::next_frame_stamp();
+    };
+    if g.0 == base_stamp && g.1 == cursor_sig && g.2 != 0 {
+        return g.2;
+    }
+    let s = elab_server_core::broadcast::next_frame_stamp();
+    *g = (base_stamp, cursor_sig, s);
+    s
+}
+
+#[cfg(windows)]
+fn draw_cursor_on_frame(
+    out: &mut CapturedFrame,
+    raw_w: i32,
+    raw_h: i32,
+    cursor: Option<(windows::Win32::UI::WindowsAndMessaging::HICON, i32, i32)>,
+) {
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetIconInfo, ICONINFO};
+
+    let Some((hicon, screen_x, screen_y)) = cursor else { return };
+    if raw_w <= 0 || raw_h <= 0 || out.width == 0 || out.height == 0 {
+        return;
+    }
+    let (dst_w, dst_h) = (i32::from(out.width), i32::from(out.height));
+    if out.bgra.len() != (dst_w as usize) * (dst_h as usize) * 4 {
+        return;
+    }
+
+    // SAFETY: `ICONINFO` bitmaps are deleted before returning; the 32x32 DIB section is our own
+    // memory buffer and is unmapped/deleted before this function returns.
+    unsafe {
+        let mut ii = ICONINFO::default();
+        let (hot_x, hot_y) = if GetIconInfo(hicon, &mut ii).is_ok() {
+            if !ii.hbmColor.0.is_null() {
+                let _ = DeleteObject(ii.hbmColor.into());
+            }
+            if !ii.hbmMask.0.is_null() {
+                let _ = DeleteObject(ii.hbmMask.into());
+            }
+            (ii.xHotspot as i32, ii.yHotspot as i32)
+        } else {
+            (0, 0)
+        };
+
+        let cx = ((i64::from(screen_x) * i64::from(dst_w)) / i64::from(raw_w)) as i32 - hot_x;
+        let cy = ((i64::from(screen_y) * i64::from(dst_h)) / i64::from(raw_h)) as i32 - hot_y;
+
+        const CW: i32 = 32;
+        const CH: i32 = 32;
+        if cx + CW <= 0 || cy + CH <= 0 || cx >= dst_w || cy >= dst_h {
+            return;
+        }
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: CW,
+                biHeight: -CH,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(hdc);
+            return;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(hdc);
+            return;
+        }
+        let old = SelectObject(hdc, hbm.into());
+        let icon_bytes = (CW * CH * 4) as usize;
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, icon_bytes);
+        let _ = DrawIconEx(hdc, 0, 0, hicon, CW, CH, 0, None, DI_NORMAL);
+        let _ = GdiFlush();
+
+        let src = std::slice::from_raw_parts(bits.cast::<u8>(), icon_bytes);
+        for iy in 0..CH {
+            let dy = cy + iy;
+            if dy < 0 || dy >= dst_h {
+                continue;
+            }
+            for ix in 0..CW {
+                let dx = cx + ix;
+                if dx < 0 || dx >= dst_w {
+                    continue;
+                }
+                let si = ((iy * CW + ix) * 4) as usize;
+                let a = src[si + 3] as u32;
+                let di = ((dy * dst_w + dx) * 4) as usize;
+                if a == 255 {
+                    out.bgra[di] = src[si];
+                    out.bgra[di + 1] = src[si + 1];
+                    out.bgra[di + 2] = src[si + 2];
+                    out.bgra[di + 3] = 255;
+                } else if a > 0 {
+                    let inv = 255 - a;
+                    out.bgra[di] = ((src[si] as u32 * a + out.bgra[di] as u32 * inv) / 255) as u8;
+                    out.bgra[di + 1] = ((src[si + 1] as u32 * a + out.bgra[di + 1] as u32 * inv) / 255) as u8;
+                    out.bgra[di + 2] = ((src[si + 2] as u32 * a + out.bgra[di + 2] as u32 * inv) / 255) as u8;
+                    out.bgra[di + 3] = 255;
+                }
+            }
+        }
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc);
+    }
 }
 
 #[cfg(windows)]
@@ -452,6 +623,8 @@ fn gdi_capture_primary_screen_bgra(out: &mut CapturedFrame) -> bool {
         let _ = GdiFlush();
         // GDI does not tell whether anything changed: no stamp.
         out.set(w_u16, h_u16, 0, std::slice::from_raw_parts(surface.bits, surface.byte_len));
+        let cur = current_cursor_snapshot();
+        draw_cursor_on_frame(out, raw_w, raw_h, cur.info);
         true
     }
 }

@@ -11,6 +11,7 @@ pub mod browse;
 pub mod files;
 pub mod hub;
 pub mod lesson;
+pub mod mcp_http;
 pub mod remote;
 pub mod rest;
 pub mod store;
@@ -45,6 +46,7 @@ mod tests {
             locked: false,
             mac: "AA:BB:CC:11:22:33".into(),
             ip: "192.168.1.31".into(),
+            netmask: "255.255.255.0".into(),
             fg_app: "Word".into(),
             freeze: FreezeSummary {
                 supported: true,
@@ -171,7 +173,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.status(), StatusCode::OK);
 
         // MCP power request requires approval (202 Accepted)
         let r = app
@@ -452,8 +454,8 @@ mod tests {
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "must reject: {bad_body}");
         }
 
-        // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled=false` via `bench` screenshot/thumb.
-        let r_kvkk = app
+        // Local MCP screenshot/bench actions are allowed without the removed KVKK toggle.
+        let r_bench = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -467,7 +469,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r_kvkk.status(), StatusCode::FORBIDDEN);
+        assert_ne!(r_bench.status(), StatusCode::FORBIDDEN);
+        while ctrl_rx.try_recv().is_ok() {}
 
         // MCP message to >3 PCs waits for teacher approval, then dispatches ONCE with original text.
         let r_req = app

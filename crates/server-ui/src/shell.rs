@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Frame of the main window: who is meant and the commands, the filter row, what is running now,
-//! and the drop-down menus.
+//! Frame of the main window: the commands, the filter row, what is running now, and the drop-down
+//! menus.
 
 #![forbid(unsafe_code)]
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit_core::{State, TextInput};
 
-use crate::class::{MenuKind, NetSwitch, SwitchState, Tool, clock};
+use crate::class::{MenuKind, NetSwitch, SwitchState, Tool};
 use crate::icons;
 use crate::model::{AppState, FilterKind, MonitorLayout, PcStatus, PowerConfirmAction};
 use crate::monitor::{Area, larger_step, smaller_step};
@@ -124,54 +124,6 @@ fn drop_down(btn: El, key: &'static str, kind: MenuKind) -> El {
     })
 }
 
-/// "Kime?": always says who the next command goes to.
-fn target_box(s: &AppState, theme: &AppTheme) -> El {
-    let (k, c) = (&theme.kit, &theme.kit.c);
-    let chosen = s.selected_ids.len();
-    let (on, all) = (s.targets_on(), s.target_ids().len());
-    let detail = match chosen {
-        0 if all == 0 => "kayıtlı bilgisayar yok".to_owned(),
-        0 => format!("{on} bilgisayar açık"),
-        1 if on == 0 => "kapalı".to_owned(),
-        1 => "seçili bilgisayar".to_owned(),
-        _ => {
-            let names: Vec<String> = s.selected_ids.iter().take(3).map(|id| s.name_of(id)).collect();
-            let more = if chosen > 3 { format!(" +{}", chosen - 3) } else { String::new() };
-            format!("{}{more}", names.join(", "))
-        }
-    };
-    let (bg, border, ink) = if chosen > 0 {
-        (theme.colors.accent_soft, theme.colors.accent, theme.colors.accent)
-    } else {
-        (theme.colors.canvas, theme.colors.card_border, c.text_base)
-    };
-    let mut b = row()
-        .key("target-box")
-        .role("status")
-        .label(format!("Komutların hedefi: {}, {detail}", s.target_label()))
-        .w(188.0)
-        .h(46.0)
-        .pl(12.0)
-        .pr(6.0)
-        .gap(6.0)
-        .center_y()
-        .radius(k.radius.md)
-        .fill(bg)
-        .border(1.0, border)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(text(s.target_label()).font(k.ty.small_medium).color(ink).w_full().truncate())
-                .child(text(detail).font(k.ty.small).color(c.text_muted).w_full().truncate()),
-        );
-    if chosen > 0 {
-        b = b.child(icon_btn("act-select-none", &icons::CLEAR, "Seçimi kaldır (Esc)", false, theme, AppState::clear_selection));
-    }
-    b
-}
-
 pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
     let k = &theme.kit;
     let gap = || theme.v_divider(28.0, 5.0);
@@ -213,10 +165,10 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
             .help("Ekranınızı öğrencilere gösterir");
         drop_down(b, "act-broadcast", MenuKind::Broadcast)
     };
-    let tool = |key: &'static str, label: &'static str, ic: &'static rune::Icon, help: &'static str, t: Tool| {
-        let tone = if s.tool.as_ref() == Some(&t) { Tone::Active } else { Tone::Normal };
-        bar_btn(key, label, ic, tone, false, theme).help(help).on_press(move |st: &mut AppState| st.open_tool(t.clone()))
-    };
+    let message_tone = if s.tool == Some(Tool::Message) { Tone::Active } else { Tone::Normal };
+    let message = bar_btn("act-msg-modal", "Mesaj", &icons::MESSAGE, message_tone, false, theme)
+        .help("Öğrenci ekranında kısa bir yazı (Ctrl+M)")
+        .on_press(|st: &mut AppState| st.open_tool(Tool::Message));
     let switch = |key: &'static str, name: &'static str, ic: &'static rune::Icon, help: &'static str, sw: NetSwitch| {
         let (state, tone) = match s.switch_state(sw) {
             SwitchState::Open if sw == NetSwitch::Sites => ("serbest", Tone::Normal),
@@ -240,11 +192,9 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
         .gap(2.0)
         .center_y()
         .fill(theme.colors.window_bg)
-        .child(target_box(s, theme))
-        .child(el().w(6.0))
         .child(row().center_y().child(lock).child(lock_more))
         .child(broadcast)
-        .child(tool("act-msg-modal", "Mesaj", &icons::MESSAGE, "Öğrenci ekranında kısa bir yazı (Ctrl+M)", Tool::Message))
+        .child(message)
         .child(drop_down(
             bar_btn("act-open", "Aç", &icons::OPEN, Tone::Normal, true, theme).help("Web sayfası ya da program açar"),
             "act-open",
@@ -255,8 +205,6 @@ pub(crate) fn command_bar(s: &AppState, theme: &AppTheme) -> El {
                 .help("Dosya gönderir, ödev toplar")
                 .on_press(AppState::toggle_files_modal),
         )
-        .child(gap())
-        .child(tool("act-timer", "Süre", &icons::CLOCK, "Öğrenci ekranında geri sayım", Tool::Timer))
         .child(drop_down(
             bar_btn("act-sound", "Ses", &icons::SOUND, Tone::Normal, true, theme).help("Öğrenci bilgisayarlarının sesi"),
             "act-sound",
@@ -464,8 +412,8 @@ fn some_names(s: &AppState, ids: &[String]) -> String {
     if ids.len() > 3 { format!("{} +{}", names.join(", "), ids.len() - 3) } else { names.join(", ") }
 }
 
-/// Everything that goes on until the teacher ends it, or that waits for a decision. It has its own
-/// row: nothing lies over the student screens.
+/// What goes on until the teacher ends it, or waits for a decision. It has its own row: nothing
+/// lies over the student screens. Internet, USB and sites are not here: their buttons say it.
 pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
     let mut items: Vec<El> = Vec::new();
     if let Some(what) = &s.mcp_pending_approval {
@@ -495,34 +443,6 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
             theme,
         );
         items.push(item.role("alert"));
-    }
-    if let Some(t) = &s.timer {
-        let left = t.left_secs();
-        let about = if t.text.is_empty() { String::new() } else { format!(" · {}", t.text) };
-        let who = t.hosts.as_ref().map_or_else(String::new, |ids| format!(" · {}", some_names(s, ids)));
-        items.push(if left > 0 {
-            pill(
-                "timer-banner".into(),
-                if left <= 60 { Mood::Warning } else { Mood::Info },
-                &icons::CLOCK,
-                format!("Süre {}{about}{who}", clock(left)),
-                vec![
-                    text_btn("timer-add", "+1 dk", Tone::Normal, theme, |st| st.add_to_timer(1)),
-                    text_btn("timer-add-5", "+5 dk", Tone::Normal, theme, |st| st.add_to_timer(5)),
-                    text_btn("timer-stop", "Bitir", Tone::Normal, theme, AppState::stop_timer),
-                ],
-                theme,
-            )
-        } else {
-            pill(
-                "timer-banner".into(),
-                Mood::Danger,
-                &icons::CLOCK,
-                format!("Süre doldu{about}{who}"),
-                vec![text_btn("timer-stop", "Ekranlardan kaldır", Tone::Normal, theme, AppState::stop_timer)],
-                theme,
-            )
-        });
     }
     if s.broadcast_active {
         let to = match s.broadcast_targets.as_slice() {
@@ -556,38 +476,27 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
         items.push(pill("broadcast-banner".into(), mood, &icons::CAST, msg, actions, theme));
     }
     for r in &s.remote_sessions {
-        if s.broadcast_active && s.broadcast_source_host.as_deref() == Some(r.host_id.as_str()) {
+        if !r.stalled
+            || (s.broadcast_active && s.broadcast_source_host.as_deref() == Some(r.host_id.as_str()))
+        {
             continue;
         }
         let name = s.name_of(&r.host_id);
-        let (mood, msg) = if r.stalled {
-            (Mood::Warning, format!("{name}: görüntü 10 saniyedir gelmiyor"))
-        } else if r.control {
-            (Mood::Info, format!("{name} kontrol ediliyor"))
-        } else {
-            (Mood::Info, format!("{name} izleniyor"))
-        };
+        let msg = format!("{name}: görüntü 10 saniyedir gelmiyor");
         let id = r.host_id.clone();
         let stop = text_btn(format!("remote-stop-{id}"), "Bitir", Tone::Normal, theme, move |st| st.stop_remote_for(&id));
-        items.push(pill(format!("remote-banner-{}", r.host_id), mood, &icons::EYE, msg, vec![stop], theme));
+        items.push(pill(format!("remote-banner-{}", r.host_id), Mood::Warning, &icons::EYE, msg, vec![stop], theme));
     }
-    let of = |f: &dyn Fn(&crate::model::PcEntry) -> bool| -> Vec<String> {
-        s.pcs.iter().filter(|p| f(p)).map(|p| p.id.clone()).collect()
-    };
-    let everybody_or = |ids: &[String]| {
-        if ids.len() == of(&|p| p.is_on()).len() { "tüm sınıfta".to_owned() } else { format!("{} bilgisayarda", ids.len()) }
-    };
-    let locked = of(&|p| p.status == PcStatus::Locked);
+    let locked: Vec<String> = s.pcs.iter().filter(|p| p.status == PcStatus::Locked).map(|p| p.id.clone()).collect();
     if !locked.is_empty() {
-        let msg = format!("Ekran {} kilitli", everybody_or(&locked));
+        let everybody = locked.len() == s.pcs.iter().filter(|p| p.is_on()).count();
+        let msg = if everybody {
+            "Ekran tüm sınıfta kilitli".to_owned()
+        } else {
+            format!("Ekran {} bilgisayarda kilitli", locked.len())
+        };
         let open = text_btn("now-unlock", "Kilidi aç", Tone::Normal, theme, move |st| st.set_lock(&locked, false, None));
         items.push(pill("lock-banner".into(), Mood::Info, &icons::LOCK, msg, vec![open], theme));
-    }
-    let offline_net = of(&|p| p.is_on() && p.wan_blocked);
-    if !offline_net.is_empty() {
-        let msg = format!("İnternet {} kapalı", everybody_or(&offline_net));
-        let open = text_btn("now-internet", "Aç", Tone::Normal, theme, |st| st.set_switch(NetSwitch::Internet, false, None));
-        items.push(pill("internet-banner".into(), Mood::Info, &icons::GLOBE, msg, vec![open], theme));
     }
     if let Some(job) = &s.update_job {
         let finished = job.is_finished();
@@ -625,18 +534,12 @@ pub(crate) fn now_strip_height(s: &AppState, width: f32) -> f32 {
     if !s.alarm_ids().is_empty() {
         pills.push(words(48, 120.0));
     }
-    if s.timer.is_some() {
-        pills.push(words(24, 170.0));
-    }
     if s.broadcast_active {
         pills.push(words(40, 130.0));
     }
-    pills.extend(s.remote_sessions.iter().map(|_| words(24, 60.0)));
+    pills.extend(s.remote_sessions.iter().filter(|r| r.stalled).map(|_| words(36, 90.0)));
     if s.pcs.iter().any(|p| p.status == PcStatus::Locked) {
         pills.push(words(24, 80.0));
-    }
-    if s.pcs.iter().any(|p| p.is_on() && p.wan_blocked) {
-        pills.push(words(26, 50.0));
     }
     if s.update_job.is_some() {
         pills.push(words(44, 140.0));

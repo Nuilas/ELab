@@ -58,17 +58,18 @@ Bunları geri alan/zayıflatan değişiklik yapılmaz:
 - Testler CI'da koşar; sonucu `gh run view --log-failed` ile oku, yerelde `cargo test` çalıştırma.
 - Güncelleme yolunda (imza doğrulama, geri düşürme reddi, updater pipe'ının sabit komut kümesi,
   öğrenci PC'de sabit commit yolları) zayıflatma yapılmaz; yeni güncelleme davranışı önce okulda
-  Test kanalıyla (`vX.Y.Z-beta.N`) denenir.
+  Test kanalıyla (`vX.Y.Z-beta.N`) denenir. Geri düşürmenin tek istisnası: çalışan sürüm beta, hedef imzalı
+  kararlı sürüm ve en az `SWITCH_FLOOR` (`crates/update/src/lib.rs`; 2026-12-23 kullanıcı kararı).
 
 ## 6. Proje haritası
 | Yol | İçerik |
 |---|---|
 | `crates/proto` | Çerçeve formatı, mesajlar, doğrulama, `remote` (uzaktan izleme/kontrol protokolü) |
 | `crates/pki` | CA/CSR, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları |
-| `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `browse` (tek PC diskinde gezinme; REST/MCP yolu yok), `lesson` (geri sayım, öğretmen tercihleri; REST/MCP yolu yok), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
+| `crates/server-core` | `hub` (durum), `transport` (TLS/kayıt/oturum), `rest` (127.0.0.1:7080 API), `store`, `approval`, `audit`, `files` (toplama/dağıtma), `browse` (tek PC diskinde gezinme; REST/MCP yolu yok), `lesson` (öğretmen tercihleri ve kayıtlı listeler; REST/MCP yolu yok), `broadcast` (7445/udp ekran yayını), `remote` (1:1 uzaktan izleme/kontrol), `update_job`, `wol` |
 | `crates/server-ui` | Rune masaüstü arayüzü (`ELab.exe`), `bridge`, `model`, `class` (hedef ve ders komutları), `shell` (komut çubuğu, menüler), `monitor` (kart/oda/liste), `details` (sağ panel), `tools` (küçük pencereler), `palette` (Ctrl+K), `views` (Ayarlar), `capture` (ana ekran yakalama), `source_capture` (seçilen ekran/pencere yayını, WGC), `remote_viewer` (ayrı izleme/kontrol penceresi), `file_manager` (Dosyalar penceresi), `release_notes` (güncelleme sonrası Yenilikler penceresi), `icons` |
 | `crates/elabctl` | CLI ve `elabctl mcp` |
-| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, öğrenci pencereleri `paint`/`student_ui` ve ders araçları `lesson`; `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `restrict`, `update_flow` |
+| `crates/client` | `elab-client.exe`: `net` (oturum), `os_exec` (OS işlemleri), `win` (güvenli sarmalayıcılar; `win/win_impl/` servis/pipe/yardımcı/WFP unsafe Win32, öğrenci pencereleri `paint`/`student_ui` ve ders araçları `lesson`; `win/safe_fs` tanıtıcı üzerinden dosya erişimi), `remote` (uzaktan kontrol karo fark/zstd + oturum kapısı), `freeze`, `state`, `files`, `receive` (gelen dosyaları parça parça diske yazma), `restrict`, `update_flow` |
 | `crates/update` | `.epkg` biçimi, Ed25519 doğrulama, faz durumu, `changelog` (`CHANGELOG.md` okuma); `src/bin/epkg.rs` imzalama ve sürüm notu aracı |
 | `crates/updater` | `elab-updater.exe`: öğretmen PC güncelleyici servisi `ELabGuncelleyici` (GitHub yoklama, kurulum) |
 | `crates/stream` | Ekran akışı paketleri (AES-256-GCM, tekrar penceresi) |

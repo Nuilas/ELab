@@ -22,9 +22,9 @@ use elab_pki::tls::{
 use elab_pki::{SpakeSide, generate_client_csr, pem_cert_sha256_hex};
 use elab_proto::messages::{
     ClientAction, CommandMsg, CommandResultMsg, DiscoverQuery, DiscoverReply, FgAppMsg,
-    FX_PUT_SKIPPED, FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
-    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, FxPutHeader, HelloMsg,
-    MAX_LISTING_ENTRIES, MAX_TIMER_SECS, NO_USER_ON_SCREEN, PingMsg,
+    FreezeStateEvent, FxEntry, FxFileMeta, FxGetHeader, FxListHeader,
+    FxListingHeader, FxManifestHeader, FxOp, FxOpHeader, HelloMsg,
+    MAX_LISTING_ENTRIES, NO_USER_ON_SCREEN, PingMsg,
     RestrictEventMsg, ShowStartMsg, decode_list_header, encode_list_header,
 };
 use elab_proto::validate::{ensure_not_system_folder, validate_lesson_url, validate_program};
@@ -46,7 +46,6 @@ use crate::win::ScreenDelivery;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
-use crate::files::WriteOutcome;
 use crate::os_exec;
 use crate::reconnect_backoff_secs;
 use crate::state::{ClientConfig, ClientStore, LessonTool, PipeCommand};
@@ -427,16 +426,6 @@ pub fn execute_command(
         ClientAction::Mute { on } => {
             ui_pipe.run_tool(LessonTool::Mute { on }, TOOL_WAIT, crate::win::has_logged_on_user)
         }
-        ClientAction::Timer { seconds, text } => {
-            let seconds = seconds.min(MAX_TIMER_SECS);
-            ui_pipe.send(&PipeCommand::Timer { seconds, text: text.chars().take(80).collect() });
-            match ui_pipe.confirm_shown(SCREEN_CONFIRM_WAIT, crate::win::has_logged_on_user) {
-                _ if seconds == 0 => Ok("sayaç kaldırıldı".into()),
-                ScreenDelivery::Delivered => Ok("sayaç gösterildi".into()),
-                ScreenDelivery::NoUser => Ok(format!("{NO_USER_ON_SCREEN}; sayaç oturum açılınca gösterilecek")),
-                ScreenDelivery::NoHelper => Err("sayaç ekrana ulaşmadı: ekran yardımcısı bağlı değil".into()),
-            }
-        }
         ClientAction::Screenshot => {
             ui_pipe.request_screenshot();
             Ok("ekran görüntüsü istendi".into())
@@ -619,6 +608,9 @@ pub fn execute_command(
                 Err(failures.join("; "))
             }
         }
+        ClientAction::Exec { program, args, timeout_s } => {
+            exec_direct_command(&program, &args, timeout_s)
+        }
     };
 
     match outcome {
@@ -628,6 +620,84 @@ pub fn execute_command(
 }
 
 const UPDATE_RX_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn exec_direct_command(program: &str, args: &[String], timeout_s: u16) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    elab_proto::validate::validate_exec(program, args, timeout_s).map_err(str::to_owned)?;
+    let mut cmd = Command::new(program.trim());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("komut başlatılamadı ({program}): {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(32 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(timeout_s));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).trim().to_owned();
+    let err_text = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+    if !err_text.is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n[stderr]\n");
+        }
+        combined.push_str(&err_text);
+    }
+    // Cap returned text to fit comfortably inside the control frame header.
+    let max_chars = 3500usize;
+    if combined.chars().count() > max_chars {
+        combined = combined.chars().take(max_chars).collect::<String>() + "…";
+    }
+    if timed_out {
+        return Err(format!("zaman aşımı ({timeout_s} sn)\n{combined}"));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let msg = if combined.is_empty() {
+        format!("[çıkış={code}]")
+    } else {
+        format!("[çıkış={code}]\n{combined}")
+    };
+    if code == 0 { Ok(msg) } else { Err(msg) }
+}
 
 #[derive(Deserialize)]
 struct UpdateDataHeader {
@@ -664,7 +734,7 @@ fn begin_update_rx(
     requires_unfreeze: bool,
 ) -> Result<ActiveUpdateRx, String> {
     // Fail closed before writing a single byte if this build has no embedded key,
-    // if the declared size is out of bounds, or if the target version is not newer.
+    // if the declared size is out of bounds, or if the target version may not replace this one.
     let _ = embedded_release_pubkey().map_err(|e| format!("güncelleme kapalı: {e}"))?;
     if total_bytes == 0 || total_bytes > MAX_PACKAGE_BYTES as u64 {
         return Err(format!("geçersiz güncelleme paketi boyutu: {total_bytes}"));
@@ -1177,6 +1247,20 @@ async fn sleep_unless_stopping(total: Duration) {
     }
 }
 
+async fn write_session_frame<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    frame: &Frame,
+) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            write_frame(wr, frame, MAX_SESSION_FRAME_BYTES),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run_session<IO>(
     tls: IO,
     local_ip: Option<std::net::IpAddr>,
@@ -1219,8 +1303,9 @@ async fn run_session<IO>(
         signed_stream: true,
         file_browser: true,
         lesson_tools: true,
+        large_files: true,
     };
-    if write_frame(&mut wr, &frame_of(FrameKind::Hello, &hello), MAX_SESSION_FRAME_BYTES).await.is_err() {
+    if !write_session_frame(&mut wr, &frame_of(FrameKind::Hello, &hello)).await {
         return;
     }
 
@@ -1316,11 +1401,9 @@ async fn run_session<IO>(
     let fx_out_tx = out_tx.clone();
     drop(out_tx);
 
-    const MAX_PUT_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
-    const MAX_PUT_FILES: usize = 500;
-    let mut active_put: Option<(FxPutHeader, String)> = None;
-    let mut put_buffers: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    let mut put_buffered_bytes: u64 = 0;
+    let (put_tx, put_rx) = mpsc::channel::<Frame>(64);
+    let (put_answer_tx, mut put_answers) = mpsc::unbounded_channel::<CommandResultMsg>();
+    let writer = tokio::task::spawn_blocking(move || crate::receive::run(put_rx, &put_answer_tx));
     let mut active_update: Option<ActiveUpdateRx> = None;
     let mut broadcast_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut fx_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -1331,6 +1414,9 @@ async fn run_session<IO>(
     stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // "Öğretmen dosyalarına erişiyor" stays visible for a while after the last request.
     let mut browsing_until: Option<std::time::Instant> = None;
+    let mut last_wall = chrono::Utc::now().timestamp();
+    let mut last_rx_at = tokio::time::Instant::now();
+    let mut server_pong_seen = false;
 
     loop {
         if crate::win::is_service_stopping() {
@@ -1341,20 +1427,38 @@ async fn run_session<IO>(
                 if crate::win::is_service_stopping() {
                     break;
                 }
+                // Detect S3 / Modern Standby / hibernation resume: wall clock jumps forward
+                // while the old TLS socket may stay half-open indefinitely.
+                let now_wall = chrono::Utc::now().timestamp();
+                if now_wall.saturating_sub(last_wall) > 20 {
+                    break;
+                }
+                last_wall = now_wall;
+                if server_pong_seen
+                    && tokio::time::Instant::now().saturating_duration_since(last_rx_at)
+                        > Duration::from_secs(60)
+                {
+                    break;
+                }
                 if browsing_until.is_some_and(|t| t <= std::time::Instant::now()) {
                     browsing_until = None;
                     ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                 }
             }
             Some(f) = out_rx.recv() => {
-                if write_frame(&mut wr, &f, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                if !write_session_frame(&mut wr, &f).await {
+                    break;
+                }
+            }
+            Some(res) = put_answers.recv() => {
+                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &res)).await {
                     break;
                 }
             }
             _ = remote_tick.tick(), if remote_state.is_active() => {
                 let mut write_failed = false;
                 for out in remote_state.drain_outbound(ui_pipe) {
-                    if write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err() {
+                    if !write_session_frame(&mut wr, &out).await {
                         write_failed = true;
                         break;
                     }
@@ -1368,7 +1472,11 @@ async fn run_session<IO>(
                     Some(Ok(f)) => f,
                     _ => break,
                 };
+                last_rx_at = tokio::time::Instant::now();
                 match f.kind {
+                    FrameKind::Ping => {
+                        server_pong_seen = true;
+                    }
                     FrameKind::Cmd => {
                         if let Ok(cmd) = decode_list_header::<CommandMsg>(&f.header_json, &f.payload) {
                             if let ClientAction::Update {
@@ -1399,7 +1507,7 @@ async fn run_session<IO>(
                                     }
                                     Err(message) => {
                                         let err = CommandResultMsg { request_id: req_id, ok: false, message };
-                                        if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                        if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &err)).await {
                                             break;
                                         }
                                     }
@@ -1410,7 +1518,7 @@ async fn run_session<IO>(
                                     ok: false,
                                     message: "istemci meşgul (komut kuyruğu dolu)".into(),
                                 };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &busy), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &busy)).await {
                                     break;
                                 }
                             }
@@ -1441,7 +1549,7 @@ async fn run_session<IO>(
                                         Ok(message) => CommandResultMsg { request_id: req_id, ok: true, message },
                                         Err(message) => CommandResultMsg { request_id: req_id, ok: false, message },
                                     };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                    if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &res)).await {
                                         break;
                                     }
                                 }
@@ -1452,7 +1560,7 @@ async fn run_session<IO>(
                                     bad.cleanup();
                                 }
                                 let err = CommandResultMsg { request_id: req_id, ok: false, message };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &err), MAX_SESSION_FRAME_BYTES).await.is_err() {
+                                if !write_session_frame(&mut wr, &frame_of(FrameKind::Result, &err)).await {
                                     break;
                                 }
                             }
@@ -1498,102 +1606,10 @@ async fn run_session<IO>(
                         ui_pipe.send(&PipeCommand::ShowStop);
                         ui_pipe.send(&PipeCommand::SetKvkkOverlay { text: None });
                     }
-                    FrameKind::FxPut => {
-                        if let Ok(hdr) = decode_list_header::<FxPutHeader>(&f.header_json, &f.payload) {
-                            let profile_root = resolve_active_profile_root();
-                            let resolved = crate::files::resolve_local_profile_path(&profile_root, &hdr.target_dir)
-                                .and_then(|p| ensure_not_system_folder(&p).map(|()| p));
-                            match resolved {
-                                Ok(target_dir) if hdr.files.len() <= MAX_PUT_FILES => {
-                                    put_buffers.clear();
-                                    put_buffered_bytes = 0;
-                                    active_put = Some((hdr, target_dir));
-                                }
-                                Ok(_) => {
-                                    let res = CommandResultMsg {
-                                        request_id: hdr.job_id,
-                                        ok: false,
-                                        message: "fx_put: dosya sayısı sınırı aşıldı".into(),
-                                    };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    let res = CommandResultMsg {
-                                        request_id: hdr.job_id,
-                                        ok: false,
-                                        message: format!("fx_put: hedef dizin reddedildi: {e}"),
-                                    };
-                                    if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    FrameKind::FxData => {
-                        if let Some((put, target_dir)) = &active_put
-                            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&f.header_json)
-                            && meta.get("job_id").and_then(|v| v.as_str()) == Some(put.job_id.as_str())
-                            && let Some(rel) = meta.get("rel_path").and_then(|v| v.as_str())
-                            && let Some(expected) = put.files.iter().find(|m| m.rel_path == rel)
-                        {
-                            let chunk_len = f.payload.len() as u64;
-                            if expected.size > MAX_PUT_TOTAL_BYTES
-                                || put_buffered_bytes.saturating_add(chunk_len) > MAX_PUT_TOTAL_BYTES
-                                || (!put_buffers.contains_key(rel) && put_buffers.len() >= MAX_PUT_FILES)
-                            {
-                                if let Some(old) = put_buffers.remove(rel) {
-                                    put_buffered_bytes = put_buffered_bytes.saturating_sub(old.len() as u64);
-                                }
-                                let res = CommandResultMsg {
-                                    request_id: put.job_id.clone(),
-                                    ok: false,
-                                    message: format!("fx_put:{rel}: boyut sınırı aşıldı"),
-                                };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            let buf = put_buffers.entry(rel.to_owned()).or_default();
-                            buf.extend_from_slice(&f.payload);
-                            put_buffered_bytes = put_buffered_bytes.saturating_add(chunk_len);
-                            if buf.len() as u64 >= expected.size {
-                                let Some(done) = put_buffers.remove(rel) else {
-                                    continue;
-                                };
-                                put_buffered_bytes = put_buffered_bytes.saturating_sub(done.len() as u64);
-                                let exp_size = expected.size;
-                                let exp_sha = expected.sha256.clone();
-                                let tdir = target_dir.clone();
-                                let rel_owned = rel.to_owned();
-                                let job_id_owned = put.job_id.clone();
-                                let policy = put.overwrite;
-                                let written = tokio::task::spawn_blocking(move || {
-                                    let actual = hex::encode(Sha256::digest(&done));
-                                    if done.len() as u64 != exp_size || !actual.eq_ignore_ascii_case(&exp_sha) {
-                                        return Err("içerik doğrulanamadı".to_string());
-                                    }
-                                    os_exec::write_received_file(&tdir, &rel_owned, &done, policy)
-                                })
-                                .await
-                                .unwrap_or_else(|e| Err(e.to_string()));
-                                let res = CommandResultMsg {
-                                    request_id: job_id_owned,
-                                    ok: written.is_ok(),
-                                    message: match written {
-                                        Ok(WriteOutcome::Written) => format!("fx_put:{rel}"),
-                                        Ok(WriteOutcome::Skipped) => format!("fx_put:{rel}{FX_PUT_SKIPPED}"),
-                                        Ok(WriteOutcome::Renamed(n)) => format!("fx_put:{rel}: yeni ad {n}"),
-                                        Err(e) => format!("fx_put:{rel}: {e}"),
-                                    },
-                                };
-                                if write_frame(&mut wr, &frame_of(FrameKind::Result, &res), MAX_SESSION_FRAME_BYTES).await.is_err() {
-                                    break;
-                                }
-                            }
+                    FrameKind::FxPut | FrameKind::FxData => {
+                        // Waits while the disk is behind; the teacher PC then sends more slowly.
+                        if put_tx.send(f).await.is_err() {
+                            break;
                         }
                     }
                     FrameKind::FxGet => {
@@ -1654,7 +1670,7 @@ async fn run_session<IO>(
                     FrameKind::RemoteCtl => {
                         if let Ok(msg) = serde_json::from_str::<elab_proto::remote::RemoteCtlMsg>(&f.header_json)
                             && let Some(out) = remote_state.handle_ctl(msg, ui_pipe)
-                            && write_frame(&mut wr, &out, MAX_SESSION_FRAME_BYTES).await.is_err()
+                            && !write_session_frame(&mut wr, &out).await
                         {
                             break;
                         }
@@ -1676,6 +1692,9 @@ async fn run_session<IO>(
     }
 
     reader.abort();
+    // Deletes what is there of an unfinished file.
+    drop(put_tx);
+    let _ = writer.await;
     worker.abort();
     telemetry.abort();
     pictures.abort();
@@ -1741,7 +1760,7 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 }
 /// Resolves the interactive student user's real profile directory (works under Session 0
 /// `LocalSystem`, where `USERPROFILE` points to `C:\Windows\system32\config\systemprofile`).
-fn resolve_active_profile_root() -> String {
+pub(crate) fn resolve_active_profile_root() -> String {
     if let Ok(dir) = crate::win::active_user_profile_dir() {
         return dir.to_string_lossy().into_owned();
     }
@@ -2014,6 +2033,8 @@ async fn run_multicast_receiver(
         return;
     };
     let mut h264_reasm = elab_stream::H264Reassembler::new();
+    let mut last_h264_frame_id: Option<u16> = None;
+    let mut h264_awaiting_keyframe = true;
     let mut buf = vec![0u8; 65_535];
     loop {
         match sock.recv_from(&mut buf).await {
@@ -2031,6 +2052,15 @@ async fn run_multicast_receiver(
                             if let Some((kf, full_au)) =
                                 h264_reasm.push(frame_id, chunk_idx, chunk_total, is_keyframe, data)
                             {
+                                let jumped = last_h264_frame_id
+                                    .is_some_and(|prev| frame_id != prev.wrapping_add(1));
+                                if kf {
+                                    h264_awaiting_keyframe = false;
+                                } else if jumped || h264_awaiting_keyframe {
+                                    h264_awaiting_keyframe = true;
+                                    continue;
+                                }
+                                last_h264_frame_id = Some(frame_id);
                                 ui_pipe.send(&PipeCommand::ShowH264 {
                                     is_keyframe: kf,
                                     data: full_au,

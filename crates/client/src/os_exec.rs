@@ -1513,15 +1513,15 @@ fn create_dir_all_checked(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates and writes a received file atomically. `create_dir_all_checked` refuses links on the
-/// way; `win::safe_fs` then proves on the opened temp file, before one byte is written, that it
-/// really lies under `target_dir` even if a folder was swapped in the meantime.
-pub fn write_received_file(
+/// Opens `target_dir\\rel_path` for writing. `create_dir_all_checked` refuses links on the way;
+/// `win::safe_fs` then proves on the opened temp file, before one byte is written, that it really
+/// lies under `target_dir` even if a folder was swapped in the meantime.
+#[cfg(windows)]
+pub fn open_received_file(
     target_dir: &str,
     rel_path: &str,
-    bytes: &[u8],
     policy: elab_proto::messages::OverwritePolicy,
-) -> Result<crate::files::WriteOutcome, String> {
+) -> Result<Option<crate::win::safe_fs::Incoming>, String> {
     ensure_not_system_folder(target_dir).map_err(|e| e.to_string())?;
     elab_proto::validate::validate_relative_path(rel_path).map_err(|e| e.to_string())?;
     // `components()` normalizes repeated and trailing separators for the comparison below.
@@ -1530,15 +1530,36 @@ pub fn write_received_file(
     let parent = dest.parent().ok_or_else(|| "hedef klasör yok".to_string())?;
     let file_name = dest.file_name().and_then(|n| n.to_str()).ok_or_else(|| "hedef dosya adı yok".to_string())?;
     create_dir_all_checked(parent)?;
-    #[cfg(windows)]
-    {
-        crate::win::safe_fs::write_under_root(parent, file_name, &root, bytes, policy)
+    crate::win::safe_fs::remove_leftovers(parent);
+    crate::win::safe_fs::Incoming::create(parent, file_name, &root, policy)
+}
+
+/// Why `bytes` more do not fit on the drive of `target_dir`. On a frozen drive everything written
+/// goes to the UWF overlay in memory; a full overlay brings Windows down, so part of it stays free.
+#[cfg(windows)]
+pub fn no_room_for(target_dir: &str, bytes: u64) -> Option<String> {
+    /// Smaller deliveries are written as ever; asking UWF costs a process start.
+    const ASK_UWF_FROM: u64 = 64 * MB;
+    const MB: u64 = 1024 * 1024;
+    let free = crate::win::safe_fs::free_bytes(Path::new(target_dir));
+    if let Some(free) = free.filter(|&f| f < bytes) {
+        return Some(format!("diskte yer yok ({} MB gerekli, {} MB boş)", bytes.div_ceil(MB), free / MB));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (file_name, bytes, policy);
-        Err("yalnız Windows'ta desteklenir".into())
+    if bytes < ASK_UWF_FROM {
+        return None;
     }
+    let (frozen, _, used, max, volumes) = live_uwf_state()?;
+    let left = overlay_room_mb(target_dir, frozen, used, max, &volumes)?;
+    (bytes.div_ceil(MB) > left)
+        .then(|| format!("dondurulmuş diskte yer yok ({} MB gerekli, {left} MB boş)", bytes.div_ceil(MB)))
+}
+
+/// MB that may still be written to the drive of `path`; `None` when it is not frozen.
+fn overlay_room_mb(path: &str, frozen: bool, used: u32, max: u32, volumes: &[String]) -> Option<u64> {
+    const KEEP_FREE_MB: u32 = 1024;
+    // No volume listed although the filter runs: the list could not be read.
+    let hit = volumes.is_empty() || volumes.iter().any(|v| path.get(..2).is_some_and(|d| d.eq_ignore_ascii_case(v)));
+    (frozen && hit).then(|| u64::from(max.saturating_sub(used).saturating_sub(KEEP_FREE_MB)))
 }
 
 #[cfg(test)]
@@ -1550,6 +1571,19 @@ mod tests {
         assert!((0..20).all(uwf_read_due), "a slow boot must not delay the state");
         let later: Vec<u32> = (20..=80).filter(|&n| uwf_read_due(n)).collect();
         assert_eq!(later, [20, 40, 60, 80]);
+    }
+
+    #[test]
+    fn a_frozen_drive_takes_only_what_the_overlay_can_hold() {
+        let frozen = |path, used, volumes: &[&str]| {
+            let volumes: Vec<String> = volumes.iter().map(|v| (*v).into()).collect();
+            overlay_room_mb(path, true, used, 8192, &volumes)
+        };
+        assert_eq!(frozen(r"c:\Users\a", 1000, &["C:"]), Some(6168));
+        assert_eq!(frozen(r"C:\Users\a", 8000, &["C:"]), Some(0));
+        assert_eq!(frozen(r"D:\Ders", 1000, &["C:"]), None);
+        assert_eq!(frozen(r"D:\Ders", 1000, &[]), Some(6168), "unknown counts as frozen");
+        assert_eq!(overlay_room_mb(r"C:\Users\a", false, 0, 8192, &["C:".into()]), None);
     }
 
     #[test]

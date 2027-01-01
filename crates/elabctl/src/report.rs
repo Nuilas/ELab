@@ -238,7 +238,7 @@ pub fn update_status(v: &Value) -> String {
                 "geri_alindi" => "eski sürüme döndü",
                 "ulasilamadi" => "ulaşılamadı",
                 "hata" => "güncellenemedi",
-                _ if h["older_than_server"] == true => "eski sürüm",
+                _ if h["needs_update"] == true => "güncellenecek",
                 _ => "",
             };
             vec![id, if version.is_empty() { "sürüm bilinmiyor".into() } else { version }, job.into()]
@@ -306,9 +306,9 @@ mod tests {
         assert_eq!(enroll(&Value::Null), "Kayıt modu kapalı.");
         let v = json!({
             "server_version": "0.1.1", "updater": null, "updater_error": "servis yok", "job": null,
-            "hosts": [{ "id": "PC-01", "app_version": "0.1.0", "older_than_server": true }]
+            "hosts": [{ "id": "PC-01", "app_version": "0.1.0", "needs_update": true }]
         });
         let out = update_status(&v);
-        assert!(out.contains("Güncelleyiciye ulaşılamadı: servis yok") && out.contains("PC-01  0.1.0  eski sürüm"), "{out}");
+        assert!(out.contains("Güncelleyiciye ulaşılamadı: servis yok") && out.contains("PC-01  0.1.0  güncellenecek"), "{out}");
     }
 }

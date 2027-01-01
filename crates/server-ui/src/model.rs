@@ -24,6 +24,7 @@ pub enum SettingsTab {
     Freeze,
     Restrictions,
     Security,
+    Mcp,
     Maintenance,
     Audit,
 }
@@ -36,6 +37,7 @@ impl SettingsTab {
             Self::Freeze => "Dondurma",
             Self::Restrictions => "Kısıtlamalar",
             Self::Security => "Güvenlik",
+            Self::Mcp => "MCP",
             Self::Maintenance => "Güncelleme ve yedek",
             Self::Audit => "İşlem kayıtları",
         }
@@ -170,6 +172,8 @@ impl UpdateJobSummary {
 #[derive(Clone, Debug)]
 pub struct PcEntry {
     pub id: String,
+    /// Current Windows computer name reported by the client's `Hello`.
+    pub hostname: String,
     /// The teacher's own name for this PC (`""` = none).
     pub alias: String,
     pub account: String,
@@ -296,7 +300,6 @@ pub struct AppState {
     pub prefs: elab_server_core::lesson::TeacherPrefs,
     /// Seat (column, row) of each PC in the room plan.
     pub layout: BTreeMap<String, (i32, i32)>,
-    pub timer: Option<elab_server_core::lesson::LessonTimer>,
     pub tool: Option<Tool>,
     pub menu: Option<(MenuKind, [f32; 2])>,
     pub palette_open: bool,
@@ -307,8 +310,6 @@ pub struct AppState {
     pub open_edit: TextEdit,
     /// Name typed for a PC, a group or a quick item.
     pub name_edit: TextEdit,
-    pub timer_edit: TextEdit,
-    pub minutes_edit: TextEdit,
     pub lab_edit: TextEdit,
     /// Name typed on the main screen of a new lab. Not `lab_edit`: of two fields on the screen that
     /// share one text, the one in the window on top would never get the focus.
@@ -345,7 +346,17 @@ pub struct AppState {
     pub enroll_open: bool,
     pub enroll_code: String,
     pub unlock_on_disconnect: bool,
+    pub mcp_enabled: bool,
+    pub mcp_bind: String,
+    pub mcp_port: u16,
+    pub mcp_bind_edit: TextEdit,
+    pub mcp_port_edit: TextEdit,
+    pub mcp_token: String,
+    pub mcp_token_edit: TextEdit,
+    pub mcp_token_visible: bool,
+    pub mcp_status: String,
     pub mcp_screenshot_enabled: bool,
+    pub mcp_exec_enabled: bool,
     pub broadcast_fps: u32,
     pub broadcast_mode: elab_server_core::broadcast::BroadcastMode,
     pub emergency_configured: bool,
@@ -390,7 +401,6 @@ impl AppState {
             loaded: false,
             prefs: Default::default(),
             layout: BTreeMap::new(),
-            timer: None,
             tool: None,
             menu: None,
             palette_open: false,
@@ -400,8 +410,6 @@ impl AppState {
             lock_edit: TextEdit::default(),
             open_edit: TextEdit::default(),
             name_edit: TextEdit::default(),
-            timer_edit: TextEdit::default(),
-            minutes_edit: TextEdit::default(),
             lab_edit: TextEdit::default(),
             new_lab_edit: TextEdit::default(),
             message_secs: Some(30),
@@ -429,7 +437,25 @@ impl AppState {
             enroll_open: false,
             enroll_code: "------".into(),
             unlock_on_disconnect: true,
+            mcp_enabled: false,
+            mcp_bind: "127.0.0.1".into(),
+            mcp_port: 7081,
+            mcp_bind_edit: {
+                let mut e = TextEdit::default();
+                e.text = "127.0.0.1".into();
+                e
+            },
+            mcp_port_edit: {
+                let mut e = TextEdit::default();
+                e.text = "7081".into();
+                e
+            },
+            mcp_token: String::new(),
+            mcp_token_edit: TextEdit::default(),
+            mcp_token_visible: false,
+            mcp_status: "Kapalı".into(),
             mcp_screenshot_enabled: false,
+            mcp_exec_enabled: false,
             broadcast_fps: 30,
             broadcast_mode: elab_server_core::broadcast::BroadcastMode::Auto,
             emergency_configured: false,
@@ -481,6 +507,7 @@ impl AppState {
             let n = i + 1;
             pcs.push(PcEntry {
                 id: format!("PC-{n:02}"),
+                hostname: format!("PC-{n:02}"),
                 alias: String::new(),
                 account: format!("LAB5-OGRENCI{n:02}"),
                 fg_app: app_name.into(),
@@ -1241,6 +1268,74 @@ impl AppState {
         }
     }
 
+    pub fn save_mcp_settings(&mut self) {
+        let bind = self.mcp_bind_edit.text.trim().to_owned();
+        let port: u16 = match self.mcp_port_edit.text.trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.status_banner = Some("MCP portu 1–65535 arasında geçerli bir sayı olmalı.".into());
+                return;
+            }
+        };
+        if let Err(e) = elab_server_core::mcp_http::parse_mcp_addr(&bind, port) {
+            self.status_banner = Some(e);
+            return;
+        }
+        let token_raw = self.mcp_token_edit.text.trim().to_owned();
+        let new_token = if token_raw.is_empty() {
+            None
+        } else {
+            if let Err(e) = elab_server_core::mcp_http::validate_mcp_token(&token_raw) {
+                self.status_banner = Some(e.into());
+                return;
+            }
+            Some(token_raw)
+        };
+        self.mcp_bind = bind.clone();
+        self.mcp_port = port;
+        if let Some(ref t) = new_token {
+            self.mcp_token = t.clone();
+        }
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::SaveMcpSettings {
+                enabled: self.mcp_enabled,
+                bind,
+                port,
+                new_token,
+                exec_enabled: self.mcp_exec_enabled,
+                screenshot_enabled: self.mcp_screenshot_enabled,
+            });
+        } else {
+            self.mcp_status = if self.mcp_enabled {
+                format!("Önizleme: {}:{}/mcp", self.mcp_bind, self.mcp_port)
+            } else {
+                "Kapalı".into()
+            };
+        }
+        self.status_banner = Some("MCP ayarları kaydedildi.".into());
+    }
+
+    pub fn toggle_mcp_enabled(&mut self) {
+        self.mcp_enabled = !self.mcp_enabled;
+        self.save_mcp_settings();
+    }
+
+    pub fn toggle_mcp_exec_enabled(&mut self) {
+        self.mcp_exec_enabled = !self.mcp_exec_enabled;
+        self.save_mcp_settings();
+    }
+
+    pub fn regenerate_mcp_token(&mut self) {
+        if let Some(b) = &self.bridge {
+            b.send(UiCommand::RegenerateMcpToken);
+        } else {
+            let t = "preview-token-0123456789abcdef0123456789".to_owned();
+            self.mcp_token = t.clone();
+            self.mcp_token_edit.text = t;
+        }
+        self.status_banner = Some("MCP şifresi/token yenilendi.".into());
+    }
+
     pub fn cancel_update_job(&mut self) {
         if self.update_job.take().is_some() {
             for pc in &mut self.pcs {
@@ -1259,7 +1354,7 @@ impl AppState {
     pub fn start_client_update(&mut self) {
         if let Some(b) = &self.bridge {
             b.send(UiCommand::StartClientUpdate);
-            self.status_banner = Some("Eski sürümdeki öğrenci PC'leri güncelleniyor (kapalı olanlar WoL ile uyandırılır)...".into());
+            self.status_banner = Some("Öğrenci PC'leri bu sürüme geçiriliyor (kapalı olanlar WoL ile uyandırılır)...".into());
         } else {
             self.status_banner = Some("Önizleme kipinde canlı güncelleme başlatılmaz.".into());
         }
@@ -1294,13 +1389,13 @@ impl AppState {
     }
 
     pub fn restart_for_update(&mut self) {
-        if self.restart_pending || self.ready_update_version().is_none() {
+        let Some(version) = self.ready_update_version().filter(|_| !self.restart_pending).map(str::to_owned) else {
             return;
-        }
+        };
         if let Some(b) = &self.bridge {
             self.restart_pending = true;
             b.send(UiCommand::RestartForUpdate);
-            self.status_banner = Some("Güncelleme kuruluyor; ELab birkaç saniye içinde yeni sürümle açılacak...".into());
+            self.status_banner = Some(format!("ELab {version} kuruluyor; birkaç saniye içinde bu sürümle açılacak..."));
         }
     }
 

@@ -11,11 +11,11 @@ use std::time::Duration;
 use elab_proto::messages::{CanaryStatus, ClientAction, OverwritePolicy, PowerKind, RemoteInputMsg};
 use elab_proto::{Frame, FrameKind};
 use elab_server_core::hub::{DEFAULT_LAB_NAME, HostRecord, LayoutPosition, ServerHub, TargetSelector};
-use elab_server_core::lesson::{LessonTimer, TeacherPrefs};
+use elab_server_core::lesson::TeacherPrefs;
 use elab_server_core::store::{ServerStore, default_data_dir};
 use elab_server_core::transport::{
     LiveSessions, broadcast_client_config, remote_input, remote_start, remote_stop, send_actions,
-    start_live_server_tasks, stop_live_broadcast, wake_all,
+    start_live_server_tasks, stop_live_broadcast, wake_all_with_mask,
 };
 use elab_update::HostUpdateStatus;
 use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -48,8 +48,6 @@ pub enum UiCommand {
     SetSwitch { switch: NetSwitch, blocked: bool, host_ids: Option<Vec<String>> },
     /// Page, program, sound: needs a client that knows lesson tools.
     Lesson { host_ids: Option<Vec<String>>, action: ClientAction },
-    /// Starts, changes or (`None`) ends the countdown.
-    SetTimer { timer: Option<LessonTimer> },
     SavePrefs(Box<TeacherPrefs>),
     SetAlias { host_id: String, alias: String },
     SetLayout { cells: std::collections::BTreeMap<String, (i32, i32)> },
@@ -90,6 +88,15 @@ pub enum UiCommand {
         broadcast_fps: u32,
         broadcast_mode: elab_server_core::broadcast::BroadcastMode,
     },
+    SaveMcpSettings {
+        enabled: bool,
+        bind: String,
+        port: u16,
+        new_token: Option<String>,
+        exec_enabled: bool,
+        screenshot_enabled: bool,
+    },
+    RegenerateMcpToken,
     SetEmergencyPassword { password: String },
     StartClientUpdate,
     CheckUpdates,
@@ -106,6 +113,7 @@ pub enum UiCommand {
     ChangeFiles { host_id: String, op: elab_proto::messages::FxOp },
     SendFiles { to: String, paths: Vec<String>, policy: OverwritePolicy, target_host_ids: Vec<String> },
     RetrySend,
+    StopSend,
     FetchFiles { host_id: String, source_dir: String, names: Vec<String>, out_dir: String },
     OpenLocalFolder { path: String },
     CollectFiles {
@@ -433,6 +441,7 @@ fn host_to_pc_entry(
 
     PcEntry {
         id: h.id.clone(),
+        hostname: h.hostname.clone(),
         alias: h.alias.clone(),
         account: h.account_name.clone(),
         fg_app: h.fg_app.clone(),
@@ -519,6 +528,8 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             }
             crate::self_update::cleanup_old_relaunchers();
             let sessions = Arc::new(Mutex::new(initial_sessions));
+            let mcp_listener: elab_server_core::mcp_http::SharedMcpListener =
+                Arc::new(Mutex::new(None));
 
             let _tasks = match start_live_server_tasks(store.clone(), hub.clone(), sessions.clone()).await {
                 Ok(t) => Some(t),
@@ -534,6 +545,39 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     None
                 }
             };
+
+            // Sync initial MCP listener + fields into UI state.
+            {
+                let shared_mcp =
+                    elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+                let mut slot = mcp_listener.lock().await;
+                let mcp_status =
+                    elab_server_core::mcp_http::reconcile_mcp_listener(&mut slot, shared_mcp).await;
+                drop(slot);
+                let (en, bind, port, tok, shot, exec_en) = {
+                    let h = hub.lock().await;
+                    (
+                        h.mcp_enabled,
+                        h.mcp_bind.clone(),
+                        h.mcp_port,
+                        h.mcp_token.clone(),
+                        h.mcp_screenshot_enabled,
+                        h.mcp_exec_enabled,
+                    )
+                };
+                handle.update(move |ui, _| {
+                    ui.mcp_enabled = en;
+                    ui.mcp_bind = bind.clone();
+                    ui.mcp_port = port;
+                    ui.mcp_bind_edit.text = bind;
+                    ui.mcp_port_edit.text = port.to_string();
+                    ui.mcp_token = tok.clone();
+                    ui.mcp_token_edit.text = tok;
+                    ui.mcp_screenshot_enabled = shot;
+                    ui.mcp_exec_enabled = exec_en;
+                    ui.mcp_status = mcp_status;
+                });
+            }
 
             // Dedicated ~60 Hz poller for open remote viewer windows (a picture is handed over, not
             // copied); sleeps 250 ms when idle.
@@ -582,7 +626,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
             let mut updater_progress = tokio::time::interval(Duration::from_millis(100));
             updater_progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let toast_shown: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>> = Arc::default();
-            let mut timer_was_on = false;
 
             let mut tray_mode = TrayMode::Idle;
 
@@ -594,12 +637,12 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         if matches!(cmd, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
                             updater_fast_ticks = 20;
                         }
-                        apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, cmd).await;
+                        apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, &mcp_listener, cmd).await;
                         while let Ok(more) = rx.try_recv() {
                             if matches!(more, UiCommand::CheckUpdates | UiCommand::SetUpdateChannel { .. }) {
                                 updater_fast_ticks = 20;
                             }
-                            apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, more).await;
+                            apply_ui_command(&handle, &store, &hub, &sessions, &viewer_bridge, &mcp_listener, more).await;
                         }
                         sync_tray(&sessions, &mut tray_mode).await;
                         continue;
@@ -639,21 +682,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     run_restart_for_update(&handle, &store, &hub).await;
                 }
 
-                let timer = {
-                    let mut s = sessions.lock().await;
-                    // Kept a little longer so that the teacher sees "Süre doldu".
-                    if s.timer.as_ref().is_some_and(|t| t.ends_at.elapsed() > TIMER_AFTERGLOW) {
-                        s.timer = None;
-                    }
-                    s.timer.clone()
-                };
                 let toast = toast_shown.clone();
-                // Only with something to show: an update draws the window again.
-                let timer_on = timer.is_some();
-                if timer_on || timer_was_on {
-                    handle.update(move |ui, _| ui.timer = timer);
-                }
-                timer_was_on = timer_on;
                 handle.update(move |ui, _| hide_old_toast(ui, &toast));
 
                 // Zero-allocation u64 digest first: avoid cloning JPEG thumbnails or building
@@ -755,6 +784,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     }
                     for p in h.hosts.values() {
                         p.id.hash(&mut hasher);
+                        p.hostname.hash(&mut hasher);
                         p.alias.hash(&mut hasher);
                         p.online.hash(&mut hasher);
                         p.locked.hash(&mut hasher);
@@ -915,9 +945,6 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
 
     LiveBridge { tx }
 }
-
-/// How long "Süre doldu" stays in the window.
-const TIMER_AFTERGLOW: Duration = Duration::from_secs(60);
 
 /// Seat of the room plan; positions written by other tools are brought into the room.
 fn seat(at: &LayoutPosition) -> (i32, i32) {
@@ -1135,6 +1162,7 @@ async fn apply_ui_command(
     hub: &Arc<Mutex<ServerHub>>,
     sessions: &Arc<Mutex<LiveSessions>>,
     viewer_bridge: &LiveBridge,
+    mcp_listener: &elab_server_core::mcp_http::SharedMcpListener,
     cmd: UiCommand,
 ) {
     match cmd {
@@ -1186,7 +1214,7 @@ async fn apply_ui_command(
             {
                 let mut h = hub.lock().await;
                 for id in &host_ids {
-                    match h.hosts.get(id).and_then(|x| x.wol_target()) {
+                    match h.hosts.get(id).and_then(|x| Some((x.wol_target()?, x.wol_netmask()))) {
                         Some(target) => targets.push(target),
                         None => unknown.push(id.clone()),
                     }
@@ -1196,7 +1224,7 @@ async fn apply_ui_command(
                 persist_hub_and_audit(store, &h);
             }
             let known = targets.len();
-            let unsent = known - wake_all(targets).await;
+            let unsent = known - wake_all_with_mask(targets).await;
             let problem = if !unknown.is_empty() {
                 let names = unknown.join(", ");
                 format!("Uyandırılamadı, MAC adresi bilinmiyor: {names} (bir kez açılıp bağlanınca öğrenilir).")
@@ -1360,26 +1388,6 @@ async fn apply_ui_command(
                 let detail = match &action {
                     ClientAction::OpenUrl { url } => url.clone(),
                     ClientAction::OpenApp { program } => program.clone(),
-                    _ => String::new(),
-                };
-                record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;
-            }
-            let missed = send_to_pcs(sessions, host_ids.as_deref(), |_| action.clone()).await;
-            report_outdated(handle, missed);
-        }
-        UiCommand::SetTimer { timer } => {
-            let ended = std::mem::replace(&mut sessions.lock().await.timer, timer.clone());
-            let action = match &timer {
-                Some(t) => ClientAction::Timer { seconds: t.left_secs(), text: t.text.clone() },
-                None => ClientAction::Timer { seconds: 0, text: String::new() },
-            };
-            // Ending it concerns the PCs that show it.
-            let host_ids = timer.or(ended).and_then(|t| t.hosts);
-            {
-                let mut h = hub.lock().await;
-                let name = elab_server_core::transport::client_action_short_name(&action);
-                let detail = match &action {
-                    ClientAction::Timer { seconds, .. } if *seconds > 0 => format!("{} dk", seconds.div_ceil(60)),
                     _ => String::new(),
                 };
                 record_command(store, &mut h, sessions, name, host_ids.as_deref(), &detail).await;
@@ -1695,7 +1703,7 @@ async fn apply_ui_command(
                 source_host_id: None,
                 capture: None,
             };
-            Box::pin(apply_ui_command(handle, store, hub, sessions, viewer_bridge, stop)).await;
+            Box::pin(apply_ui_command(handle, store, hub, sessions, viewer_bridge, mcp_listener, stop)).await;
             handle.update(move |ui, _| {
                 ui.broadcast_active = false;
                 ui.broadcast_source_label = None;
@@ -1808,8 +1816,87 @@ async fn apply_ui_command(
                 && let Some(sender) = active.sender.as_ref()
             {
                 sender.set_mode(broadcast_mode);
+                sender.set_fps(fps);
             }
             broadcast_client_config(hub, sessions).await;
+        }
+        UiCommand::SaveMcpSettings {
+            enabled,
+            bind,
+            port,
+            new_token,
+            exec_enabled,
+            screenshot_enabled,
+        } => {
+            if let Err(e) = elab_server_core::mcp_http::parse_mcp_addr(&bind, port) {
+                handle.update(move |ui, _| {
+                    ui.mcp_status = format!("Hata: {e}");
+                    ui.status_banner = Some(e);
+                });
+                return;
+            }
+            if let Some(ref tok) = new_token {
+                if let Err(e) = elab_server_core::mcp_http::validate_mcp_token(tok) {
+                    handle.update(move |ui, _| ui.status_banner = Some(e.into()));
+                    return;
+                }
+                if let Err(e) = store.save_mcp_token(tok) {
+                    handle.update(move |ui, _| ui.status_banner = Some(format!("Token kaydedilemedi: {e}")));
+                    return;
+                }
+            }
+            let cur_token = {
+                let mut h = hub.lock().await;
+                h.mcp_enabled = enabled;
+                h.mcp_bind = bind.clone();
+                h.mcp_port = port;
+                h.mcp_exec_enabled = exec_enabled;
+                h.mcp_screenshot_enabled = screenshot_enabled;
+                if let Some(tok) = new_token {
+                    h.mcp_token = tok;
+                }
+                h.audit.record(
+                    "app",
+                    "mcp.settings",
+                    vec![],
+                    format!("enabled={enabled} addr={bind}:{port} exec={exec_enabled} shot={screenshot_enabled}"),
+                );
+                persist_hub_and_audit(store, &h);
+                h.mcp_token.clone()
+            };
+            let shared_mcp =
+                elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
+            let mut slot = mcp_listener.lock().await;
+            let mcp_status =
+                elab_server_core::mcp_http::reconcile_mcp_listener(&mut slot, shared_mcp).await;
+            drop(slot);
+            handle.update(move |ui, _| {
+                ui.mcp_enabled = enabled;
+                ui.mcp_bind = bind.clone();
+                ui.mcp_port = port;
+                ui.mcp_exec_enabled = exec_enabled;
+                ui.mcp_screenshot_enabled = screenshot_enabled;
+                ui.mcp_token = cur_token.clone();
+                ui.mcp_token_edit.text = cur_token;
+                ui.mcp_status = mcp_status;
+            });
+        }
+        UiCommand::RegenerateMcpToken => {
+            let new_tok = elab_server_core::mcp_http::generate_mcp_token();
+            if let Err(e) = store.save_mcp_token(&new_tok) {
+                handle.update(move |ui, _| ui.status_banner = Some(format!("Token kaydedilemedi: {e}")));
+                return;
+            }
+            {
+                let mut h = hub.lock().await;
+                h.mcp_token = new_tok.clone();
+                h.audit.record("app", "mcp.token_rotated", vec![], "ok");
+                persist_hub_and_audit(store, &h);
+            }
+            handle.update(move |ui, _| {
+                ui.mcp_token = new_tok.clone();
+                ui.mcp_token_edit.text = new_tok;
+            });
         }
         UiCommand::ReleaseNotesSeen => {
             let mut h = hub.lock().await;
@@ -1953,6 +2040,7 @@ async fn apply_ui_command(
         | UiCommand::ChangeFiles { .. }
         | UiCommand::SendFiles { .. }
         | UiCommand::RetrySend
+        | UiCommand::StopSend
         | UiCommand::FetchFiles { .. }
         | UiCommand::CollectFiles { .. } => {
             let shared = elab_server_core::rest::SharedHub::live(hub.clone(), sessions.clone(), store.clone());
@@ -1989,6 +2077,8 @@ async fn run_file_command(handle: AppHandle<AppState>, shared: elab_server_core:
             let result = rest::retry_failed_send(&shared).await;
             handle.update(move |ui, _| ui.transfer_dispatched(result));
         }
+        // The answer comes from the transfer itself.
+        UiCommand::StopSend => rest::stop_send(&shared).await,
         UiCommand::FetchFiles { host_id, source_dir, names, out_dir } => {
             let result = rest::fetch_from_pc(&shared, host_id, source_dir, names, out_dir).await;
             handle.update(move |ui, _| ui.transfer_dispatched(result.map(|()| Vec::new())));

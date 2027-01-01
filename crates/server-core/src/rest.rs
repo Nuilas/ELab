@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,10 +27,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::audit::AuditEntry;
-use crate::files::{ActiveCollectJob, CollectSlot, TransferPhase};
+use crate::files::{ActiveCollectJob, CollectSlot, LocalFile, TransferPhase};
 use crate::hub::{HubError, LayoutPosition, ServerHub, TargetSelector};
 use crate::store::ServerStore;
-use crate::transport::{LiveSessions, wake_all};
+use crate::transport::{LiveSessions, wake_all_with_mask};
 
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 
@@ -50,7 +51,7 @@ pub const MAX_BACKUP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MCP_ALLOWED_ACTIONS: &[&str] = &[
     "lock", "unlock", "message", "wake", "bench", "shutdown", "reboot", "show_start",
     "show_stop", "freeze_on", "freeze_off", "usb_block", "usb_unblock", "internet_off",
-    "internet_on", "sites_on", "sites_off", "sites_check",
+    "internet_on", "sites_on", "sites_off", "sites_check", "exec",
 ];
 
 /// Complete set of implemented `/api/actions` verbs. Unknown action names are rejected with
@@ -60,7 +61,7 @@ const KNOWN_ACTIONS: &[&str] = &[
     "show_stop", "freeze_setup", "freeze_on", "freeze_off", "freeze_volumes",
     "freeze_commit", "freeze_exclude", "freeze_teardown", "folder_clear", "usb_block",
     "usb_unblock", "internet_off", "internet_on", "sites_on", "sites_off",
-    "sites_check", "uninstall",
+    "sites_check", "uninstall", "exec",
 ];
 
 /// MCP actions that always wait for teacher approval, regardless of target count (plan.md §8, §9.2).
@@ -127,10 +128,7 @@ fn check_host_header(headers: &HeaderMap) -> Result<(), StatusCode> {
     if allowed { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
 }
 
-/// Maximum per-file and total sizes loaded into memory by `POST /api/files/send` (OWASP A04).
-pub const MAX_SEND_FILE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_SEND_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
-/// Same limit the client enforces per `FxPut` job.
+/// Files per job, the same limit the client enforces (OWASP A04). Their size is not limited.
 pub const MAX_SEND_FILES: usize = 500;
 const OUTDATED_CLIENT_MSG: &str = "PC'nin istemci sürümü bu kadar çok dosyayı desteklemiyor (istemciyi güncelleyin)";
 
@@ -234,7 +232,7 @@ async fn get_info(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Jso
     }))
 }
 
-async fn get_hosts(
+pub(crate) async fn get_hosts(
     State(st): State<SharedHub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<crate::hub::HostRecord>>, StatusCode> {
@@ -305,16 +303,13 @@ pub async fn revoke_live_host(st: &SharedHub, actor: &str, id: &str) -> Result<(
     Ok(())
 }
 
-async fn get_screenshot(
+pub(crate) async fn get_screenshot(
     State(st): State<SharedHub>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp && !hub.mcp_screenshot_enabled {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let (_, actor) = authenticate(&headers, &hub)?;
     if !hub.hosts.contains_key(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -338,10 +333,7 @@ async fn get_thumb(
 ) -> Result<Response<Body>, StatusCode> {
     {
         let hub = st.hub.lock().await;
-        let (role, _) = authenticate(&headers, &hub)?;
-        if role == AuthRole::Mcp && !hub.mcp_screenshot_enabled {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        let (_, _) = authenticate(&headers, &hub)?;
         if !hub.hosts.contains_key(&id) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -436,7 +428,7 @@ async fn close_enroll(State(st): State<SharedHub>, headers: HeaderMap) -> Result
 }
 
 #[derive(Deserialize)]
-struct ActionReq {
+pub(crate) struct ActionReq {
     action: String,
     targets: TargetSelector,
     #[serde(default)]
@@ -594,6 +586,26 @@ fn validate_action_params(action: &str, params: &serde_json::Value) -> Result<()
                 Err("bench için op lock | thumb | screenshot olmalı")
             }
         }
+        "exec" => {
+            let program = params
+                .get("program")
+                .and_then(|v| v.as_str())
+                .ok_or("exec için program zorunludur")?;
+            let args: Vec<String> = match params.get("args") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or("exec args yalnız metin dizisi olmalı"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("exec args dizi olmalı"),
+            };
+            let timeout_s = params
+                .get("timeout_s")
+                .and_then(|v| v.as_u64())
+                .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+                .unwrap_or(30);
+            elab_proto::validate::validate_exec(program, &args, timeout_s)
+        }
         _ => Ok(()),
     }
 }
@@ -708,6 +720,24 @@ fn build_client_action(
         "uninstall" => Some(ClientAction::Uninstall {
             restore: params.get("restore").and_then(|v| v.as_bool()).unwrap_or(false),
         }),
+        "exec" => {
+            let program = params.get("program").and_then(|v| v.as_str())?.trim().to_owned();
+            let args = params
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_s = params
+                .get("timeout_s")
+                .and_then(|v| v.as_u64())
+                .map(|n| u16::try_from(n).unwrap_or(30).clamp(1, elab_proto::validate::EXEC_MAX_TIMEOUT_S))
+                .unwrap_or(30);
+            Some(ClientAction::Exec { program, args, timeout_s })
+        }
         _ => None,
     }
 }
@@ -787,7 +817,13 @@ async fn dispatch_live_action(
             _ => {}
         }
         let macs: Vec<_> = if action == "wake" {
-            targets.iter().filter_map(|id| hub.hosts.get(id)?.wol_target()).collect()
+            targets
+                .iter()
+                .filter_map(|id| {
+                    let h = hub.hosts.get(id)?;
+                    Some((h.wol_target()?, h.wol_netmask()))
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -818,7 +854,7 @@ async fn dispatch_live_action(
 
     if action == "wake" {
         // Without a store (tests) nothing goes out on the network.
-        let sent = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
+        let sent = if st.store.is_some() { wake_all_with_mask(wol_macs).await } else { 0 };
         return (sent, targets.len().saturating_sub(sent));
     }
 
@@ -898,7 +934,7 @@ async fn dispatch_live_action(
     (dispatched, offline)
 }
 
-async fn post_action(
+pub(crate) async fn post_action(
     State(st): State<SharedHub>,
     headers: HeaderMap,
     Json(req): Json<ActionReq>,
@@ -918,15 +954,11 @@ async fn post_action(
             return Err(api_err(StatusCode::FORBIDDEN, "bu işlem MCP'ye kapalı"));
         }
 
-        // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled` via `bench` thumb/screenshot.
-        if role == AuthRole::Mcp
-            && req.action == "bench"
-            && bench_op(&req.params) != "lock"
-            && !hub.mcp_screenshot_enabled
-        {
-            hub.audit.record(actor.clone(), "mcp.forbidden_screenshot_bench", vec![], "kvkk");
+        // Opt-in gate: MCP cannot invoke `exec` unless explicitly enabled in Ayarlar -> MCP.
+        if role == AuthRole::Mcp && req.action == "exec" && !hub.mcp_exec_enabled {
+            hub.audit.record(actor.clone(), "mcp.forbidden_exec", vec![], "disabled");
             st.persist(&hub);
-            return Err(api_err(StatusCode::FORBIDDEN, "ekran görüntüsü MCP'ye kapalı (Ayarlar)"));
+            return Err(api_err(StatusCode::FORBIDDEN, "komut çalıştırma MCP'ye kapalı (Ayarlar → MCP)"));
         }
 
         let targets = hub
@@ -983,7 +1015,7 @@ async fn post_action(
     ))
 }
 
-async fn get_alerts(
+pub(crate) async fn get_alerts(
     State(st): State<SharedHub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<crate::hub::AlertRecord>>, StatusCode> {
@@ -1004,7 +1036,7 @@ async fn get_audit(
     Ok(Json(hub.audit.recent(200).to_vec()))
 }
 
-async fn get_sites(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Json<serde_json::Value>, StatusCode> {
+pub(crate) async fn get_sites(State(st): State<SharedHub>, headers: HeaderMap) -> Result<Json<serde_json::Value>, StatusCode> {
     let hub = st.hub.lock().await;
     authenticate(&headers, &hub)?;
     Ok(Json(serde_json::json!({ "version": hub.sites_version, "domains": hub.blocked_sites })))
@@ -1168,7 +1200,7 @@ async fn post_files_send(
     }
 
     let paths_for_io = req.paths.clone();
-    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+    let (payload_files, read_errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io, &AtomicBool::new(false)))
         .await
         .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "dosya okuma görevi iptal edildi"))?;
     let mut errors: Vec<serde_json::Value> =
@@ -1449,16 +1481,15 @@ async fn collect_next(st: &SharedHub, header: &FxGetHeader, queue: &mut VecDeque
     }
 }
 
-/// `(relative path, content)` of what can be sent, and `(path, reason)` of what cannot.
-type SendFiles = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+/// What can be sent, and `(path, reason)` of what cannot.
+type SendFiles = (Vec<LocalFile>, Vec<(String, String)>);
 
-/// Reads the files to send: relative name + content, and per refused path the reason. Folders are
-/// walked and keep their structure; links and Explorer's own files are left out.
-fn read_send_files(paths: &[String]) -> SendFiles {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+/// Finds the files to send and reads their checksums. Folders are walked and keep their structure;
+/// links and Explorer's own files are left out.
+fn read_send_files(paths: &[String], stop: &AtomicBool) -> SendFiles {
+    let mut files: Vec<LocalFile> = Vec::new();
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut total_bytes: u64 = 0;
     let mut stack: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
     for p in paths.iter().rev() {
         let path = std::path::PathBuf::from(p);
@@ -1505,16 +1536,10 @@ fn read_send_files(paths: &[String]) -> SendFiles {
         } else if files.len() >= MAX_SEND_FILES {
             fail(format!("tek seferde en fazla {MAX_SEND_FILES} dosya gönderilebilir"));
             break;
-        } else if meta.len() > MAX_SEND_FILE_BYTES {
-            fail("dosya 64 MB sınırını aşıyor".into());
-        } else if total_bytes.saturating_add(meta.len()) > MAX_SEND_TOTAL_BYTES {
-            fail("toplam 200 MB gönderim sınırı aşıldı".into());
         } else {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    files.push((rel, bytes));
-                }
+            match LocalFile::read(rel, &path, stop) {
+                Ok(Some(file)) => files.push(file),
+                Ok(None) => break,
                 Err(e) => fail(format!("okunamadı: {e}")),
             }
         }
@@ -1564,8 +1589,10 @@ async fn start_send(
     if st.sessions.lock().await.send_job.as_ref().is_some_and(|j| j.is_active()) {
         return Err(BUSY.into());
     }
-    let paths_for_io = paths.clone();
-    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io))
+    let stop = Arc::new(AtomicBool::new(false));
+    st.sessions.lock().await.send_stop = stop.clone();
+    let (paths_for_io, stop_io) = (paths.clone(), stop.clone());
+    let (files, errors) = tokio::task::spawn_blocking(move || read_send_files(&paths_for_io, &stop_io))
         .await
         .map_err(|_| "dosya okuma görevi iptal edildi".to_owned())?;
     let errors: Vec<String> = errors
@@ -1586,7 +1613,7 @@ async fn start_send(
     let mut job = crate::files::SendJob::new(job_id.clone(), to.clone(), paths, policy);
     for (id, missing) in targets {
         let wanted: Vec<usize> = (0..files.len())
-            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].0)))
+            .filter(|&i| missing.as_ref().is_none_or(|m| m.contains(&files[i].rel)))
             .collect();
         if wanted.is_empty() {
             // What it misses is gone from here; that must not keep the others from getting theirs.
@@ -1595,7 +1622,7 @@ async fn start_send(
             job.stop_pc(&id, GONE);
             continue;
         }
-        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].0.clone(), files[i].1.len() as u64)).collect();
+        let sizes: Vec<(String, u64)> = wanted.iter().map(|&i| (files[i].rel.clone(), files[i].size)).collect();
         job.add_pc(&id, &sizes);
         match groups.iter_mut().find(|(w, _)| *w == wanted) {
             Some((_, pcs)) => pcs.push(id),
@@ -1611,21 +1638,31 @@ async fn start_send(
         if s.send_job.as_ref().is_some_and(|j| j.is_active()) {
             return Err(BUSY.into());
         }
+        // Pressed while the files were still being read. `stop_send` holds the same lock.
+        if stop.load(Ordering::Relaxed) {
+            return Err("gönderim durduruldu".into());
+        }
         hub.audit.record("app", "files.send", job.pcs.keys().cloned().collect(), format!("{to} ({} dosya)", files.len()));
         st.persist(&hub);
         s.send_job = Some(job);
     }
-    let last = groups.len() - 1;
-    let mut files = files;
-    for (n, (wanted, pcs)) in groups.into_iter().enumerate() {
-        let part = if n == last && wanted.len() == files.len() {
-            std::mem::take(&mut files)
-        } else {
-            wanted.iter().map(|&i| files[i].clone()).collect()
-        };
+    for (wanted, pcs) in groups {
+        let part = wanted.iter().map(|&i| files[i].clone()).collect();
         let _ = crate::transport::send_files_to_targets(&st.sessions, &pcs, &job_id, &to, policy, part).await;
     }
     Ok(errors)
+}
+
+/// Ends the running distribution; what a PC already has stays there.
+pub async fn stop_send(st: &SharedHub) {
+    let mut hub = st.hub.lock().await;
+    let mut s = st.sessions.lock().await;
+    s.send_stop.store(true, Ordering::Relaxed);
+    if let Some(job) = s.send_job.as_mut().filter(|j| j.is_active()) {
+        job.cancel();
+        hub.audit.record("app", "files.send_stop", job.pcs.keys().cloned().collect(), crate::files::STOPPED_TEXT);
+        st.persist(&hub);
+    }
 }
 
 /// Takes the picked files and folders of one PC straight into `out_dir` (file window).
@@ -1906,7 +1943,7 @@ async fn get_update(State(st): State<SharedHub>, headers: HeaderMap) -> Result<J
                     "hostname": h.hostname,
                     "online": h.online,
                     "app_version": h.app_version,
-                    "older_than_server": elab_update::is_older(&h.app_version, env!("CARGO_PKG_VERSION")),
+                    "needs_update": elab_update::should_follow(&h.app_version, env!("CARGO_PKG_VERSION")),
                 })
             })
             .collect()
@@ -1976,7 +2013,11 @@ pub async fn start_client_update(
                 skipped.push(id.clone());
                 continue;
             }
-            let wol = if wake && !h.online { h.wol_target() } else { None };
+            let wol = if wake && !h.online {
+                h.wol_target().map(|t| (t, h.wol_netmask()))
+            } else {
+                None
+            };
             job.add_target(id, wol.is_some(), now);
             wol_macs.extend(wol);
             if h.online {
@@ -2021,7 +2062,7 @@ pub async fn start_client_update(
         hub.audit.record(actor, "update.clients_start", target_ids, audit_detail);
         st.persist(&hub);
     }
-    let woken = if st.store.is_some() { wake_all(wol_macs).await } else { 0 };
+    let woken = if st.store.is_some() { wake_all_with_mask(wol_macs).await } else { 0 };
     for (id, ver) in &online {
         crate::transport::resume_client_update(&st.hub, &st.sessions, st.store.as_ref(), id, ver).await;
     }
