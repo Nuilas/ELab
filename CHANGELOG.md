@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.16] - 2027-01-01
+
+### Düzeltildi
+
+- H.264 çözücü örnek süresi 60 FPS ile hizalandı ve teşhis satırına giriş/çıkış kare hızı ile bekleme sayaçları eklendi.
+
 ## [0.3.0-beta.15] - 2027-01-01
 
 ### Eklendi

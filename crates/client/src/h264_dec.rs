@@ -234,6 +234,8 @@ mod win_impl {
         sample_idx: i64,
         diag_start: std::time::Instant,
         diag_frames: u32,
+        diag_in_frames: u32,
+        diag_need_more: u32,
         diag_dec_us: u64,
         diag_dec_max_us: u64,
         diag_conv_us: u64,
@@ -349,6 +351,8 @@ mod win_impl {
                     sample_idx: 0,
                     diag_start: std::time::Instant::now(),
                     diag_frames: 0,
+                    diag_in_frames: 0,
+                    diag_need_more: 0,
                     diag_dec_us: 0,
                     diag_dec_max_us: 0,
                     diag_conv_us: 0,
@@ -461,10 +465,11 @@ mod win_impl {
 
                 let sample: IMFSample = MFCreateSample().ok()?;
                 sample.AddBuffer(&buf).ok()?;
-                let dur = 333_333i64;
+                let dur = 166_667i64;
                 let _ = sample.SetSampleTime(self.sample_idx * dur);
                 let _ = sample.SetSampleDuration(dur);
                 self.sample_idx = self.sample_idx.wrapping_add(1);
+                self.diag_in_frames += 1;
 
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -579,7 +584,10 @@ mod win_impl {
                                 break;
                             }
                         }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                            self.diag_need_more += 1;
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -615,10 +623,11 @@ mod win_impl {
 
                 let sample: IMFSample = MFCreateSample().ok()?;
                 sample.AddBuffer(&buf).ok()?;
-                let dur = 333_333i64;
+                let dur = 166_667i64;
                 let _ = sample.SetSampleTime(self.sample_idx * dur);
                 let _ = sample.SetSampleDuration(dur);
                 self.sample_idx = self.sample_idx.wrapping_add(1);
+                self.diag_in_frames += 1;
 
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -697,9 +706,11 @@ mod win_impl {
                                 if elapsed >= 1.0 {
                                     let n = self.diag_frames.max(1) as f64;
                                     let line = format!(
-                                        "mode=nv12 dxva={} fps={:.1} wh={}x{} stride={} coded_h={} dec_avg={:.2}ms dec_max={:.2}ms copy_avg={:.2}ms copy_max={:.2}ms mbps={:.2}\n",
+                                        "mode=nv12 dxva={} in_fps={:.1} fps={:.1} need_more={} wh={}x{} stride={} coded_h={} dec_avg={:.2}ms dec_max={:.2}ms copy_avg={:.2}ms copy_max={:.2}ms mbps={:.2}\n",
                                         self.using_dxva,
+                                        f64::from(self.diag_in_frames) / f64::from(elapsed),
                                         f64::from(self.diag_frames) / f64::from(elapsed),
+                                        self.diag_need_more,
                                         self.display_w,
                                         self.display_h,
                                         self.stride,
@@ -716,6 +727,8 @@ mod win_impl {
                                     );
                                     self.diag_start = std::time::Instant::now();
                                     self.diag_frames = 0;
+                                    self.diag_in_frames = 0;
+                                    self.diag_need_more = 0;
                                     self.diag_dec_us = 0;
                                     self.diag_dec_max_us = 0;
                                     self.diag_conv_us = 0;
@@ -738,7 +751,10 @@ mod win_impl {
                                 break;
                             }
                         }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                            self.diag_need_more += 1;
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
