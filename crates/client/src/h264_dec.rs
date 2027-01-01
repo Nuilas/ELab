@@ -219,6 +219,7 @@ mod win_impl {
         mft: IMFTransform,
         using_dxva: bool,
         dxva_lock_failures: u32,
+        dxva_slow_frames: u32,
         _dxgi_mgr: Option<IMFDXGIDeviceManager>,
         _d3d_device: Option<ID3D11Device>,
         expected_w: usize,
@@ -339,6 +340,7 @@ mod win_impl {
                     mft,
                     using_dxva,
                     dxva_lock_failures: 0,
+                    dxva_slow_frames: 0,
                     _dxgi_mgr: dxgi_mgr,
                     _d3d_device: d3d_device,
                     expected_w: usize::from(expected_w),
@@ -711,6 +713,24 @@ mod win_impl {
                                 self.diag_dec_max_us = self.diag_dec_max_us.max(dec_us);
                                 self.diag_tot_us += tot_us;
                                 self.diag_tot_max_us = self.diag_tot_max_us.max(tot_us);
+                                // Some older GPUs (e.g. Fermi GT 730 DXVA) stall 25-35 ms inside
+                                // `ConvertToContiguousBuffer`/`Lock`/`Unlock` while reporting fast
+                                // `ProcessOutput`. Auto-fallback to CPU decode (keeping GPU NV12
+                                // presentation) so 60 FPS stays smooth instead of dropping to ~31 FPS.
+                                if self.using_dxva {
+                                    if tot_us > 14_000 {
+                                        self.dxva_slow_frames = self.dxva_slow_frames.saturating_add(1);
+                                        if self.dxva_slow_frames >= 8 && self.fallback_to_cpu() {
+                                            return if is_keyframe {
+                                                self.decode_nv12(annex_b, true, out_nv12)
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                    } else {
+                                        self.dxva_slow_frames = 0;
+                                    }
+                                }
                                 self.diag_conv_us += copy_us;
                                 self.diag_conv_max_us = self.diag_conv_max_us.max(copy_us);
                                 self.diag_bytes += annex_b.len() as u64;

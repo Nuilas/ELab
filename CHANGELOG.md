@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.20] - 2027-01-01
+
+### Düzeltildi
+
+- Yavaş DXVA sürücülerinde (GT 730 vb.) 60 FPS takılmasını önlemek için kare süresi 14 ms üstünde kaldığında otomatik CPU H.264 çözmeye geçiş eklendi.
+
 ## [0.3.0-beta.19] - 2027-01-01
 
 ### Eklendi
