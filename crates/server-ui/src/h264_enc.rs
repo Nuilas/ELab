@@ -43,6 +43,7 @@ pub fn make_h264_decoder_factory() -> RemoteH264DecoderFactory {
 mod win_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
 
     use elab_server_core::broadcast::EncodedVideoFrame;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -88,6 +89,20 @@ mod win_impl {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
         });
+    }
+
+    /// Pause between two looks for a finished frame.
+    const OUTPUT_POLL: Duration = Duration::from_micros(500);
+
+    /// Longest wait for the output of the frame just handed over: three quarters of a frame.
+    pub(super) fn output_wait(fps: u32) -> Duration {
+        Duration::from_micros(750_000 / u64::from(fps.max(1)))
+    }
+
+    /// Whether to wait for the output. An encoder that is too slow for it would only hold back the
+    /// previous picture, so after 8 misses in a row it is tried just once a second.
+    pub(super) fn waits_for_output(late_outputs: u32, fps: u32) -> bool {
+        late_outputs < 8 || late_outputs.is_multiple_of(fps.max(1))
     }
 
     fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
@@ -167,6 +182,10 @@ mod win_impl {
         frame_idx: u64,
         /// Output older than this belongs to an earlier broadcast and is never sent.
         min_sample_time: i64,
+        /// Sample time of the newest output.
+        last_output_time: i64,
+        /// Frames in a row whose output was not ready in time, see [`waits_for_output`].
+        late_outputs: u32,
         mft_provides_samples: bool,
         out_buf_size: u32,
     }
@@ -370,6 +389,8 @@ mod win_impl {
                     fps: fps.max(15),
                     frame_idx: 0,
                     min_sample_time: 0,
+                    last_output_time: -1,
+                    late_outputs: 0,
                     mft_provides_samples,
                     out_buf_size,
                 });
@@ -400,6 +421,8 @@ mod win_impl {
                     fps: fps.max(15),
                     frame_idx: 0,
                     min_sample_time: 0,
+                    last_output_time: -1,
+                    late_outputs: 0,
                     mft_provides_samples,
                     out_buf_size,
                 })
@@ -463,12 +486,13 @@ mod win_impl {
                 }
                 self.async_need_input = 0;
                 self.hw_stall_ticks = 0;
+                self.late_outputs = 0;
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             }
             self.min_sample_time = (self.frame_idx as i64) * self.sample_duration();
         }
 
-        unsafe fn drain_one_output(&self, out: &mut EncodedVideoFrame) -> Result<bool, windows::core::HRESULT> {
+        unsafe fn drain_one_output(&mut self, out: &mut EncodedVideoFrame) -> Result<bool, windows::core::HRESULT> {
             unsafe {
                 let mut out_sample: Option<IMFSample> = None;
                 if !self.mft_provides_samples {
@@ -490,8 +514,11 @@ mod win_impl {
                 match hr {
                     Ok(()) => {
                         if let Some(s) = returned_sample {
-                            if s.GetSampleTime().is_ok_and(|t| t < self.min_sample_time) {
-                                return Ok(true);
+                            if let Ok(t) = s.GetSampleTime() {
+                                if t < self.min_sample_time {
+                                    return Ok(true);
+                                }
+                                self.last_output_time = t;
                             }
                             if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
                                 out.is_keyframe = true;
@@ -607,7 +634,8 @@ mod win_impl {
                     return false;
                 }
                 let dur = self.sample_duration();
-                let _ = sample.SetSampleTime((self.frame_idx as i64) * dur);
+                let sample_time = (self.frame_idx as i64) * dur;
+                let _ = sample.SetSampleTime(sample_time);
                 let _ = sample.SetSampleDuration(dur);
                 self.frame_idx = self.frame_idx.wrapping_add(1);
 
@@ -626,7 +654,11 @@ mod win_impl {
                     self.async_need_input = self.async_need_input.saturating_sub(1);
                     let mut stream_change = false;
                     let mut event_err = false;
-                    for _ in 0..8 {
+                    // The output is usually ready within 5 ms. Collecting it on the next tick instead
+                    // would show every picture one frame late.
+                    let waits = waits_for_output(self.late_outputs, self.fps);
+                    let deadline = Instant::now() + output_wait(self.fps);
+                    while self.last_output_time < sample_time {
                         match eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0)) {
                             Ok(ev) => {
                                 let ty = ev.GetType().unwrap_or(0);
@@ -642,13 +674,23 @@ mod win_impl {
                                     }
                                 }
                             }
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                                if !waits || Instant::now() >= deadline {
+                                    break;
+                                }
+                                std::thread::sleep(OUTPUT_POLL);
+                            }
                             Err(_) => {
                                 event_err = true;
                                 break;
                             }
                         }
                     }
+                    self.late_outputs = if self.last_output_time >= sample_time {
+                        0
+                    } else {
+                        self.late_outputs.saturating_add(1)
+                    };
                     if !out.annex_b.is_empty() {
                         self.hw_stall_ticks = 0;
                         return true;
@@ -975,5 +1017,20 @@ mod win_impl {
                 decoded_dims
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_impl::{output_wait, waits_for_output};
+
+    #[test]
+    fn slow_encoder_is_waited_for_only_once_a_second() {
+        assert!((0..8).all(|late| waits_for_output(late, 60)));
+        let later: Vec<u32> = (8..200).filter(|&late| waits_for_output(late, 60)).collect();
+        assert_eq!(later, [60, 120, 180]);
+        // The wait has to leave time for capturing and sending within the same frame.
+        assert_eq!(output_wait(60).as_micros(), 12_500);
+        assert_eq!(output_wait(30).as_micros(), 25_000);
     }
 }
