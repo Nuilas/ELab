@@ -14,7 +14,10 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
                                                       └─ Wake-on-LAN gönderici
 ```
 
-**Test kuralı:** geliştirme bilgisayarı geliştiricinin kişisel PC'sidir; üzerinde servis, hesap, disk, UWF veya ağ denemesi yapılmaz, ELab ikilileri çalıştırılmaz. Kod yazılır, `cargo clippy` ve `cargo build` çalıştırılır; birim testleri (`cargo test`) yalnız GitHub Actions'ta (CI) koşar; kurulum ve uçtan uca testlerin tamamı okul laboratuvarında (test kanalı, §8.1) yapılır.
+**Test kuralı (2027-01-01, öğretmen kararı; önceki "geliştirme PC'sinde deneme yok" kuralının yerini alır):**
+- **Geliştirme PC'si (öğretmen tarafı):** `cargo test`, ölçüm programları ve `ELab.exe` ile yayın, izleme ve MCP denemeleri yapılabilir. Kişisel PC olduğu için UWF, disk bölümü, hesap, WFP, USB ve hosts değişikliği burada denenmez; öğrenci istemcisi kurulmaz.
+- **Deneme öğrenci PC'si (donduruluyor, sanal makine):** istemci, servis, kısıtlama ve ağ denemeleri burada yapılır. Yeniden başlatma, UWF ve disk değişikliğinden önce sorulur. Başka bir kişinin kullandığı PC deneme hedefi olmaz.
+- **Okul laboratuvarı (test kanalı, §8.1):** farklı ekran kartları, çok noktaya yayın, 15 PC ölçeği ve kurulum burada doğrulanır; kararlı sürüm bu denemeden sonra çıkar.
 
 ---
 
@@ -690,7 +693,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 
 ## 12. Doğrulama planı
 
-**Geliştirme PC'sinde (yalnız derleme ve birim testi):**
+**Geliştirme PC'sinde (derleme, birim testi ve öğretmen tarafı denemeleri; sınırlar: baştaki "Test kuralı"):**
 1. **Birim ve headless UI testleri:** `pki` (CSR imzalama, yanlış CA özeti reddi, iptal edilmiş seri reddi, SPAKE2: doğru kodla eşleşme / yanlış kodla başarısızlık / 5 yanlışta kod yenileme, Argon2id acil parola doğrulama, yedek dosyası şifreleme ve yanlış parolada açılmama), `proto` (çerçeve boyutu aşımı, bozuk çerçeve, parçalama/birleştirme), `server-core` (hedef çözümleme, idempotent lock, öncelik sırası, sihirli paket biçimi, onay zaman aşımı), `server-ui` (`rune-headless` ile ana ızgara, alarm şeridi, onay pencereleri ve etkileşimlerin PNG + öğe ağacı doğrulaması; `check_rune_pins.py` ile `[patch.crates-io]` pin denetimi).
 2. **Fuzz:** `cargo fuzz` ile çerçeve ve üst bilgi ayrıştırıcısı.
 2a. **Sonraki aşamaların birim testleri (geliştirme PC'sinde, yalnız `cargo test` / `cargo fuzz`; sistemde hiçbir şey değiştirilmez):**
@@ -1304,7 +1307,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 - Workspace kök `Cargo.toml`: `resolver = "3"`, `rune` / `rune-kit` ve `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) aynı sabit `dev` commit revizyonunda tutulur.
 - `cargo-audit`, `cargo-deny`, `cargo-fuzz` (fuzz için nightly).
 - Inno Setup (tek yükleyici: öğretmen + öğrenci).
-- Geliştirme PC'sinde yalnız derleme ve clippy; birim testleri CI'da, servis/kurulum okulda (§ başı "Test kuralı").
+- Geliştirme PC'sinde derleme, clippy, birim testi ve öğretmen tarafı denemeleri; servis ve istemci denemeleri deneme öğrenci PC'sinde, ölçek ve kurulum okulda (§ başı "Test kuralı").
 - Git: repo `github.com/Nuilas/ELab` (herkese açık). Günlük iş `dev` dalında, `main` korumalı ve yalnız PR ile; sürüm etiketleri ve ajan kuralları [docs/GELISTIRME.md](docs/GELISTIRME.md) ve `AGENTS.md`'de.
 
 ---
