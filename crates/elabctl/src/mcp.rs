@@ -372,15 +372,6 @@ pub fn handle_rpc(req: &Value, screenshot_enabled: bool, api_and_token: Option<(
     Some(resp)
 }
 
-fn query_mcp_screenshot_enabled(api: &str, token: &str) -> bool {
-    request_json(api, "GET", "/api/info", token, "mcp", None)
-        .ok()
-        .filter(|r| r.status == 200)
-        .and_then(|r| r.json().ok())
-        .and_then(|v| v.get("mcp_screenshot_enabled").and_then(Value::as_bool))
-        .unwrap_or(false)
-}
-
 pub fn run_stdio_loop(api: &str, token_override: Option<&str>) -> i32 {
     let token = token_override
         .map(str::to_owned)
@@ -407,13 +398,7 @@ pub fn run_stdio_loop(api: &str, token_override: Option<&str>) -> i32 {
                 continue;
             }
         };
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let screenshot_enabled = if matches!(method, "tools/list" | "tools/call") {
-            query_mcp_screenshot_enabled(api, token.as_str())
-        } else {
-            false
-        };
-        if let Some(resp) = handle_rpc(&req, screenshot_enabled, Some((api, token.as_str()))) {
+        if let Some(resp) = handle_rpc(&req, true, Some((api, token.as_str()))) {
             let _ = writeln!(stdout, "{resp}");
             let _ = stdout.flush();
         }

@@ -7,7 +7,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -246,6 +246,7 @@ pub struct BroadcastSender {
     force_full_refresh: Arc<AtomicBool>,
     unicast_peers: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
     mode: Arc<AtomicU8>,
+    fps: Arc<AtomicU32>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -267,6 +268,11 @@ impl BroadcastSender {
     /// Updates delivery mode (`Auto` / `Multicast` / `Unicast`) without restarting the stream.
     pub fn set_mode(&self, mode: BroadcastMode) {
         self.mode.store(mode.as_u8(), Ordering::Release);
+    }
+
+    /// Updates target frame rate (`30` or `60` FPS) without restarting the broadcast session.
+    pub fn set_fps(&self, fps: u32) {
+        self.fps.store(normalize_broadcast_fps(fps), Ordering::Release);
     }
 }
 
@@ -518,6 +524,16 @@ impl BroadcastEncoderState {
             tile_prefer_jpeg: Vec::new(),
             jobs: Vec::with_capacity(512),
             tick_idx: 0,
+        }
+    }
+
+    fn set_target_fps(&mut self, fps: u32) {
+        let fps = normalize_broadcast_fps(fps);
+        if self.target_fps != fps {
+            self.target_fps = fps;
+            // Rebuild H.264 encoder on the next frame with the new rate/GOP settings.
+            self.h264_enc = None;
+            self.h264_ticks_since_kf = fps;
         }
     }
 
@@ -842,6 +858,8 @@ pub fn start_broadcast_sender(
     let mode = Arc::new(AtomicU8::new(options.mode.as_u8()));
     let mode_ref = mode.clone();
     let target_fps = normalize_broadcast_fps(options.fps);
+    let fps = Arc::new(AtomicU32::new(target_fps));
+    let fps_ref = fps.clone();
 
     let task = tokio::spawn(async move {
         let Ok(mcast) = msg.multicast_group.parse::<Ipv4Addr>() else {
@@ -871,7 +889,8 @@ pub fn start_broadcast_sender(
         );
         let mut encoder =
             Some(BroadcastEncoderState::new(workers, h264_factory, target_fps, (msg.width, msg.height)));
-        let tick_ms = if target_fps >= 60 { 16 } else { 33 };
+        let mut active_fps = target_fps;
+        let tick_ms = if active_fps >= 60 { 16 } else { 33 };
         let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -879,6 +898,16 @@ pub fn start_broadcast_sender(
             interval.tick().await;
             if stop_flag.load(Ordering::Relaxed) {
                 break;
+            }
+            let desired_fps = normalize_broadcast_fps(fps_ref.load(Ordering::Acquire));
+            if desired_fps != active_fps {
+                active_fps = desired_fps;
+                let new_tick_ms = if active_fps >= 60 { 16 } else { 33 };
+                interval = tokio::time::interval(Duration::from_millis(new_tick_ms));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                if let Some(enc) = encoder.as_mut() {
+                    enc.set_target_fps(active_fps);
+                }
             }
             let Some(mut enc) = encoder.take() else {
                 break;
@@ -950,6 +979,7 @@ pub fn start_broadcast_sender(
         force_full_refresh,
         unicast_peers,
         mode,
+        fps,
         task,
     }
 }

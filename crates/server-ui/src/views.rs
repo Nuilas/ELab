@@ -438,7 +438,7 @@ fn settings_tab_matches(tab: SettingsTab, query: &str) -> bool {
     let keywords = match tab {
         SettingsTab::Freeze => "dondurma uwf overlay bakım çöz temizle labveri o:",
         SettingsTab::Restrictions => "kısıtlama site engel hosts oyun alan adı uwf",
-        SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp kvkk gizlilik",
+        SettingsTab::General => "genel görünüm tema koyu açık sistem yayın fps 30 60 unicast multicast akıcılık bağlantı kilit mcp",
         SettingsTab::Enroll => "kayıt kaldırma istemci kod pin pc",
         SettingsTab::Security => "güvenlik ca sertifika parmak izi anahtar",
         SettingsTab::Mcp => "mcp ai ajan yapay zeka port adres token şifre auth exec komut ssh",
@@ -664,40 +664,6 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 })
                                 .build(k)
                                 .key("sw-unlock-disc"),
-                        ),
-                )
-                .child(settings_row_divider(sp))
-                .child(
-                    row()
-                        .w_full()
-                        .px(16.0)
-                        .py(14.0)
-                        .center_y()
-                        .gap(12.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(2.0)
-                                .child(
-                                    text("MCP üzerinden ekran görüntüsüne izin ver (KVKK)")
-                                        .font(k.ty.small_medium)
-                                        .color(c.text_base),
-                                )
-                                .child(
-                                    text("Varsayılan kapalı: öğrenci ekranı dış yapay zekâ araçlarına aktarılmaz.")
-                                        .font(k.ty.small)
-                                        .color(c.text_muted),
-                                ),
-                        )
-                        .child(
-                            Switch::new(s.mcp_screenshot_enabled)
-                                .label(if s.mcp_screenshot_enabled { "Açık" } else { "Kapalı" })
-                                .on_toggle(|st: &mut AppState| {
-                                    st.mcp_screenshot_enabled = !st.mcp_screenshot_enabled;
-                                    st.sync_settings_to_bridge();
-                                })
-                                .build(k)
-                                .key("sw-mcp-shot"),
                         ),
                 ),
         )
@@ -1325,7 +1291,7 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             omp_card(sp)
                 .child(settings_row(
                     "Bearer Token / Şifre",
-                    "AI ajan Authorization: Bearer <token> veya X-ELab-Token başlığıyla bağlanır.",
+                    "AI ajan Authorization: Bearer <token> başlığıyla bağlanır.",
                     text(tok_display).font(k.ty.mono).color(c.text_muted),
                     k,
                 ))
@@ -1337,7 +1303,7 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .py(12.0)
                         .gap(8.0)
                         .center_y()
-                        .child(
+                        .child(if s.mcp_token_visible {
                             TextInput::new(&s.mcp_token_edit)
                                 .text_style(k.ty.small)
                                 .placeholder("Yeni şifre/token (en az 16 karakter)")
@@ -1346,8 +1312,23 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 .on_edit(|st: &mut AppState| &mut st.mcp_token_edit)
                                 .build(k)
                                 .grow(1.0)
-                                .key("inp-mcp-token"),
-                        )
+                                .key("inp-mcp-token")
+                        } else {
+                            el()
+                                .grow(1.0)
+                                .h(32.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(6.0)
+                                .fill(c.bg_base)
+                                .border(1.0, sp.card_border)
+                                .child(
+                                    text("•".repeat(24))
+                                        .font(k.ty.mono)
+                                        .color(c.text_muted),
+                                )
+                                .key("inp-mcp-token-masked")
+                        })
                         .child(
                             Button::new(if s.mcp_token_visible { "Gizle" } else { "Göster" })
                                 .variant(ButtonVariant::Neutral)
@@ -1386,26 +1367,12 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
             omp_card(sp)
                 .child(settings_row(
                     "Komut çalıştırma (exec)",
-                    "Öğrenci PC'de mTLS üzerinden sabit argümanlı komut çalıştırır. Açık olsa da her komut öğretmen onayı ister.",
+                    "Öğrenci PC'de mTLS üzerinden sabit argümanlı komut çalıştırır. Açıkken öğretmen onayı istemeden doğrudan çalışır.",
                     Switch::new(s.mcp_exec_enabled)
                         .label(if s.mcp_exec_enabled { "Açık" } else { "Kapalı" })
                         .on_toggle(AppState::toggle_mcp_exec_enabled)
                         .build(k)
                         .key("sw-mcp-exec"),
-                    k,
-                ))
-                .child(settings_row_divider(sp))
-                .child(settings_row(
-                    "Ekran görüntüsü (KVKK)",
-                    "Varsayılan kapalı: öğrenci ekranı dış yapay zekâ araçlarına aktarılmaz.",
-                    Switch::new(s.mcp_screenshot_enabled)
-                        .label(if s.mcp_screenshot_enabled { "Açık" } else { "Kapalı" })
-                        .on_toggle(|st: &mut AppState| {
-                            st.mcp_screenshot_enabled = !st.mcp_screenshot_enabled;
-                            st.sync_settings_to_bridge();
-                        })
-                        .build(k)
-                        .key("sw-mcp-shot-tab"),
                     k,
                 )),
         );

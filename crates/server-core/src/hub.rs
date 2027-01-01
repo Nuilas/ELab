@@ -238,7 +238,7 @@ impl ServerHub {
             mcp_enabled: false,
             mcp_bind: "127.0.0.1".into(),
             mcp_port: 7081,
-            mcp_screenshot_enabled: false,
+            mcp_screenshot_enabled: true,
             mcp_exec_enabled: false,
             emergency_hotkey: "Ctrl+Shift+F7".into(),
             emergency_hash: String::new(),
@@ -310,7 +310,8 @@ impl ServerHub {
     ) {
         let clean_req = elab_proto::sanitize_display_text(request_id, 64);
         let clean_action = elab_proto::sanitize_display_text(action, 32);
-        let clean_msg = elab_proto::sanitize_display_text(raw_message, 200);
+        let max_msg = if clean_action == "exec" { 3500 } else { 200 };
+        let clean_msg = elab_proto::sanitize_display_text(raw_message, max_msg);
         if let Some(host) = self.hosts.get_mut(host_id) {
             host.last_result = Some(LastCommandResult {
                 request_id: clean_req,

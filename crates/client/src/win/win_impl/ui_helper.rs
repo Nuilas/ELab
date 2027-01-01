@@ -424,6 +424,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                 let mut reader = BufReader::new(pipe_f);
                 let mut line = String::new();
                 let mut h264_decode_buf: Vec<u8> = Vec::new();
+                let mut broadcast_keep_awake = false;
                 while let Ok(Some(cmd)) = read_pipe_command_bounded(&mut reader, &mut line) {
                     match cmd {
                             PipeCommand::Lock { text } => {
@@ -491,6 +492,10 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 let ok_s = SHOW_STAGING.lock().map(|mut fb| fb.reset(width, height)).unwrap_or(false);
                                 let ok_f = SHOW_FB.lock().map(|mut fb| fb.reset(width, height)).unwrap_or(false);
                                 if ok_s && ok_f {
+                                    if !broadcast_keep_awake {
+                                        set_broadcast_keep_awake(true);
+                                        broadcast_keep_awake = true;
+                                    }
                                     let h = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                     let _ = PostMessageW(Some(h), WM_APP_SHOW_START, WPARAM(0), LPARAM(0));
                                 }
@@ -547,6 +552,10 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             }
                             PipeCommand::ShowStop => {
                                 h264_decode_buf = Vec::new();
+                                if broadcast_keep_awake {
+                                    set_broadcast_keep_awake(false);
+                                    broadcast_keep_awake = false;
+                                }
                                 let h = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                 let _ = PostMessageW(Some(h), WM_APP_SHOW_STOP, WPARAM(0), LPARAM(0));
                             }
@@ -577,6 +586,9 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             PipeCommand::Ping => {}
                         }
                 }
+                if broadcast_keep_awake {
+                    set_broadcast_keep_awake(false);
+                }
                 REMOTE_ACTIVE.store(false, Ordering::SeqCst);
                 REMOTE_CONTROL_ALLOWED.store(false, Ordering::SeqCst);
                 if let Ok(mut b) = REMOTE_BANNER_TEXT.lock() {
@@ -605,5 +617,26 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         let _ = UnhookWindowsHookEx(hook);
         set_sas_policies(false);
         Ok(())
+    }
+}
+
+/// Prevents the student monitor and PC from sleeping while the teacher broadcast is active.
+fn set_broadcast_keep_awake(active: bool) {
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if active {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: `SetThreadExecutionState` takes a plain bitmask and affects only this thread's
+    // power request; no pointers or shared memory are passed.
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
     }
 }

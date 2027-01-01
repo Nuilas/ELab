@@ -190,7 +190,7 @@ impl Default for PersistedConfig {
             mcp_enabled: false,
             mcp_bind: "127.0.0.1".into(),
             mcp_port: 7081,
-            mcp_screenshot_enabled: false,
+            mcp_screenshot_enabled: true,
             mcp_exec_enabled: false,
             broadcast_fps: 30,
             broadcast_mode: crate::broadcast::BroadcastMode::Auto,
@@ -294,7 +294,7 @@ impl ServerStore {
             if cfg.mcp_port > 0 {
                 hub.mcp_port = cfg.mcp_port;
             }
-            hub.mcp_screenshot_enabled = cfg.mcp_screenshot_enabled;
+            hub.mcp_screenshot_enabled = true;
             hub.mcp_exec_enabled = cfg.mcp_exec_enabled;
             hub.broadcast_fps = crate::broadcast::normalize_broadcast_fps(cfg.broadcast_fps);
             hub.broadcast_mode = cfg.broadcast_mode;

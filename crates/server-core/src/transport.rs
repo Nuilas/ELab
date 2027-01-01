@@ -1948,7 +1948,12 @@ where
                                 host.locked = true;
                             }
                         }
-                        h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &clean_msg, now);
+                        let result_msg = if action_label == "exec" {
+                            sanitize_display_text(&r.message, 3500)
+                        } else {
+                            clean_msg
+                        };
+                        h.record_command_result(&host_id, &r.request_id, action_label, r.ok, &result_msg, now);
                         // The client lifted its restrictions: otherwise the next `Hello` would answer
                         // with the old flags and block everything again.
                         let torn_down = action_label == "freeze_teardown" && r.ok;

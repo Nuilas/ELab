@@ -69,7 +69,7 @@ const KNOWN_ACTIONS: &[&str] = &[
 /// (`list_hosts`), which may try to talk it into unlocking a PC.
 const MCP_APPROVAL_ACTIONS: &[&str] = &[
     "shutdown", "reboot", "freeze_on", "freeze_off", "show_start", "unlock", "internet_on",
-    "usb_unblock", "sites_off", "exec",
+    "usb_unblock", "sites_off",
 ];
 
 #[derive(Clone)]
@@ -309,10 +309,7 @@ pub(crate) async fn get_screenshot(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let mut hub = st.hub.lock().await;
-    let (role, actor) = authenticate(&headers, &hub)?;
-    if role == AuthRole::Mcp && !hub.mcp_screenshot_enabled {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let (_, actor) = authenticate(&headers, &hub)?;
     if !hub.hosts.contains_key(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -336,10 +333,7 @@ async fn get_thumb(
 ) -> Result<Response<Body>, StatusCode> {
     {
         let hub = st.hub.lock().await;
-        let (role, _) = authenticate(&headers, &hub)?;
-        if role == AuthRole::Mcp && !hub.mcp_screenshot_enabled {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        let (_, _) = authenticate(&headers, &hub)?;
         if !hub.hosts.contains_key(&id) {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -965,17 +959,6 @@ pub(crate) async fn post_action(
             hub.audit.record(actor.clone(), "mcp.forbidden_exec", vec![], "disabled");
             st.persist(&hub);
             return Err(api_err(StatusCode::FORBIDDEN, "komut çalıştırma MCP'ye kapalı (Ayarlar → MCP)"));
-        }
-
-        // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled` via `bench` thumb/screenshot.
-        if role == AuthRole::Mcp
-            && req.action == "bench"
-            && bench_op(&req.params) != "lock"
-            && !hub.mcp_screenshot_enabled
-        {
-            hub.audit.record(actor.clone(), "mcp.forbidden_screenshot_bench", vec![], "kvkk");
-            st.persist(&hub);
-            return Err(api_err(StatusCode::FORBIDDEN, "ekran görüntüsü MCP'ye kapalı (Ayarlar)"));
         }
 
         let targets = hub

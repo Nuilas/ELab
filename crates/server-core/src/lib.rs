@@ -454,8 +454,8 @@ mod tests {
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "must reject: {bad_body}");
         }
 
-        // KVKK gate: MCP cannot bypass `mcp_screenshot_enabled=false` via `bench` screenshot/thumb.
-        let r_kvkk = app
+        // Local MCP screenshot/bench actions are allowed without the removed KVKK toggle.
+        let r_bench = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -469,7 +469,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r_kvkk.status(), StatusCode::FORBIDDEN);
+        assert_ne!(r_bench.status(), StatusCode::FORBIDDEN);
 
         // MCP message to >3 PCs waits for teacher approval, then dispatches ONCE with original text.
         let r_req = app

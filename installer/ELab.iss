@@ -5,7 +5,7 @@
 #define MyAppName "ELab"
 #ifndef MyAppVersion
   ; Varsayılan; release.yml `ISCC /DMyAppVersion=<etiket sürümü>` ile ezer.
-  #define MyAppVersion "0.3.0-beta.7"
+  #define MyAppVersion "0.3.0-beta.8"
 #endif
 #ifndef MyAppNumVersion
   ; Dosya sürüm bilgisi yalnız sayısal olabilir; beta etiketinde (0.3.0-beta.1) "0.3.0" geçirilir.
@@ -39,8 +39,8 @@ WizardStyle=modern
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
 [Types]
-Name: "teacher"; Description: "Öğretmen Bilgisayarı"
 Name: "student"; Description: "Öğrenci Bilgisayarı"
+Name: "teacher"; Description: "Öğretmen Bilgisayarı"
 
 [Components]
 Name: "teacher"; Description: "Öğretmen Sunucu ve CLI"; Types: teacher

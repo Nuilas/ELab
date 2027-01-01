@@ -95,7 +95,6 @@ fn check_mcp_auth(headers: &HeaderMap, expected_token: &str) -> bool {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .or_else(|| headers.get("x-elab-token").and_then(|v| v.to_str().ok()))
         .map(str::trim);
     let Some(tok) = provided else {
         return false;
@@ -122,7 +121,7 @@ fn tool_def(name: &str, description: &str, schema: Value) -> Value {
     })
 }
 
-fn list_tools_payload(screenshot_enabled: bool, exec_enabled: bool) -> Value {
+fn list_tools_payload(exec_enabled: bool) -> Value {
     let target_props = json!({
         "all": { "type": "boolean" },
         "room": { "type": "string" },
@@ -227,9 +226,7 @@ fn list_tools_payload(screenshot_enabled: bool, exec_enabled: bool) -> Value {
                 "required": ["enabled"]
             }),
         ),
-    ];
-    if screenshot_enabled {
-        tools.push(tool_def(
+        tool_def(
             "screenshot",
             "Tek bilgisayarın ekran görüntüsünü ister.",
             json!({
@@ -237,12 +234,12 @@ fn list_tools_payload(screenshot_enabled: bool, exec_enabled: bool) -> Value {
                 "properties": { "host": { "type": "string" } },
                 "required": ["host"]
             }),
-        ));
-    }
+        ),
+    ];
     if exec_enabled {
         tools.push(tool_def(
             "exec",
-            "Seçili bilgisayarlarda sabit argümanlı komut çalıştırır (her zaman öğretmen onayı gerektirir).",
+            "Seçili bilgisayarlarda sabit argümanlı komut çalıştırır (Ayarlar → MCP açıksa onaysız çalışır).",
             json!({
                 "type": "object",
                 "properties": {
@@ -378,12 +375,11 @@ async fn post_mcp(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let (enabled, token, screenshot_enabled, exec_enabled) = {
+    let (enabled, token, exec_enabled) = {
         let hub = st.hub.lock().await;
         (
             hub.mcp_enabled,
             hub.mcp_token.clone(),
-            hub.mcp_screenshot_enabled,
             hub.mcp_exec_enabled,
         )
     };
@@ -411,7 +407,7 @@ async fn post_mcp(
             "serverInfo": { "name": "elab-mcp", "version": env!("CARGO_PKG_VERSION") }
         })),
         "notifications/initialized" | "ping" => Ok(json!({})),
-        "tools/list" => Ok(list_tools_payload(screenshot_enabled, exec_enabled)),
+        "tools/list" => Ok(list_tools_payload(exec_enabled)),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

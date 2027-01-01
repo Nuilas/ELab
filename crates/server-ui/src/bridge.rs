@@ -1816,6 +1816,7 @@ async fn apply_ui_command(
                 && let Some(sender) = active.sender.as_ref()
             {
                 sender.set_mode(broadcast_mode);
+                sender.set_fps(fps);
             }
             broadcast_client_config(hub, sessions).await;
         }

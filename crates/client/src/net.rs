@@ -2033,6 +2033,8 @@ async fn run_multicast_receiver(
         return;
     };
     let mut h264_reasm = elab_stream::H264Reassembler::new();
+    let mut last_h264_frame_id: Option<u16> = None;
+    let mut h264_awaiting_keyframe = true;
     let mut buf = vec![0u8; 65_535];
     loop {
         match sock.recv_from(&mut buf).await {
@@ -2050,6 +2052,15 @@ async fn run_multicast_receiver(
                             if let Some((kf, full_au)) =
                                 h264_reasm.push(frame_id, chunk_idx, chunk_total, is_keyframe, data)
                             {
+                                let jumped = last_h264_frame_id
+                                    .is_some_and(|prev| frame_id != prev.wrapping_add(1));
+                                if kf {
+                                    h264_awaiting_keyframe = false;
+                                } else if jumped || h264_awaiting_keyframe {
+                                    h264_awaiting_keyframe = true;
+                                    continue;
+                                }
+                                last_h264_frame_id = Some(frame_id);
                                 ui_pipe.send(&PipeCommand::ShowH264 {
                                     is_keyframe: kf,
                                     data: full_au,
