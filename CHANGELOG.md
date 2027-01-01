@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.10] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci istemcisine H.264 çözme ve renk dönüştürme süresini ölçen geçici teşhis sayacı eklendi.
+
 ## [0.3.0-beta.9] - 2027-01-01
 
 ### Eklendi
