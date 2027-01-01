@@ -269,10 +269,9 @@ async fn dispatch_http_tool(st: &SharedHub, token: &str, name: &str, args: &Valu
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7080"));
     headers.insert(
-        "x-elab-token",
-        HeaderValue::from_str(token).map_err(|_| "geçersiz token".to_owned())?,
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "geçersiz token".to_owned())?,
     );
-    headers.insert("x-elab-role", HeaderValue::from_static("mcp"));
 
     let resp = match name {
         "list_hosts" => crate::rest::get_hosts(State(st.clone()), headers)
