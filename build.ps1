@@ -41,9 +41,10 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 # epkg.exe de yayınlanır: okulda/çevrimdışı bir PC'de .epkg imzası bununla doğrulanır.
 $bins = @('ELab.exe', 'elabctl.exe', 'elab-client.exe', 'elab-updater.exe', 'netcheck.exe', 'epkg.exe')
+$targetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
 $hashes = @()
 foreach ($b in $bins) {
-    $src = Join-Path $PSScriptRoot "target\release\$b"
+    $src = Join-Path $targetDir "release\$b"
     if (-not (Test-Path $src)) {
         throw "Derleme çıktısı yok: $src"
     }

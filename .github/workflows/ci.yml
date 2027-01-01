@@ -22,8 +22,16 @@ jobs:
         with:
           components: clippy
 
-      # Hedef klasörü önbelleğe al: her koşuda tam workspace derlemesi 20+ dk sürüyordu.
+      # Bulut koşularında hedef klasörü önbelleğe al; self-hosted'da upload süresini atlayıp yerel sabit dizini kullan.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ runner.environment != 'self-hosted' }}
+
+      - name: Yerel sıcak Cargo önbelleğini ayarla
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'C:\elab-cargo-target' | Out-Null
+          "CARGO_TARGET_DIR=C:\elab-cargo-target" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Test workspace (unit + headless Rune UI)
         shell: pwsh

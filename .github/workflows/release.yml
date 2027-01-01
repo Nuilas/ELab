@@ -36,8 +36,16 @@ jobs:
           fetch-depth: 0 # kararlı etiketin main geçmişinde olduğunu doğrulamak için
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ runner.environment != 'self-hosted' }}
         with:
           shared-key: "release-win"
+
+      - name: Yerel sıcak Cargo önbelleğini ayarla
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'C:\elab-cargo-target' | Out-Null
+          "CARGO_TARGET_DIR=C:\elab-cargo-target" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       # Etiket = gömülü sürüm = paket sürümü olmalı. Aksi halde istemci "yeni" paketi
       # kurar ama eski sürümü bildirir ve güncelleme döngüye girer (ya da indirme reddedilir).
@@ -115,7 +123,8 @@ jobs:
           ELAB_UPDATE_SIGNING_KEY_HEX: ${{ secrets.ELAB_UPDATE_SIGNING_KEY_HEX }}
         run: |
           $ver = $env:ELAB_VERSION
-          $epkg = Join-Path $PWD 'target\release\epkg.exe'
+          $targetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $PWD 'target' }
+          $epkg = Join-Path $targetDir 'release\epkg.exe'
           if (-not (Test-Path $epkg)) { throw "epkg.exe derlenmedi: $epkg" }
           & $epkg sign --component client --version $ver --in 'dist\elab-client.exe' --out "dist\ELab-Client-${ver}.epkg"
           if ($LASTEXITCODE -ne 0) { throw "istemci paketi imzalanamadı" }
@@ -152,7 +161,8 @@ jobs:
           ELAB_UPDATE_SIGNING_KEY_HEX: ${{ secrets.ELAB_UPDATE_SIGNING_KEY_HEX }}
         run: |
           $ver = $env:ELAB_VERSION
-          $epkg = Join-Path $PWD 'target\release\epkg.exe'
+          $targetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $PWD 'target' }
+          $epkg = Join-Path $targetDir 'release\epkg.exe'
           & $epkg sign --component server --version $ver --in 'dist\ELab-Setup.exe' --out "dist\ELab-${ver}.epkg"
           if ($LASTEXITCODE -ne 0) { throw "sunucu paketi imzalanamadı" }
           & $epkg verify --component server --current 0.0.0 --in "dist\ELab-${ver}.epkg"
@@ -162,7 +172,8 @@ jobs:
       - name: Sürüm notunu hazırla
         shell: pwsh
         run: |
-          & .\target\release\epkg.exe notes --version $env:ELAB_VERSION --in CHANGELOG.md --out dist\surum-notu.md
+          $targetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $PWD 'target' }
+          & (Join-Path $targetDir 'release\epkg.exe') notes --version $env:ELAB_VERSION --in CHANGELOG.md --out dist\surum-notu.md
           if ($LASTEXITCODE -ne 0) { throw "sürüm notu hazırlanamadı" }
           Get-Content -Encoding utf8 dist\surum-notu.md
 
