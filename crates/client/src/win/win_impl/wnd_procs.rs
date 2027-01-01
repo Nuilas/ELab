@@ -153,6 +153,24 @@ pub(super) fn refresh_stale_staging() {
         return;
     }
     let Ok(mut staging) = SHOW_STAGING.lock() else { return };
+    if SHOW_USE_NV12.load(Ordering::Acquire)
+        && let Ok(nv) = SHOW_NV12.lock()
+        && nv.width > 0
+        && nv.height > 0
+        && !nv.data.is_empty()
+    {
+        staging.width = nv.width;
+        staging.height = nv.height;
+        let _ = crate::h264_dec::nv12_to_bgra(
+            &nv.data,
+            nv.stride,
+            nv.coded_h,
+            usize::from(nv.width),
+            usize::from(nv.height),
+            &mut staging.bgra,
+        );
+        return;
+    }
     let Ok(front) = SHOW_FB.lock() else { return };
     if (staging.width, staging.height) == (front.width, front.height)
         && staging.bgra.len() == front.bgra.len()
@@ -298,11 +316,45 @@ pub(super) unsafe extern "system" fn show_wnd_proc(hwnd: HWND, msg: u32, wparam:
             let dst_w = (client.right - client.left).max(1);
             let dst_h = (client.bottom - client.top).max(1);
 
-            // Hardware VSync path: upload under brief SHOW_FB lock, then release SHOW_FB
-            // BEFORE VideoProcessorBlt + Present(1, 0) so the H.264 decode thread never stalls on VSync.
+            // Hardware VSync path: upload under brief lock, then release BEFORE
+            // VideoProcessorBlt + Present(1, 0) so the H.264 decode thread never stalls on VSync.
             if !SHOW_D3D11_DISABLED.load(Ordering::Relaxed) {
                 let mut uploaded_lb: Option<(i32, i32, i32, i32)> = None;
-                if let Ok(fb) = SHOW_FB.lock()
+                let try_nv12 =
+                    SHOW_USE_NV12.load(Ordering::Acquire) && !SHOW_NV12_DISABLED.load(Ordering::Relaxed);
+                if try_nv12
+                    && let Ok(nv) = SHOW_NV12.lock()
+                    && nv.width > 0
+                    && nv.height > 0
+                    && !nv.data.is_empty()
+                    && let Ok(mut d3d_slot) = SHOW_D3D11.lock()
+                {
+                    if d3d_slot.is_none() {
+                        match D3D11Presenter::new(hwnd, dst_w as u32, dst_h as u32) {
+                            Some(p) => *d3d_slot = Some(p),
+                            None => SHOW_D3D11_DISABLED.store(true, Ordering::Relaxed),
+                        }
+                    }
+                    if let Some(p) = d3d_slot.as_mut() {
+                        if p.upload_nv12(
+                            nv.width, nv.height, nv.stride, nv.coded_h, &nv.data, (dst_w, dst_h),
+                        ) {
+                            uploaded_lb = Some(letterbox_rect(
+                                i32::from(nv.width),
+                                i32::from(nv.height),
+                                dst_w,
+                                dst_h,
+                            ));
+                        } else {
+                            // Driver rejected DXGI_FORMAT_NV12 VideoProcessor input; fall back to CPU nv12_to_bgra.
+                            SHOW_NV12_DISABLED.store(true, Ordering::Relaxed);
+                            SHOW_USE_NV12.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                if uploaded_lb.is_none()
+                    && !SHOW_D3D11_DISABLED.load(Ordering::Relaxed)
+                    && let Ok(fb) = SHOW_FB.lock()
                     && fb.width > 0
                     && fb.height > 0
                     && fb.bgra.len() == (fb.width as usize) * (fb.height as usize) * 4

@@ -155,7 +155,8 @@ mod win_impl {
         ID3D11VideoProcessorOutputView,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_DESC, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_DESC,
+        DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -585,6 +586,165 @@ mod win_impl {
                 decoded_dims
             }
         }
+        /// Decodes one Annex-B H.264 access unit into raw NV12 bytes WITHOUT running CPU
+        /// `nv12_to_bgra`. Returns `(display_w, display_h, stride, coded_h)`.
+        pub fn decode_nv12(
+            &mut self,
+            annex_b: &[u8],
+            is_keyframe: bool,
+            out_nv12: &mut Vec<u8>,
+        ) -> Option<(u16, u16, usize, usize)> {
+            if annex_b.is_empty() {
+                return None;
+            }
+            if is_keyframe {
+                self.seen_keyframe = true;
+            } else if !self.seen_keyframe {
+                return None;
+            }
+
+            unsafe {
+                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(annex_b.len() as u32).ok()?;
+                let mut dst: *mut u8 = std::ptr::null_mut();
+                if buf.Lock(&mut dst, None, None).is_err() || dst.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), dst, annex_b.len());
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(annex_b.len() as u32).ok()?;
+
+                let sample: IMFSample = MFCreateSample().ok()?;
+                sample.AddBuffer(&buf).ok()?;
+                let dur = 333_333i64;
+                let _ = sample.SetSampleTime(self.sample_idx * dur);
+                let _ = sample.SetSampleDuration(dur);
+                self.sample_idx = self.sample_idx.wrapping_add(1);
+
+                if self.mft.ProcessInput(0, &sample, 0).is_err() {
+                    let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    self.seen_keyframe = false;
+                    return None;
+                }
+
+                let mut decoded = None;
+                for _ in 0..4 {
+                    let mut out_sample: Option<IMFSample> = None;
+                    if !self.mft_provides_samples {
+                        let Ok(s) = MFCreateSample() else { break };
+                        let Ok(ob) = MFCreateMemoryBuffer(self.out_buf_size) else { break };
+                        if s.AddBuffer(&ob).is_err() {
+                            break;
+                        }
+                        out_sample = Some(s);
+                    }
+                    let mut odb = MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: std::mem::ManuallyDrop::new(out_sample),
+                        dwStatus: 0,
+                        pEvents: std::mem::ManuallyDrop::new(None),
+                    };
+                    let mut status = 0u32;
+                    let t_dec = std::time::Instant::now();
+                    let hr = self.mft.ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
+                    let dec_us = t_dec.elapsed().as_micros() as u64;
+                    let returned_sample = std::mem::ManuallyDrop::into_inner(odb.pSample);
+                    let _events = std::mem::ManuallyDrop::into_inner(odb.pEvents);
+
+                    match hr {
+                        Ok(()) => {
+                            let mut ok_this_sample = false;
+                            let mut copy_us = 0u64;
+                            if let Some(s) = returned_sample
+                                && let Ok(cbuf) = s.ConvertToContiguousBuffer()
+                            {
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut len: u32 = 0;
+                                if cbuf.Lock(&mut ptr, None, Some(&mut len)).is_ok()
+                                    && !ptr.is_null()
+                                    && len > 0
+                                {
+                                    let plane_h = self.coded_h.max(self.display_h);
+                                    let need = self
+                                        .stride
+                                        .saturating_mul(plane_h)
+                                        .saturating_add(self.stride.saturating_mul(plane_h / 2));
+                                    if (len as usize) >= need && self.stride >= self.display_w {
+                                        let t_cp = std::time::Instant::now();
+                                        let src = std::slice::from_raw_parts(ptr, need);
+                                        out_nv12.clear();
+                                        out_nv12.extend_from_slice(src);
+                                        copy_us = t_cp.elapsed().as_micros() as u64;
+                                        decoded = Some((
+                                            self.display_w as u16,
+                                            self.display_h as u16,
+                                            self.stride,
+                                            plane_h,
+                                        ));
+                                        ok_this_sample = true;
+                                    }
+                                    let _ = cbuf.Unlock();
+                                }
+                            }
+                            if ok_this_sample {
+                                self.dxva_lock_failures = 0;
+                                self.diag_frames += 1;
+                                self.diag_dec_us += dec_us;
+                                self.diag_dec_max_us = self.diag_dec_max_us.max(dec_us);
+                                self.diag_conv_us += copy_us;
+                                self.diag_conv_max_us = self.diag_conv_max_us.max(copy_us);
+                                self.diag_bytes += annex_b.len() as u64;
+                                let elapsed = self.diag_start.elapsed().as_secs_f32();
+                                if elapsed >= 1.0 {
+                                    let n = self.diag_frames.max(1) as f64;
+                                    let line = format!(
+                                        "mode=nv12 dxva={} fps={:.1} wh={}x{} stride={} coded_h={} dec_avg={:.2}ms dec_max={:.2}ms copy_avg={:.2}ms copy_max={:.2}ms mbps={:.2}\n",
+                                        self.using_dxva,
+                                        f64::from(self.diag_frames) / f64::from(elapsed),
+                                        self.display_w,
+                                        self.display_h,
+                                        self.stride,
+                                        self.coded_h,
+                                        (self.diag_dec_us as f64 / n) / 1000.0,
+                                        self.diag_dec_max_us as f64 / 1000.0,
+                                        (self.diag_conv_us as f64 / n) / 1000.0,
+                                        self.diag_conv_max_us as f64 / 1000.0,
+                                        (self.diag_bytes as f64 * 8.0 / f64::from(elapsed)) / 1_000_000.0,
+                                    );
+                                    let _ = std::fs::write(
+                                        std::env::temp_dir().join("elab_video_diag.txt"),
+                                        line,
+                                    );
+                                    self.diag_start = std::time::Instant::now();
+                                    self.diag_frames = 0;
+                                    self.diag_dec_us = 0;
+                                    self.diag_dec_max_us = 0;
+                                    self.diag_conv_us = 0;
+                                    self.diag_conv_max_us = 0;
+                                    self.diag_bytes = 0;
+                                }
+                            } else if self.using_dxva {
+                                self.dxva_lock_failures = self.dxva_lock_failures.saturating_add(1);
+                                if self.dxva_lock_failures >= 5 && self.fallback_to_cpu() {
+                                    return if is_keyframe {
+                                        self.decode_nv12(annex_b, true, out_nv12)
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if !self.configure_nv12_output() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(_) => break,
+                    }
+                }
+                decoded
+            }
+        }
     }
 
     /// Direct3D 11 VideoProcessor + VSync SwapChain presenter (`IDXGISwapChain::Present(1, 0)`).
@@ -605,6 +765,8 @@ mod win_impl {
         dst_h: u32,
         src_w: u32,
         src_h: u32,
+        src_tex_h: u32,
+        src_fmt: DXGI_FORMAT,
     }
 
     // SAFETY: Exclusively accessed on the helper's single UI thread inside `show_wnd_proc`.
@@ -668,13 +830,24 @@ mod win_impl {
                     dst_h: dh,
                     src_w: 0,
                     src_h: 0,
+                    src_tex_h: 0,
+                    src_fmt: DXGI_FORMAT_B8G8R8A8_UNORM,
                 })
             }
         }
 
-        fn ensure_pipeline(&mut self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
+        fn ensure_pipeline(
+            &mut self,
+            src_w: u32,
+            src_h: u32,
+            tex_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            fmt: DXGI_FORMAT,
+        ) -> bool {
             let dw = dst_w.max(1);
             let dh = dst_h.max(1);
+            let th = tex_h.max(src_h).max(1);
             unsafe {
                 if dw != self.dst_w || dh != self.dst_h {
                     self.out_view = None;
@@ -690,39 +863,47 @@ mod win_impl {
                     self.dst_w = dw;
                     self.dst_h = dh;
                 }
-                if self.src_tex.as_ref().is_none_or(|(w, h, _)| *w != src_w || *h != src_h) {
+                let src_changed = self.src_w != src_w
+                    || self.src_h != src_h
+                    || self.src_tex_h != th
+                    || self.src_fmt != fmt;
+                if src_changed {
                     self.in_view = None;
                     self.src_tex = None;
                     self.vp = None;
                     self.vp_enum = None;
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: src_w,
-                        Height: src_h,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Usage: D3D11_USAGE_DYNAMIC,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    // VideoProcessorInputView requires DEFAULT usage; stage via DYNAMIC -> DEFAULT.
-                    let mut dyn_tex: Option<ID3D11Texture2D> = None;
-                    if self.device.CreateTexture2D(&desc, None, Some(&mut dyn_tex)).is_err() {
-                        return false;
+                    if fmt == DXGI_FORMAT_B8G8R8A8_UNORM {
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: src_w,
+                            Height: th,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: fmt,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_DYNAMIC,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        // VideoProcessorInputView requires DEFAULT usage; stage via DYNAMIC -> DEFAULT.
+                        let mut dyn_tex: Option<ID3D11Texture2D> = None;
+                        if self.device.CreateTexture2D(&desc, None, Some(&mut dyn_tex)).is_err() {
+                            return false;
+                        }
+                        let Some(dyn_tex) = dyn_tex else { return false };
+                        self.src_tex = Some((src_w, th, dyn_tex));
                     }
-                    let Some(dyn_tex) = dyn_tex else { return false };
-                    self.src_tex = Some((src_w, src_h, dyn_tex));
                     self.src_w = src_w;
                     self.src_h = src_h;
+                    self.src_tex_h = th;
+                    self.src_fmt = fmt;
                 }
                 if self.vp.is_none() || self.vp_enum.is_none() || self.out_view.is_none() || self.in_view.is_none() {
                     let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                        InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+                        InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
                         InputWidth: src_w,
-                        InputHeight: src_h,
+                        InputHeight: th,
                         OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
                         OutputWidth: dw,
                         OutputHeight: dh,
@@ -751,16 +932,20 @@ mod win_impl {
                     {
                         return false;
                     }
-                    // Create DEFAULT GPU texture for VideoProcessorInputView
+                    // Create DEFAULT GPU texture for VideoProcessorInputView.
                     let gpu_desc = D3D11_TEXTURE2D_DESC {
                         Width: src_w,
-                        Height: src_h,
+                        Height: th,
                         MipLevels: 1,
                         ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Format: fmt,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                         Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        BindFlags: if fmt == DXGI_FORMAT_NV12 {
+                            0
+                        } else {
+                            D3D11_BIND_RENDER_TARGET.0 as u32
+                        },
                         CPUAccessFlags: 0,
                         MiscFlags: 0,
                     };
@@ -793,6 +978,50 @@ mod win_impl {
             }
         }
 
+        /// Uploads raw NV12 bytes directly into a `DXGI_FORMAT_NV12` GPU texture so the hardware
+        /// `ID3D11VideoProcessor` handles color conversion and scaling with zero CPU `nv12_to_bgra`.
+        pub fn upload_nv12(
+            &mut self,
+            src_w: u16,
+            src_h: u16,
+            stride: usize,
+            coded_h: usize,
+            nv12: &[u8],
+            dst: (i32, i32),
+        ) -> bool {
+            let (dst_w, dst_h) = dst;
+            let sw = u32::from(src_w);
+            let sh = u32::from(src_h);
+            let th = coded_h.max(sh as usize);
+            let need = stride.saturating_mul(th).saturating_add(stride.saturating_mul(th / 2));
+            if sw == 0 || sh == 0 || stride < (sw as usize) || nv12.len() < need {
+                return false;
+            }
+            if !self.ensure_pipeline(
+                sw,
+                sh,
+                th as u32,
+                dst_w.max(1) as u32,
+                dst_h.max(1) as u32,
+                DXGI_FORMAT_NV12,
+            ) {
+                return false;
+            }
+            unsafe {
+                let Some(in_view) = self.in_view.as_ref() else { return false };
+                let Ok(in_res) = in_view.GetResource() else { return false };
+                self.context.UpdateSubresource(
+                    &in_res,
+                    0,
+                    None,
+                    nv12.as_ptr().cast(),
+                    stride as u32,
+                    0,
+                );
+                true
+            }
+        }
+
         /// Uploads `bgra` (`src_w x src_h`) into the GPU staging texture so the caller can release
         /// any framebuffer mutex BEFORE running the VSync-blocking `present_uploaded` call.
         pub fn upload_bgra(
@@ -808,7 +1037,14 @@ mod win_impl {
             if sw == 0 || sh == 0 || bgra.len() != (sw as usize) * (sh as usize) * 4 {
                 return false;
             }
-            if !self.ensure_pipeline(sw, sh, dst_w.max(1) as u32, dst_h.max(1) as u32) {
+            if !self.ensure_pipeline(
+                sw,
+                sh,
+                sh,
+                dst_w.max(1) as u32,
+                dst_h.max(1) as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            ) {
                 return false;
             }
             unsafe {

@@ -485,7 +485,14 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             PipeCommand::ShowStart { width, height, windowed } => {
                                 SHOW_WINDOWED.store(windowed, Ordering::Relaxed);
                                 SHOW_D3D11_DISABLED.store(false, Ordering::Relaxed);
+                                SHOW_NV12_DISABLED.store(false, Ordering::Relaxed);
+                                SHOW_USE_NV12.store(false, Ordering::Release);
                                 SHOW_STAGING_STALE.store(false, Ordering::Release);
+                                if let Ok(mut nv) = SHOW_NV12.lock() {
+                                    nv.data.clear();
+                                    nv.width = 0;
+                                    nv.height = 0;
+                                }
                                 if let Ok(mut dec) = SHOW_H264_DEC.lock() {
                                     *dec = MfH264Decoder::new(width, height);
                                 }
@@ -501,33 +508,69 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                                 }
                             }
                             PipeCommand::ShowH264 { is_keyframe, data } => {
-                                // Decode into our thread-local buffer WITHOUT holding SHOW_FB so
-                                // the UI thread never blocks on H.264 decode or NV12->BGRA.
-                                let mut decoded: Option<(u16, u16)> = None;
-                                if let Ok(mut dec_slot) = SHOW_H264_DEC.lock() {
-                                    if dec_slot.is_none() {
-                                        let dims = SHOW_FB.lock().ok().map(|fb| (fb.width, fb.height));
-                                        if let Some((w, h)) = dims
-                                            && w > 0
-                                            && h > 0
-                                        {
-                                            *dec_slot = MfH264Decoder::new(w, h);
+                                // Prefer zero-CPU-conversion NV12 -> D3D11 VideoProcessor path.
+                                // Falls back to CPU `nv12_to_bgra` automatically if D3D11/NV12 fails.
+                                let use_nv12 = !SHOW_D3D11_DISABLED.load(Ordering::Relaxed)
+                                    && !SHOW_NV12_DISABLED.load(Ordering::Relaxed);
+                                if use_nv12 {
+                                    let mut decoded: Option<(u16, u16, usize, usize)> = None;
+                                    if let Ok(mut dec_slot) = SHOW_H264_DEC.lock() {
+                                        if dec_slot.is_none() {
+                                            let dims = SHOW_FB.lock().ok().map(|fb| (fb.width, fb.height));
+                                            if let Some((w, h)) = dims
+                                                && w > 0
+                                                && h > 0
+                                            {
+                                                *dec_slot = MfH264Decoder::new(w, h);
+                                            }
+                                        }
+                                        if let Some(dec) = dec_slot.as_mut() {
+                                            decoded = dec.decode_nv12(&data, is_keyframe, &mut h264_decode_buf);
                                         }
                                     }
-                                    if let Some(dec) = dec_slot.as_mut() {
-                                        decoded = dec.decode(&data, is_keyframe, &mut h264_decode_buf);
+                                    if let Some((w, h, stride, coded_h)) = decoded {
+                                        if let Ok(mut nv) = SHOW_NV12.lock() {
+                                            nv.width = w;
+                                            nv.height = h;
+                                            nv.stride = stride;
+                                            nv.coded_h = coded_h;
+                                            std::mem::swap(&mut nv.data, &mut h264_decode_buf);
+                                            SHOW_USE_NV12.store(true, Ordering::Release);
+                                            SHOW_STAGING_STALE.store(true, Ordering::Release);
+                                        }
+                                        let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
+                                        if !hwnd.0.is_null() {
+                                            let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_COMMIT, WPARAM(0), LPARAM(0));
+                                        }
                                     }
-                                }
-                                if let Some((w, h)) = decoded {
-                                    if let Ok(mut fb) = SHOW_FB.lock() {
-                                        fb.width = w;
-                                        fb.height = h;
-                                        std::mem::swap(&mut fb.bgra, &mut h264_decode_buf);
-                                        SHOW_STAGING_STALE.store(true, Ordering::Release);
+                                } else {
+                                    let mut decoded: Option<(u16, u16)> = None;
+                                    if let Ok(mut dec_slot) = SHOW_H264_DEC.lock() {
+                                        if dec_slot.is_none() {
+                                            let dims = SHOW_FB.lock().ok().map(|fb| (fb.width, fb.height));
+                                            if let Some((w, h)) = dims
+                                                && w > 0
+                                                && h > 0
+                                            {
+                                                *dec_slot = MfH264Decoder::new(w, h);
+                                            }
+                                        }
+                                        if let Some(dec) = dec_slot.as_mut() {
+                                            decoded = dec.decode(&data, is_keyframe, &mut h264_decode_buf);
+                                        }
                                     }
-                                    let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
-                                    if !hwnd.0.is_null() {
-                                        let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_COMMIT, WPARAM(0), LPARAM(0));
+                                    if let Some((w, h)) = decoded {
+                                        if let Ok(mut fb) = SHOW_FB.lock() {
+                                            fb.width = w;
+                                            fb.height = h;
+                                            std::mem::swap(&mut fb.bgra, &mut h264_decode_buf);
+                                            SHOW_USE_NV12.store(false, Ordering::Release);
+                                            SHOW_STAGING_STALE.store(true, Ordering::Release);
+                                        }
+                                        let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
+                                        if !hwnd.0.is_null() {
+                                            let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_COMMIT, WPARAM(0), LPARAM(0));
+                                        }
                                     }
                                 }
                             }
@@ -544,6 +587,7 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             }
                             PipeCommand::ShowCommit => {
                                 if commit_staging_to_front() {
+                                    SHOW_USE_NV12.store(false, Ordering::Release);
                                     let hwnd = HWND(SHOW_HWND.load(Ordering::SeqCst) as *mut _);
                                     if !hwnd.0.is_null() {
                                         let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_COMMIT, WPARAM(0), LPARAM(0));
@@ -552,6 +596,12 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                             }
                             PipeCommand::ShowStop => {
                                 h264_decode_buf = Vec::new();
+                                SHOW_USE_NV12.store(false, Ordering::Release);
+                                if let Ok(mut nv) = SHOW_NV12.lock() {
+                                    nv.data = Vec::new();
+                                    nv.width = 0;
+                                    nv.height = 0;
+                                }
                                 if broadcast_keep_awake {
                                     set_broadcast_keep_awake(false);
                                     broadcast_keep_awake = false;

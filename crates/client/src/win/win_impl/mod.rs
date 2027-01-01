@@ -213,6 +213,24 @@ static SHOW_FB: Mutex<ShowFrameBuffer> = Mutex::new(ShowFrameBuffer {
     height: 0,
     bgra: Vec::new(),
 });
+/// Raw NV12 frame from `MfH264Decoder::decode_nv12`, uploaded straight to D3D11 VideoProcessor
+/// without running CPU `nv12_to_bgra`.
+struct ShowNv12Buffer {
+    width: u16,
+    height: u16,
+    stride: usize,
+    coded_h: usize,
+    data: Vec<u8>,
+}
+static SHOW_NV12: Mutex<ShowNv12Buffer> = Mutex::new(ShowNv12Buffer {
+    width: 0,
+    height: 0,
+    stride: 0,
+    coded_h: 0,
+    data: Vec::new(),
+});
+static SHOW_USE_NV12: AtomicBool = AtomicBool::new(false);
+static SHOW_NV12_DISABLED: AtomicBool = AtomicBool::new(false);
 /// Windows Media Foundation H.264 Low-Latency decoder for teacher screen broadcast.
 static SHOW_H264_DEC: Mutex<Option<MfH264Decoder>> = Mutex::new(None);
 /// Direct3D 11 VideoProcessor + VSync SwapChain presenter (UI thread only).
