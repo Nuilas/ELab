@@ -5,9 +5,27 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.2.1] - 2027-01-01
+
+### Eklendi
+
+- Öğrencilere her boyutta dosya gönderilebiliyor ve süren gönderim durdurulabiliyor.
+- Öğretmen ekran yayını sırasında öğrenci bilgisayarlarının ve monitörlerinin uykuya geçmesi engelleniyor.
+- Uzaktan kontrolde öğretmenin panosundaki metin ve kod Ctrl+V ile doğrudan öğrenciye yapıştırılabiliyor.
+- Ayarlar MCP sekmesi ve sabit argümanlı mTLS komut çalıştırma eklendi.
+
+### Düzeltildi
+
+- Öğrenci ekran yayını D3D11 NV12 GPU hattı ve yavaş DXVA otomatik CPU çözme geçişiyle 60 FPS akıcı hale getirildi.
+- H.264 yayında düşen kare sonrası video alanındaki bozulmalar IDR keyframe bekleme kapısıyla giderildi.
+- Öğretmen ekran yayınında fare imleci öğrenci bilgisayarlarında görünüyor ve 30/60 FPS geçişi canlı uygulanıyor.
+- Uzaktan kontrolde yönetici yetkili pencerelere tıklama ve güncel bilgisayar adı gösterimi düzeltildi.
+- Kurulum sihirbazında varsayılan rol Öğrenci Bilgisayarı yapıldı; MCP kimlik doğrulama ve token gizleme düzeltildi.
+- Uykudan uyanan öğrenci bilgisayarı yeniden bağlanıyor; geniş ağlarda uyandırma paketi gerçek ağ adresine gönderiliyor.
+
 ### Çıkarıldı
 
-- H.264 gecikme ve kare düşüşü incelemesi için eklenen geçici teşhis dosyası sayaçları kaldırıldı.
+- Bir bilgisayarı izlerken veya kontrol ederken üstte çıkan durum şeridi ve KVKK ekran görüntüsü anahtarı kaldırıldı.
 
 ## [0.3.0-beta.20] - 2027-01-01
 
