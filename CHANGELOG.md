@@ -12,6 +12,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Ekran yayınında slayt veya sayfa değiştikten sonra önceki görüntünün kısa süre geri gelmesi ve yeni katılan öğrencide eski görüntünün kalması düzeltildi.
 - Ekran yayınında çok ayrıntılı bir sayfaya geçince öğrenci ekranında oluşabilen bozuk görüntü düzeltildi.
 - Ekran yayınında görüntü öğrenci ekranına bir kare daha erken ulaşıyor; öğretmenin yaptığı değişiklik daha az gecikmeyle görünüyor.
+- Ekran yayınında öğretmen yazarken veya fareyi gezdirirken öğrenci ekranındaki yazı artık bulanıklaşmıyor.
 
 ## [0.3.1-beta.1] - 2027-01-01
 
