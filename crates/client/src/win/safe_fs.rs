@@ -384,11 +384,17 @@ mod tests {
     }
 
     fn test_temp_root() -> PathBuf {
-        // Under SYSTEM runners, `std::env::temp_dir()` calls `GetTempPath2W` which returns
-        // `C:\Windows\SystemTemp` (rejected by `safe_fs`). Honor `TEMP` set by CI first.
-        std::env::var_os("TEMP")
+        // Under SYSTEM runners, `temp_dir()` points inside `C:\Windows` or `C:\ProgramData`,
+        // which `safe_fs` refuses by design. Fall back to `C:\elab-ci-temp` in tests only.
+        let root = std::env::var_os("TEMP")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let lower = root.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with(r"c:\windows") || lower.starts_with(r"c:\programdata") {
+            PathBuf::from(r"C:\elab-ci-temp")
+        } else {
+            root
+        }
     }
 
     #[test]

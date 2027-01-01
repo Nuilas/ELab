@@ -5,6 +5,16 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.15] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
+### Düzeltildi
+
+- Öğretmen ekran yayınında (DXGI, GDI ve ekran/pencere yakalama) öğretmenin fare imleci öğrenci bilgisayarlarında görünüyor.
+
 ## [0.3.0-beta.14] - 2027-01-01
 
 ### Eklendi

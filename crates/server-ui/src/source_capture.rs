@@ -573,6 +573,7 @@ mod win {
                 pool_size,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsCursorCaptureEnabled(true);
             session.StartCapture()?;
             Ok(Self { winrt_device, device, context, pool, session, pool_size, staging: None, unread: None })
         }
