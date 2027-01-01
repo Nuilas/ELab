@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.12] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ekran yayını H.264 karelerini CPU dönüşümü olmadan doğrudan D3D11 VideoProcessor NV12 hattından GPU üzerinde çiziyor.
+
 ## [0.3.0-beta.11] - 2027-01-01
 
 ### Eklendi

@@ -98,6 +98,8 @@ jobs:
         shell: pwsh
         env:
           ELAB_UPDATE_PUBKEY_HEX: ${{ secrets.ELAB_UPDATE_PUBKEY_HEX }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: .\build.ps1
 
       # Gizli anahtar yalnız ortam değişkeninden okunur (epkg CLI argümanı kabul etmez).
