@@ -5,6 +5,10 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Çıkarıldı
+
+- H.264 gecikme ve kare düşüşü incelemesi için eklenen geçici teşhis dosyası sayaçları kaldırıldı.
+
 ## [0.3.0-beta.20] - 2027-01-01
 
 ### Düzeltildi

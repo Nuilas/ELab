@@ -233,18 +233,6 @@ mod win_impl {
         out_buf_size: u32,
         seen_keyframe: bool,
         sample_idx: i64,
-        diag_start: std::time::Instant,
-        diag_frames: u32,
-        diag_in_frames: u32,
-        diag_need_more: u32,
-        diag_dec_us: u64,
-        diag_dec_max_us: u64,
-        diag_inp_us: u64,
-        diag_tot_us: u64,
-        diag_tot_max_us: u64,
-        diag_conv_us: u64,
-        diag_conv_max_us: u64,
-        diag_bytes: u64,
     }
 
     // SAFETY: Exclusively owned by the single helper pipe reader thread.
@@ -354,18 +342,6 @@ mod win_impl {
                     out_buf_size: 4 * 1024 * 1024,
                     seen_keyframe: false,
                     sample_idx: 0,
-                    diag_start: std::time::Instant::now(),
-                    diag_frames: 0,
-                    diag_in_frames: 0,
-                    diag_need_more: 0,
-                    diag_dec_us: 0,
-                    diag_dec_max_us: 0,
-                    diag_inp_us: 0,
-                    diag_tot_us: 0,
-                    diag_tot_max_us: 0,
-                    diag_conv_us: 0,
-                    diag_conv_max_us: 0,
-                    diag_bytes: 0,
                 };
                 let _ = dec.configure_nv12_output();
                 let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -477,7 +453,6 @@ mod win_impl {
                 let _ = sample.SetSampleTime(self.sample_idx * dur);
                 let _ = sample.SetSampleDuration(dur);
                 self.sample_idx = self.sample_idx.wrapping_add(1);
-                self.diag_in_frames += 1;
 
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -503,16 +478,13 @@ mod win_impl {
                         pEvents: std::mem::ManuallyDrop::new(None),
                     };
                     let mut status = 0u32;
-                    let t_dec = std::time::Instant::now();
                     let hr = self.mft.ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
-                    let dec_us = t_dec.elapsed().as_micros() as u64;
                     let returned_sample = std::mem::ManuallyDrop::into_inner(odb.pSample);
                     let _events = std::mem::ManuallyDrop::into_inner(odb.pEvents);
 
                     match hr {
                         Ok(()) => {
                             let mut ok_this_sample = false;
-                            let mut conv_us = 0u64;
                             if let Some(s) = returned_sample
                                 && let Ok(cbuf) = s.ConvertToContiguousBuffer()
                             {
@@ -523,7 +495,6 @@ mod win_impl {
                                     && len > 0
                                 {
                                     let slice = std::slice::from_raw_parts(ptr, len as usize);
-                                    let t_conv = std::time::Instant::now();
                                     if nv12_to_bgra(
                                         slice,
                                         self.stride,
@@ -535,47 +506,11 @@ mod win_impl {
                                         decoded_dims = Some((self.display_w as u16, self.display_h as u16));
                                         ok_this_sample = true;
                                     }
-                                    conv_us = t_conv.elapsed().as_micros() as u64;
                                     let _ = cbuf.Unlock();
                                 }
                             }
                             if ok_this_sample {
                                 self.dxva_lock_failures = 0;
-                                self.diag_frames += 1;
-                                self.diag_dec_us += dec_us;
-                                self.diag_dec_max_us = self.diag_dec_max_us.max(dec_us);
-                                self.diag_conv_us += conv_us;
-                                self.diag_conv_max_us = self.diag_conv_max_us.max(conv_us);
-                                self.diag_bytes += annex_b.len() as u64;
-                                let elapsed = self.diag_start.elapsed().as_secs_f32();
-                                if elapsed >= 1.0 {
-                                    let n = self.diag_frames.max(1) as f64;
-                                    let line = format!(
-                                        "dxva={} fps={:.1} wh={}x{} stride={} coded_h={} dec_avg={:.2}ms dec_max={:.2}ms conv_avg={:.2}ms conv_max={:.2}ms mbps={:.2}\n",
-                                        self.using_dxva,
-                                        f64::from(self.diag_frames) / f64::from(elapsed),
-                                        self.display_w,
-                                        self.display_h,
-                                        self.stride,
-                                        self.coded_h,
-                                        (self.diag_dec_us as f64 / n) / 1000.0,
-                                        self.diag_dec_max_us as f64 / 1000.0,
-                                        (self.diag_conv_us as f64 / n) / 1000.0,
-                                        self.diag_conv_max_us as f64 / 1000.0,
-                                        (self.diag_bytes as f64 * 8.0 / f64::from(elapsed)) / 1_000_000.0,
-                                    );
-                                    let _ = std::fs::write(
-                                        std::env::temp_dir().join("elab_video_diag.txt"),
-                                        line,
-                                    );
-                                    self.diag_start = std::time::Instant::now();
-                                    self.diag_frames = 0;
-                                    self.diag_dec_us = 0;
-                                    self.diag_dec_max_us = 0;
-                                    self.diag_conv_us = 0;
-                                    self.diag_conv_max_us = 0;
-                                    self.diag_bytes = 0;
-                                }
                             } else if self.using_dxva {
                                 self.dxva_lock_failures = self.dxva_lock_failures.saturating_add(1);
                                 if self.dxva_lock_failures >= 5 && self.fallback_to_cpu() {
@@ -592,10 +527,7 @@ mod win_impl {
                                 break;
                             }
                         }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            self.diag_need_more += 1;
-                            break;
-                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                         Err(_) => break,
                     }
                 }
@@ -636,15 +568,12 @@ mod win_impl {
                 let _ = sample.SetSampleTime(self.sample_idx * dur);
                 let _ = sample.SetSampleDuration(dur);
                 self.sample_idx = self.sample_idx.wrapping_add(1);
-                self.diag_in_frames += 1;
 
-                let t_inp = std::time::Instant::now();
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                     self.seen_keyframe = false;
                     return None;
                 }
-                self.diag_inp_us += t_inp.elapsed().as_micros() as u64;
 
                 let mut decoded = None;
                 for _ in 0..4 {
@@ -664,16 +593,13 @@ mod win_impl {
                         pEvents: std::mem::ManuallyDrop::new(None),
                     };
                     let mut status = 0u32;
-                    let t_dec = std::time::Instant::now();
                     let hr = self.mft.ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
-                    let dec_us = t_dec.elapsed().as_micros() as u64;
                     let returned_sample = std::mem::ManuallyDrop::into_inner(odb.pSample);
                     let _events = std::mem::ManuallyDrop::into_inner(odb.pEvents);
 
                     match hr {
                         Ok(()) => {
                             let mut ok_this_sample = false;
-                            let mut copy_us = 0u64;
                             if let Some(s) = returned_sample
                                 && let Ok(cbuf) = s.ConvertToContiguousBuffer()
                             {
@@ -689,11 +615,9 @@ mod win_impl {
                                         .saturating_mul(plane_h)
                                         .saturating_add(self.stride.saturating_mul(plane_h / 2));
                                     if (len as usize) >= need && self.stride >= self.display_w {
-                                        let t_cp = std::time::Instant::now();
                                         let src = std::slice::from_raw_parts(ptr, need);
                                         out_nv12.clear();
                                         out_nv12.extend_from_slice(src);
-                                        copy_us = t_cp.elapsed().as_micros() as u64;
                                         decoded = Some((
                                             self.display_w as u16,
                                             self.display_h as u16,
@@ -708,11 +632,6 @@ mod win_impl {
                             if ok_this_sample {
                                 let tot_us = t_tot.elapsed().as_micros() as u64;
                                 self.dxva_lock_failures = 0;
-                                self.diag_frames += 1;
-                                self.diag_dec_us += dec_us;
-                                self.diag_dec_max_us = self.diag_dec_max_us.max(dec_us);
-                                self.diag_tot_us += tot_us;
-                                self.diag_tot_max_us = self.diag_tot_max_us.max(tot_us);
                                 // Some older GPUs (e.g. Fermi GT 730 DXVA) stall 25-35 ms inside
                                 // `ConvertToContiguousBuffer`/`Lock`/`Unlock` while reporting fast
                                 // `ProcessOutput`. Auto-fallback to CPU decode (keeping GPU NV12
@@ -731,42 +650,6 @@ mod win_impl {
                                         self.dxva_slow_frames = 0;
                                     }
                                 }
-                                self.diag_conv_us += copy_us;
-                                self.diag_conv_max_us = self.diag_conv_max_us.max(copy_us);
-                                self.diag_bytes += annex_b.len() as u64;
-                                let elapsed = self.diag_start.elapsed().as_secs_f32();
-                                if elapsed >= 1.0 {
-                                    let n = self.diag_frames.max(1) as f64;
-                                    let line = format!(
-                                        "mode=nv12 dxva={} in_fps={:.1} fps={:.1} need_more={} inp_avg={:.2}ms dec_avg={:.2}ms copy_avg={:.2}ms tot_avg={:.2}ms tot_max={:.2}ms mbps={:.2}\n",
-                                        self.using_dxva,
-                                        f64::from(self.diag_in_frames) / f64::from(elapsed),
-                                        f64::from(self.diag_frames) / f64::from(elapsed),
-                                        self.diag_need_more,
-                                        (self.diag_inp_us as f64 / n) / 1000.0,
-                                        (self.diag_dec_us as f64 / n) / 1000.0,
-                                        (self.diag_conv_us as f64 / n) / 1000.0,
-                                        (self.diag_tot_us as f64 / n) / 1000.0,
-                                        self.diag_tot_max_us as f64 / 1000.0,
-                                        (self.diag_bytes as f64 * 8.0 / f64::from(elapsed)) / 1_000_000.0,
-                                    );
-                                    let _ = std::fs::write(
-                                        std::env::temp_dir().join("elab_video_diag.txt"),
-                                        line,
-                                    );
-                                    self.diag_start = std::time::Instant::now();
-                                    self.diag_frames = 0;
-                                    self.diag_in_frames = 0;
-                                    self.diag_need_more = 0;
-                                    self.diag_inp_us = 0;
-                                    self.diag_dec_us = 0;
-                                    self.diag_dec_max_us = 0;
-                                    self.diag_tot_us = 0;
-                                    self.diag_tot_max_us = 0;
-                                    self.diag_conv_us = 0;
-                                    self.diag_conv_max_us = 0;
-                                    self.diag_bytes = 0;
-                                }
                             } else if self.using_dxva {
                                 self.dxva_lock_failures = self.dxva_lock_failures.saturating_add(1);
                                 if self.dxva_lock_failures >= 5 && self.fallback_to_cpu() {
@@ -783,10 +666,7 @@ mod win_impl {
                                 break;
                             }
                         }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            self.diag_need_more += 1;
-                            break;
-                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                         Err(_) => break,
                     }
                 }
