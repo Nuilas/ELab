@@ -376,7 +376,7 @@ impl UiPipeHandle {
                         return;
                     }
                     let queued_h264 = q.iter().filter(|c| matches!(c, PipeCommand::ShowH264 { .. })).count();
-                    if queued_h264 >= 6 {
+                    if queued_h264 >= 18 {
                         self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
                         let _ = std::fs::write(
                             std::env::temp_dir().join("elab_pipe_drop.txt"),

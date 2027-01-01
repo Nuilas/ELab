@@ -322,33 +322,48 @@ pub(super) unsafe extern "system" fn show_wnd_proc(hwnd: HWND, msg: u32, wparam:
                 let mut uploaded_lb: Option<(i32, i32, i32, i32)> = None;
                 let try_nv12 =
                     SHOW_USE_NV12.load(Ordering::Acquire) && !SHOW_NV12_DISABLED.load(Ordering::Relaxed);
-                if try_nv12
-                    && let Ok(nv) = SHOW_NV12.lock()
-                    && nv.width > 0
-                    && nv.height > 0
-                    && !nv.data.is_empty()
-                    && let Ok(mut d3d_slot) = SHOW_D3D11.lock()
-                {
-                    if d3d_slot.is_none() {
-                        match D3D11Presenter::new(hwnd, dst_w as u32, dst_h as u32) {
-                            Some(p) => *d3d_slot = Some(p),
-                            None => SHOW_D3D11_DISABLED.store(true, Ordering::Relaxed),
-                        }
-                    }
-                    if let Some(p) = d3d_slot.as_mut() {
-                        if p.upload_nv12(
-                            nv.width, nv.height, nv.stride, nv.coded_h, &nv.data, (dst_w, dst_h),
-                        ) {
-                            uploaded_lb = Some(letterbox_rect(
-                                i32::from(nv.width),
-                                i32::from(nv.height),
-                                dst_w,
-                                dst_h,
-                            ));
+                if try_nv12 {
+                    // Swap out the latest NV12 frame under a nanosecond lock so `UpdateSubresource`
+                    // never blocks the H.264 decode / pipe-reader thread.
+                    let taken_nv12 = SHOW_NV12.lock().ok().and_then(|mut nv| {
+                        if nv.width > 0 && nv.height > 0 && !nv.data.is_empty() {
+                            Some((nv.width, nv.height, nv.stride, nv.coded_h, std::mem::take(&mut nv.data)))
                         } else {
-                            // Driver rejected DXGI_FORMAT_NV12 VideoProcessor input; fall back to CPU nv12_to_bgra.
-                            SHOW_NV12_DISABLED.store(true, Ordering::Relaxed);
-                            SHOW_USE_NV12.store(false, Ordering::Release);
+                            None
+                        }
+                    });
+                    if let Some((nw, nh, stride, coded_h, data)) = taken_nv12 {
+                        if let Ok(mut d3d_slot) = SHOW_D3D11.lock() {
+                            if d3d_slot.is_none() {
+                                match D3D11Presenter::new(hwnd, dst_w as u32, dst_h as u32) {
+                                    Some(p) => *d3d_slot = Some(p),
+                                    None => SHOW_D3D11_DISABLED.store(true, Ordering::Relaxed),
+                                }
+                            }
+                            if let Some(p) = d3d_slot.as_mut() {
+                                if p.upload_nv12(nw, nh, stride, coded_h, &data, (dst_w, dst_h)) {
+                                    uploaded_lb = Some(letterbox_rect(
+                                        i32::from(nw),
+                                        i32::from(nh),
+                                        dst_w,
+                                        dst_h,
+                                    ));
+                                } else {
+                                    // Driver rejected DXGI_FORMAT_NV12 VideoProcessor input; fall back to CPU nv12_to_bgra.
+                                    SHOW_NV12_DISABLED.store(true, Ordering::Relaxed);
+                                    SHOW_USE_NV12.store(false, Ordering::Release);
+                                }
+                            }
+                        }
+                        // Return the buffer allocation to `SHOW_NV12` only if no newer frame arrived yet.
+                        if let Ok(mut nv) = SHOW_NV12.lock()
+                            && nv.data.is_empty()
+                        {
+                            nv.data = data;
+                            nv.width = nw;
+                            nv.height = nh;
+                            nv.stride = stride;
+                            nv.coded_h = coded_h;
                         }
                     }
                 }

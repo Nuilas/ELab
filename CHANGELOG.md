@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.18] - 2027-01-01
+
+### Düzeltildi
+
+- H.264 boru hattında NV12 yükleme kilidi dışarı alındı ve kuyruk eşiği yükseltilerek 60 FPS yayında kare düşmesi ve takılma giderildi.
+
 ## [0.3.0-beta.17] - 2027-01-01
 
 ### Eklendi
