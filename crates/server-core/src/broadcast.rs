@@ -362,13 +362,12 @@ enum H264Step {
 /// What to encode this tick; `still_ticks` counts ticks without a change since the last keyframe.
 ///
 /// H.264 halves the colour resolution and has to fit a bit budget, which leaves small text hard to
-/// read. A picture that stands still (frozen, slide, document) therefore gets half a second of
-/// sharpening delta frames and after one second a lossless pass, repeated one second later and
-/// then every 10 s for PCs that lost packets. A moving picture gets a keyframe after `keyframe_ticks`,
-/// see [`KEYFRAME_INTERVAL_SECS`]. New PCs request their own keyframe. One second also
-/// keeps a blinking caret (~0.5 s) from triggering lossless passes.
+/// read. A picture that stands still (frozen, slide, document) therefore gets a few sharpening delta
+/// frames and after 0.3 s a lossless pass, repeated two seconds after the last change and then
+/// every 10 s for PCs that lost packets. A moving picture gets a keyframe after `keyframe_ticks`,
+/// see [`KEYFRAME_INTERVAL_SECS`]. New PCs request their own keyframe.
 ///
-/// A `calm` picture changes in a few tiles at most. It gets its lossless pass after the same second,
+/// A `calm` picture changes in a few tiles at most. It gets its lossless pass at the same time,
 /// and from then on its changes are sent as tiles.
 fn next_h264_step(
     (unchanged, calm): (bool, bool),
@@ -376,7 +375,7 @@ fn next_h264_step(
     (ticks_since_kf, keyframe_ticks): (u32, u32),
     fps: u32,
 ) -> H264Step {
-    if !calm || still_ticks < fps / 2 {
+    if !calm || still_ticks < first_pass(fps) {
         return if ticks_since_kf >= keyframe_ticks && (unchanged || !calm) {
             H264Step::Keyframe
         } else {
@@ -392,9 +391,15 @@ fn next_h264_step(
     }
 }
 
-/// Lossless passes of a calm picture: after one second, after two and then every 10 s.
+/// Ticks without motion before the first lossless pass: longer than the pause between two turns of
+/// the mouse wheel. Motion ends a running pass at once.
+fn first_pass(fps: u32) -> u32 {
+    fps * 3 / 10
+}
+
+/// Lossless passes of a calm picture: the first one, after two seconds and then every 10 s.
 fn lossless_due(still_ticks: u32, fps: u32) -> bool {
-    still_ticks == fps
+    still_ticks == first_pass(fps)
         || (still_ticks >= fps * 2 && (still_ticks - fps * 2).is_multiple_of(fps * 10))
 }
 
@@ -1520,7 +1525,7 @@ mod tests {
 
         assert_eq!(tick(), Some(1));
         let sharpening = (0..29).filter(|_| tick().is_some()).count();
-        assert_eq!(sharpening, 15);
+        assert_eq!(sharpening, 9);
         assert_eq!(tick(), None);
         *shown.lock().unwrap() = (2, 9);
         assert_eq!(tick(), Some(9));
@@ -1539,10 +1544,10 @@ mod tests {
         let fps = 30;
         // Keyframe just sent, picture never changes again.
         let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step((true, true), t, (t, fps), fps)).collect();
-        assert!(steps[..15].iter().all(|s| *s == H264Step::Delta));
+        assert!(steps[..9].iter().all(|s| *s == H264Step::Delta));
         let lossless: Vec<_> =
             (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
-        assert_eq!(lossless, [30, 60, 360]);
+        assert_eq!(lossless, [9, 60, 360]);
         assert!(!steps.contains(&H264Step::Keyframe));
         // Moving pictures get their keyframe on time.
         assert_eq!(next_h264_step((false, false), 0, (fps * 4 - 1, fps * 4), fps), H264Step::Delta);
@@ -1591,17 +1596,17 @@ mod tests {
             assert_eq!(sent(1), [1]);
             shown.store(2, Ordering::Relaxed);
             assert_eq!(sent(1), [2]);
-            // 15 sharpening frames and the lossless passes after one and two seconds.
-            assert_eq!(sent(70), [2; 17]);
+            // 9 sharpening frames and the lossless passes after 0.3 and two seconds.
+            assert_eq!(sent(70), [2; 11]);
             // A student who joins now gets the same picture.
             refresh.store(true, Ordering::Relaxed);
-            assert_eq!(sent(40), [2; 17]);
+            assert_eq!(sent(40), [2; 11]);
             if let Some(f) = &freeze {
                 shown.store(3, Ordering::Relaxed);
                 f.freeze();
                 assert_eq!(sent(1), [3]);
                 shown.store(4, Ordering::Relaxed);
-                assert_eq!(sent(40), [3; 16]);
+                assert_eq!(sent(40), [3; 10]);
             }
         }
     }
@@ -1724,7 +1729,7 @@ mod tests {
             }
         };
 
-        // A letter every 8 ticks: video for the first second, then lossless in a pause.
+        // A letter every 8 ticks: video until the first lossless pass, then tiles.
         let mut all = Vec::new();
         for i in 0..60u8 {
             if i % 8 == 1 {
@@ -1732,9 +1737,8 @@ mod tests {
             }
             all.push(tick());
         }
-        assert!(all[..30].iter().all(|t| t.1 == 0));
         let first = all.iter().position(|t| t.1 > 0).unwrap();
-        assert!((30..33).contains(&first), "{first}");
+        assert!((9..12).contains(&first), "{first}");
         // 256 tiles, spread over ticks that still send every new letter.
         assert!(all[first..].iter().all(|t| !t.0 && t.1 <= 140));
         assert!(all[first + 2..].iter().all(|t| t.2));
