@@ -369,6 +369,16 @@ fn cursor_frame_stamp(base_stamp: u64, cursor_sig: u64) -> u64 {
     s
 }
 
+/// Size of a cursor in the broadcast picture: shrunk like the screen, but never below 32 pixels
+/// (or its own size, if that is smaller) so that it stays easy to see.
+#[cfg(windows)]
+fn cursor_size_in_frame(native: i32, dst: i32, raw: i32) -> i32 {
+    let scaled = i64::from(native) * i64::from(dst) / i64::from(raw);
+    (scaled as i32).max(native.min(32))
+}
+
+/// Draws the cursor on black and on white, which shows what it does to any background. Old cursors
+/// (text beam, cross, many hands) have no alpha channel, they only mask and invert the screen.
 #[cfg(windows)]
 fn draw_cursor_on_frame(
     out: &mut CapturedFrame,
@@ -378,8 +388,8 @@ fn draw_cursor_on_frame(
 ) {
     use std::ffi::c_void;
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetIconInfo, ICONINFO};
 
@@ -392,39 +402,55 @@ fn draw_cursor_on_frame(
         return;
     }
 
-    // SAFETY: `ICONINFO` bitmaps are deleted before returning; the 32x32 DIB section is our own
-    // memory buffer and is unmapped/deleted before this function returns.
+    // SAFETY: the `ICONINFO` bitmaps are ours and deleted before returning; `BITMAP` is a valid local
+    // of the given size. The DIB section is our own memory, `cw * 2 * ch` pixels of four bytes, and
+    // is not used after it is deleted.
     unsafe {
         let mut ii = ICONINFO::default();
-        let (hot_x, hot_y) = if GetIconInfo(hicon, &mut ii).is_ok() {
-            if !ii.hbmColor.0.is_null() {
-                let _ = DeleteObject(ii.hbmColor.into());
-            }
-            if !ii.hbmMask.0.is_null() {
-                let _ = DeleteObject(ii.hbmMask.into());
-            }
-            (ii.xHotspot as i32, ii.yHotspot as i32)
-        } else {
-            (0, 0)
-        };
-
-        let cx = ((i64::from(screen_x) * i64::from(dst_w)) / i64::from(raw_w)) as i32 - hot_x;
-        let cy = ((i64::from(screen_y) * i64::from(dst_h)) / i64::from(raw_h)) as i32 - hot_y;
-
-        const CW: i32 = 32;
-        const CH: i32 = 32;
-        if cx + CW <= 0 || cy + CH <= 0 || cx >= dst_w || cy >= dst_h {
+        if GetIconInfo(hicon, &mut ii).is_err() {
             return;
         }
+        let has_color = !ii.hbmColor.0.is_null();
+        let mut shape = BITMAP::default();
+        let known = GetObjectW(
+            if has_color { ii.hbmColor.into() } else { ii.hbmMask.into() },
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut shape).cast()),
+        ) != 0;
+        if has_color {
+            let _ = DeleteObject(ii.hbmColor.into());
+        }
+        if !ii.hbmMask.0.is_null() {
+            let _ = DeleteObject(ii.hbmMask.into());
+        }
+        // Without a colour bitmap the mask holds two pictures, one above the other.
+        let (native_w, native_h) =
+            (shape.bmWidth, if has_color { shape.bmHeight } else { shape.bmHeight / 2 });
+        if !known || !(1..=512).contains(&native_w) || !(1..=512).contains(&native_h) {
+            return;
+        }
+        let cw = cursor_size_in_frame(native_w, dst_w, raw_w);
+        let ch = cursor_size_in_frame(native_h, dst_h, raw_h);
+        let place = |at: i32, dst: i32, raw: i32, hot: u32, size: i32, native: i32| {
+            let hot = i64::from(hot) * i64::from(size) / i64::from(native);
+            (i64::from(at) * i64::from(dst) / i64::from(raw) - hot) as i32
+        };
+        let cx = place(screen_x, dst_w, raw_w, ii.xHotspot, cw, native_w);
+        let cy = place(screen_y, dst_h, raw_h, ii.yHotspot, ch, native_h);
+        if cx + cw <= 0 || cy + ch <= 0 || cx >= dst_w || cy >= dst_h {
+            return;
+        }
+
         let hdc = CreateCompatibleDC(None);
         if hdc.0.is_null() {
             return;
         }
+        // Left half black, right half white.
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: CW,
-                biHeight: -CH,
+                biWidth: cw * 2,
+                biHeight: -ch,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -443,42 +469,51 @@ fn draw_cursor_on_frame(
             return;
         }
         let old = SelectObject(hdc, hbm.into());
-        let icon_bytes = (CW * CH * 4) as usize;
-        std::ptr::write_bytes(bits.cast::<u8>(), 0, icon_bytes);
-        let _ = DrawIconEx(hdc, 0, 0, hicon, CW, CH, 0, None, DI_NORMAL);
+        let half = cw as usize * 4;
+        let bytes = half * 2 * ch as usize;
+        for row in 0..ch as usize {
+            let row = bits.cast::<u8>().add(row * half * 2);
+            std::ptr::write_bytes(row, 0, half);
+            std::ptr::write_bytes(row.add(half), 255, half);
+        }
+        let drawn = DrawIconEx(hdc, 0, 0, hicon, cw, ch, 0, None, DI_NORMAL).is_ok()
+            && DrawIconEx(hdc, cw, 0, hicon, cw, ch, 0, None, DI_NORMAL).is_ok();
         let _ = GdiFlush();
-
-        let src = std::slice::from_raw_parts(bits.cast::<u8>(), icon_bytes);
-        for iy in 0..CH {
-            let dy = cy + iy;
-            if dy < 0 || dy >= dst_h {
-                continue;
-            }
-            for ix in 0..CW {
-                let dx = cx + ix;
-                if dx < 0 || dx >= dst_w {
+        if drawn {
+            let src = std::slice::from_raw_parts(bits.cast::<u8>(), bytes);
+            for (y, row) in (cy..).zip(src.chunks_exact(half * 2)) {
+                if !(0..dst_h).contains(&y) {
                     continue;
                 }
-                let si = ((iy * CW + ix) * 4) as usize;
-                let a = src[si + 3] as u32;
-                let di = ((dy * dst_w + dx) * 4) as usize;
-                if a == 255 {
-                    out.bgra[di] = src[si];
-                    out.bgra[di + 1] = src[si + 1];
-                    out.bgra[di + 2] = src[si + 2];
-                    out.bgra[di + 3] = 255;
-                } else if a > 0 {
-                    let inv = 255 - a;
-                    out.bgra[di] = ((src[si] as u32 * a + out.bgra[di] as u32 * inv) / 255) as u8;
-                    out.bgra[di + 1] = ((src[si + 1] as u32 * a + out.bgra[di + 1] as u32 * inv) / 255) as u8;
-                    out.bgra[di + 2] = ((src[si + 2] as u32 * a + out.bgra[di + 2] as u32 * inv) / 255) as u8;
-                    out.bgra[di + 3] = 255;
+                let (black, white) = row.split_at(half);
+                let pixels = black.as_chunks::<4>().0.iter().zip(white.as_chunks::<4>().0);
+                for (x, (black, white)) in (cx..).zip(pixels) {
+                    if (0..dst_w).contains(&x) {
+                        let at = ((y * dst_w + x) * 4) as usize;
+                        put_cursor_pixel(&mut out.bgra[at..at + 3], black, white);
+                    }
                 }
             }
         }
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(hdc);
+    }
+}
+
+/// `black` and `white`: the cursor's pixel drawn on a black and on a white background.
+#[cfg(windows)]
+fn put_cursor_pixel(px: &mut [u8], black: &[u8; 4], white: &[u8; 4]) {
+    // Inverting hides the cursor on medium grey: use the colour that stands out instead.
+    let inverts = (0..3).all(|c| white[c] < black[c]);
+    let bright = px.iter().map(|c| u32::from(*c)).sum::<u32>() >= 3 * 128;
+    for c in 0..3 {
+        px[c] = if inverts {
+            if bright { 0 } else { 255 }
+        } else {
+            let (b, w, under) = (i32::from(black[c]), i32::from(white[c]), i32::from(px[c]));
+            (b + under * (w - b) / 255).clamp(0, 255) as u8
+        };
     }
 }
 
@@ -665,6 +700,10 @@ pub fn known_folder(_kind: elab_proto::validate::ProfileShortcut) -> Option<Stri
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HCURSOR, HICON, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
+        IDC_SIZEALL, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, LoadCursorW,
+    };
 
     /// All four neighbours with 16-bit weights, one channel at a time.
     fn reference(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize)) -> Vec<u8> {
@@ -684,6 +723,56 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A 200x200 picture of one colour with the cursor pointing at its middle.
+    fn with_cursor(cursor: HCURSOR, colour: u8, screen: i32) -> CapturedFrame {
+        let mut frame = CapturedFrame { width: 200, height: 200, bgra: vec![colour; 200 * 200 * 4], stamp: 0 };
+        draw_cursor_on_frame(&mut frame, screen, screen, Some((HICON(cursor.0), screen / 2, screen / 2)));
+        frame
+    }
+
+    fn changed(frame: &CapturedFrame, colour: u8) -> usize {
+        frame.bgra.as_chunks::<4>().0.iter().filter(|px| px[..3] != [colour; 3]).count()
+    }
+
+    #[test]
+    fn every_windows_cursor_is_visible_on_any_background() {
+        let all = [
+            ("ok", IDC_ARROW), ("metin", IDC_IBEAM), ("el", IDC_HAND), ("bekle", IDC_WAIT),
+            ("artı", IDC_CROSS), ("yasak", IDC_NO), ("taşı", IDC_SIZEALL), ("yatay", IDC_SIZEWE),
+            ("dikey", IDC_SIZENS), ("çapraz", IDC_SIZENWSE), ("yardım", IDC_HELP), ("meşgul", IDC_APPSTARTING),
+        ];
+        let mut hidden = Vec::new();
+        for (name, id) in all {
+            let cursor = unsafe { LoadCursorW(None, id) }.unwrap();
+            for colour in [0, 128, 255] {
+                let n = changed(&with_cursor(cursor, colour, 200), colour);
+                // Less than half of the picture: no black box around it either.
+                if !(20..2_500).contains(&n) {
+                    hidden.push((name, colour, n));
+                }
+            }
+        }
+        assert!(hidden.is_empty(), "{hidden:?}");
+    }
+
+    #[test]
+    fn cursor_points_at_the_same_place_on_every_screen_size() {
+        let cross = unsafe { LoadCursorW(None, IDC_CROSS) }.unwrap();
+        for screen in [200, 267, 400] {
+            let frame = with_cursor(cross, 255, screen);
+            let at: Vec<i32> = (0..200 * 200).filter(|i| frame.bgra[*i as usize * 4] != 255).collect();
+            let middle = |v: &dyn Fn(i32) -> i32| {
+                let (lo, hi) = (at.iter().map(|i| v(*i)).min().unwrap(), at.iter().map(|i| v(*i)).max().unwrap());
+                (lo + hi) / 2
+            };
+            assert!((97..=103).contains(&middle(&|i| i % 200)), "{screen}");
+            assert!((97..=103).contains(&middle(&|i| i / 200)), "{screen}");
+        }
+        // 96 pixels on a 4K screen look like 48 in the broadcast, a normal cursor keeps its size.
+        assert_eq!(cursor_size_in_frame(96, 1920, 3840), 48);
+        assert_eq!(cursor_size_in_frame(32, 1920, 2560), 32);
     }
 
     #[test]

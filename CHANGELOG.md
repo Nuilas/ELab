@@ -19,6 +19,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 - Ekran yayınında kaydırılan yazılar ve hareketli görüntüler daha net, gecikme daha düşük.
 - Ekran yayınında kaydırma durunca yazı iki kat çabuk tam netleşiyor.
 - Ekran yayını ekran kartı kullanan öğrenci bilgisayarlarında daha çabuk çözülüp gösteriliyor.
+- Ekran yayınında fare imleci metin, artı veya el gibi başka bir biçime geçince öğrenci ekranında kaybolmuyor.
 
 ## [0.3.1-beta.1] - 2027-01-01
 
