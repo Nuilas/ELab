@@ -331,7 +331,11 @@ enum H264Step {
 /// keeps a blinking caret (~0.5 s) from triggering lossless passes.
 fn next_h264_step(unchanged: bool, still_ticks: u32, ticks_since_kf: u32, fps: u32) -> H264Step {
     if !unchanged || still_ticks < fps / 2 {
-        return if ticks_since_kf >= fps { H264Step::Keyframe } else { H264Step::Delta };
+        return if ticks_since_kf >= fps.saturating_mul(2) {
+            H264Step::Keyframe
+        } else {
+            H264Step::Delta
+        };
     }
     let lossless = still_ticks == fps
         || (still_ticks >= fps * 2 && (still_ticks - fps * 2).is_multiple_of(fps * 10));
@@ -509,7 +513,7 @@ impl BroadcastEncoderState {
             h264_enc: None,
             h264_frame: EncodedVideoFrame::default(),
             h264_frame_id: 1,
-            h264_ticks_since_kf: target_fps,
+            h264_ticks_since_kf: target_fps.saturating_mul(2),
             h264_still_ticks: 0,
             still_pass: false,
             target_fps,
@@ -533,7 +537,7 @@ impl BroadcastEncoderState {
             self.target_fps = fps;
             // Rebuild H.264 encoder on the next frame with the new rate/GOP settings.
             self.h264_enc = None;
-            self.h264_ticks_since_kf = fps;
+            self.h264_ticks_since_kf = fps.saturating_mul(2);
         }
     }
 
@@ -964,7 +968,7 @@ pub fn start_broadcast_sender(
                         if enc.still_pass && sent.is_multiple_of(STILL_BURST_PACKETS) {
                             let bursts = (sent / STILL_BURST_PACKETS) as u32;
                             tokio::time::sleep_until(pass_start + STILL_BURST_INTERVAL * bursts).await;
-                        } else if sent.is_multiple_of(64) {
+                        } else if sent.is_multiple_of(32) {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -1141,9 +1145,9 @@ mod tests {
             (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
         assert_eq!(lossless, [30, 60, 360]);
         assert!(!steps.contains(&H264Step::Keyframe));
-        // Moving pictures keep the one-second recovery interval.
-        assert_eq!(next_h264_step(false, 0, fps - 1, fps), H264Step::Delta);
-        assert_eq!(next_h264_step(false, 0, fps, fps), H264Step::Keyframe);
+        // Moving pictures keep the two-second recovery interval.
+        assert_eq!(next_h264_step(false, 0, fps * 2 - 1, fps), H264Step::Delta);
+        assert_eq!(next_h264_step(false, 0, fps * 2, fps), H264Step::Keyframe);
     }
 
     #[test]

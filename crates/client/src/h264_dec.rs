@@ -1062,7 +1062,8 @@ mod win_impl {
                 if !blt_ok {
                     return false;
                 }
-                self.swap_chain.Present(1, Default::default()).is_ok()
+                // Present immediately (no VSync wait) to shave 0-16.6 ms of display latency.
+                self.swap_chain.Present(0, Default::default()).is_ok()
             }
         }
     }

@@ -332,7 +332,11 @@ pub struct H264Reassembler {
     is_keyframe: bool,
     chunk_total: u16,
     received_count: u16,
-    chunks: Vec<Option<Vec<u8>>>,
+    /// Flat reusable staging buffer indexed by `chunk_idx * MAX_SINGLE_MTU_PAYLOAD`.
+    /// Eliminates per-chunk heap allocations across 60 FPS video frames.
+    slot_buf: Vec<u8>,
+    /// Stored byte length for each chunk slot; `0` means not yet received.
+    slot_lens: Vec<u16>,
 }
 
 impl H264Reassembler {
@@ -345,7 +349,7 @@ impl H264Reassembler {
         self.is_keyframe = false;
         self.chunk_total = 0;
         self.received_count = 0;
-        self.chunks.clear();
+        self.slot_lens.clear();
     }
 
     /// Pushes one authenticated H.264 chunk. Returns `Some((is_keyframe, full_annex_b_bytes))`
@@ -358,52 +362,76 @@ impl H264Reassembler {
         is_keyframe: bool,
         data: Vec<u8>,
     ) -> Option<(bool, Vec<u8>)> {
+        self.push_slice(frame_id, chunk_idx, chunk_total, is_keyframe, &data)
+    }
+
+    /// Zero-slot-allocation variant of [`Self::push`] that copies directly into a reusable flat
+    /// staging buffer.
+    pub fn push_slice(
+        &mut self,
+        frame_id: u16,
+        chunk_idx: u16,
+        chunk_total: u16,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Option<(bool, Vec<u8>)> {
         if chunk_total == 0
             || chunk_total > MAX_H264_CHUNKS_PER_FRAME
             || chunk_idx >= chunk_total
             || data.is_empty()
+            || data.len() > MAX_SINGLE_MTU_PAYLOAD
         {
             return None;
         }
-        if let Some(cur) = self.active_frame {
+        let need_reset = if let Some(cur) = self.active_frame {
             if frame_id != cur {
                 // Wrapping u16 order check: ignore late chunks from older frames.
                 let ahead = frame_id.wrapping_sub(cur);
                 if ahead == 0 || ahead >= 32_768 {
                     return None;
                 }
-                self.active_frame = Some(frame_id);
-                self.is_keyframe = is_keyframe;
-                self.chunk_total = chunk_total;
-                self.received_count = 0;
-                self.chunks.clear();
-                self.chunks.resize(usize::from(chunk_total), None);
+                true
             } else if chunk_total != self.chunk_total {
                 return None;
+            } else {
+                false
             }
         } else {
+            true
+        };
+        if need_reset {
             self.active_frame = Some(frame_id);
             self.is_keyframe = is_keyframe;
             self.chunk_total = chunk_total;
             self.received_count = 0;
-            self.chunks.clear();
-            self.chunks.resize(usize::from(chunk_total), None);
+            let count = usize::from(chunk_total);
+            self.slot_lens.clear();
+            self.slot_lens.resize(count, 0);
+            let required = count * MAX_SINGLE_MTU_PAYLOAD;
+            if self.slot_buf.len() < required {
+                self.slot_buf.resize(required, 0);
+            }
         }
 
-        let slot = self.chunks.get_mut(usize::from(chunk_idx))?;
-        if slot.is_none() {
-            *slot = Some(data);
+        let idx = usize::from(chunk_idx);
+        if self.slot_lens[idx] == 0 {
+            let off = idx * MAX_SINGLE_MTU_PAYLOAD;
+            self.slot_buf[off..off + data.len()].copy_from_slice(data);
+            self.slot_lens[idx] = data.len() as u16;
             self.received_count += 1;
         }
         if self.received_count == self.chunk_total {
-            let total_len: usize = self.chunks.iter().filter_map(|c| c.as_ref().map(Vec::len)).sum();
+            let count = usize::from(self.chunk_total);
+            let total_len: usize = self.slot_lens[..count].iter().map(|&l| usize::from(l)).sum();
             let mut full = Vec::with_capacity(total_len);
-            for part in self.chunks.drain(..).flatten() {
-                full.extend_from_slice(&part);
+            for (i, &len) in self.slot_lens[..count].iter().enumerate() {
+                let off = i * MAX_SINGLE_MTU_PAYLOAD;
+                full.extend_from_slice(&self.slot_buf[off..off + usize::from(len)]);
             }
             let kf = self.is_keyframe;
             self.received_count = 0;
             self.chunk_total = 0;
+            self.slot_lens.clear();
             return Some((kf, full));
         }
         None

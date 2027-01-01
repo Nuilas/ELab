@@ -39,8 +39,13 @@ fn hash(domain: &[u8], parts: [&[u8]; 2]) -> Node {
     out
 }
 
-fn root_message(root: &Node) -> Vec<u8> {
-    [ROOT_DOMAIN, root].concat()
+const ROOT_MSG_LEN: usize = ROOT_DOMAIN.len() + NODE_LEN;
+
+fn root_message(root: &Node) -> [u8; ROOT_MSG_LEN] {
+    let mut msg = [0u8; ROOT_MSG_LEN];
+    msg[..ROOT_DOMAIN.len()].copy_from_slice(ROOT_DOMAIN);
+    msg[ROOT_DOMAIN.len()..].copy_from_slice(root);
+    msg
 }
 
 /// Teacher side. The key lives only as long as one broadcast.

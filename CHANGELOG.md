@@ -5,6 +5,13 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.1-beta.1] - 2027-01-01
+
+### Düzeltildi
+
+- Ekran yayınında anında çizim ve 2 saniyelik anahtar kare aralığıyla gecikme ile bant genişliği düşürüldü.
+- Yayın imzalamada yığınsız mesaj ve H.264 birleştirmede yeniden kullanılan tampon eklendi.
+
 ## [0.3.0] - 2027-01-01
 
 ### Eklendi

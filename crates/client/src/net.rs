@@ -2050,7 +2050,7 @@ async fn run_multicast_receiver(
                             ..
                         } => {
                             if let Some((kf, full_au)) =
-                                h264_reasm.push(frame_id, chunk_idx, chunk_total, is_keyframe, data)
+                                h264_reasm.push_slice(frame_id, chunk_idx, chunk_total, is_keyframe, &data)
                             {
                                 let jumped = last_h264_frame_id
                                     .is_some_and(|prev| frame_id != prev.wrapping_add(1));
