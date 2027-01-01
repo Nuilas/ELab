@@ -2035,6 +2035,10 @@ async fn run_multicast_receiver(
     let mut h264_reasm = elab_stream::H264Reassembler::new();
     let mut last_h264_frame_id: Option<u16> = None;
     let mut h264_awaiting_keyframe = true;
+    let mut diag_t = std::time::Instant::now();
+    let mut diag_ok = 0u32;
+    let mut diag_jump = 0u32;
+    let mut diag_wait = 0u32;
     let mut buf = vec![0u8; 65_535];
     loop {
         match sock.recv_from(&mut buf).await {
@@ -2057,8 +2061,24 @@ async fn run_multicast_receiver(
                                 if kf {
                                     h264_awaiting_keyframe = false;
                                 } else if jumped || h264_awaiting_keyframe {
+                                    if jumped {
+                                        diag_jump += 1;
+                                    } else {
+                                        diag_wait += 1;
+                                    }
                                     h264_awaiting_keyframe = true;
                                     continue;
+                                }
+                                diag_ok += 1;
+                                if diag_t.elapsed().as_secs_f32() >= 1.0 {
+                                    let _ = std::fs::write(
+                                        std::env::temp_dir().join("elab_net_diag.txt"),
+                                        format!("ok={diag_ok} jump={diag_jump} wait={diag_wait}\n"),
+                                    );
+                                    diag_t = std::time::Instant::now();
+                                    diag_ok = 0;
+                                    diag_jump = 0;
+                                    diag_wait = 0;
                                 }
                                 last_h264_frame_id = Some(frame_id);
                                 ui_pipe.send(&PipeCommand::ShowH264 {

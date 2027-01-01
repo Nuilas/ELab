@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.17] - 2027-01-01
+
+### Eklendi
+
+- Öğrenci ağ ve boru hattı kuyruklarında H.264 kare düşüşünü sayan geçici teşhis sayaçları eklendi.
+
 ## [0.3.0-beta.16] - 2027-01-01
 
 ### Düzeltildi
