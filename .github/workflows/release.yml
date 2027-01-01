@@ -28,7 +28,7 @@ jobs:
         (contains(github.ref_name, '-beta.') && needs.approve-stable.result == 'skipped') ||
         (!contains(github.ref_name, '-beta.') && needs.approve-stable.result == 'success')
       ) }}
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64, openrunner]
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,8 +125,16 @@ jobs:
           $ver = $env:ELAB_VERSION
           if (-not (Test-Path "dist\ELab-Client-${ver}.epkg")) { throw "gömülecek istemci paketi yok" }
           $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-          $iscc = Join-Path $pf86 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 bulunamadı: $iscc" }
+          $candidates = @(
+            $(if ($pf86) { Join-Path $pf86 'Inno Setup 6\ISCC.exe' }),
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe' }),
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $candidates) {
+            $candidates = Get-ChildItem 'C:\Users\*\AppData\Local\Programs\Inno Setup 6\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          }
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup 6 bulunamadı." }
           & $iscc "/DMyAppVersion=$ver" "/DMyAppNumVersion=$env:ELAB_NUM_VERSION" installer\ELab.iss
           if ($LASTEXITCODE -ne 0) { throw "kurulum dosyası derlenemedi" }
           if (-not (Test-Path 'dist\ELab-Setup.exe')) { throw 'dist\ELab-Setup.exe üretilmedi' }
