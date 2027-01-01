@@ -98,9 +98,13 @@ jobs:
         shell: pwsh
         env:
           ELAB_UPDATE_PUBKEY_HEX: ${{ secrets.ELAB_UPDATE_PUBKEY_HEX }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: .\build.ps1
+        run: |
+          if ($env:TEMP -match '^C:\\(Windows|ProgramData)') {
+            New-Item -ItemType Directory -Force -Path 'C:\elab-ci-temp' | Out-Null
+            $env:TEMP = 'C:\elab-ci-temp'
+            $env:TMP = 'C:\elab-ci-temp'
+          }
+          .\build.ps1
 
       # Gizli anahtar yalnız ortam değişkeninden okunur (epkg CLI argümanı kabul etmez).
       # İstemci paketi Inno'dan ÖNCE imzalanır: kurulum onu {app}\elab-client.epkg olarak
