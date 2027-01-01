@@ -8,7 +8,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -331,26 +331,24 @@ enum H264Step {
 /// keeps a blinking caret (~0.5 s) from triggering lossless passes.
 ///
 /// A `calm` picture changes in a few tiles at most. It gets its lossless pass after the same second,
-/// and from then on its changes are sent as tiles. A pass holds up new pictures for up to half a
-/// second, so it waits for a short pause (`quiet_ticks` without any change) in the typing.
+/// and from then on its changes are sent as tiles.
 fn next_h264_step(
-    calm: bool,
-    quiet_ticks: u32,
+    (unchanged, calm): (bool, bool),
     still_ticks: u32,
     ticks_since_kf: u32,
     fps: u32,
 ) -> H264Step {
     if !calm || still_ticks < fps / 2 {
         // One second, like the encoder's own GOP: a student who lost a packet waits this long.
-        return if ticks_since_kf >= fps && (quiet_ticks > 0 || !calm) {
+        return if ticks_since_kf >= fps && (unchanged || !calm) {
             H264Step::Keyframe
         } else {
             H264Step::Delta
         };
     }
-    if lossless_due(still_ticks, fps) && quiet_ticks >= fps / 5 {
+    if lossless_due(still_ticks, fps) {
         H264Step::Lossless
-    } else if quiet_ticks > 0 {
+    } else if unchanged {
         H264Step::Skip
     } else {
         H264Step::Delta
@@ -371,17 +369,21 @@ fn has_idr(annex_b: &[u8]) -> bool {
 /// Packets of one lossless pass after which complex (photo-like) areas fall back to JPEG, so a
 /// pass stays below the students' 4 MiB receive buffer.
 const MAX_LOSSLESS_PACKETS: usize = 2_500;
-/// Pacing of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles and Wi-Fi
-/// drops large bursts.
+/// Packets per second of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles
+/// and Wi-Fi drops large bursts. It is spread over many ticks, so new pictures never wait for it.
+const PASS_PACKETS_PER_SEC: u32 = 4_000;
+/// The same rate for a picture that has to go out as tiles in one tick.
 const STILL_BURST_PACKETS: usize = 64;
 const STILL_BURST_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Changed tiles per tick that still count as "calm" (typing, a blinking caret, the mouse pointer).
 /// Once the picture is sharp they are sent lossless; anything bigger is motion and goes through H.264.
 const CALM_TILES: usize = 8;
-/// Packets those tiles may need (~9 Mbit/s at 60 FPS). Beyond that it is a small video or a photo,
-/// which H.264 sends with far less data.
-const CALM_PACKETS: usize = 16;
+/// Packets per second those tiles may need (~9 Mbit/s). Beyond that it is a small video, which H.264
+/// sends with far less data.
+const CALM_PACKETS_PER_SEC: u32 = 960;
+/// Packets saved up for a single change: one letter in dense, coloured text takes over 20.
+const CALM_BURST: usize = 128;
 
 /// Top-left corners of the 64x64 tiles that differ, or `None` if there are too many for
 /// [`CALM_TILES`] or they make up more than an eighth of the picture.
@@ -429,6 +431,8 @@ struct TileWorker {
     pkt_buf: Vec<u8>,
     pkt_ranges: Vec<std::ops::Range<usize>>,
     jpeg_results: Vec<(usize, bool)>,
+    /// Packets of the running lossless pass in earlier ticks, see [`MAX_LOSSLESS_PACKETS`].
+    pass_packets: usize,
 }
 
 impl TileWorker {
@@ -439,6 +443,7 @@ impl TileWorker {
             pkt_buf: Vec::with_capacity(64 * 1024),
             pkt_ranges: Vec::with_capacity(160),
             jpeg_results: Vec::with_capacity(160),
+            pass_packets: 0,
         })
     }
 
@@ -474,6 +479,7 @@ impl TileWorker {
     /// Queues the whole picture as tiles plus the end-of-frame marker (the wire format of the
     /// non-H.264 fallback).
     fn seal_still_frame(&mut self, frame: &CapturedFrame, seq: &mut u64, stop_flag: &AtomicBool) {
+        self.pass_packets = 0;
         let tile = usize::from(TILE_SIZE);
         let corners = (0..frame.height)
             .step_by(tile)
@@ -521,7 +527,7 @@ impl TileWorker {
             .try_seal_tile_lossless_into(*seq, x, y, w, h, &self.tile_buf, &mut self.pkt_buf);
         let sealed = match lossless {
             Ok(true) => true,
-            Ok(false) if w > 32 || h > 32 || self.pkt_ranges.len() < MAX_LOSSLESS_PACKETS => {
+            Ok(false) if w > 32 || h > 32 || self.pass_packets + self.pkt_ranges.len() < MAX_LOSSLESS_PACKETS => {
                 let (lw, th) = (w.div_ceil(2), h.div_ceil(2));
                 for (py, ph) in [(y, th), (y + th, h - th)] {
                     for (px, pw) in [(x, lw), (x + lw, w - lw)] {
@@ -561,15 +567,17 @@ struct BroadcastEncoderState {
     h264_need_idr: bool,
     /// Ticks since the picture last changed or a keyframe reset its quality.
     h264_still_ticks: u32,
-    /// Ticks since the picture last changed at all.
-    quiet_ticks: u32,
-    /// Students have the whole picture lossless, so a few changed tiles keep it that way.
+    /// Packets that small changes may still take, see [`CALM_PACKETS_PER_SEC`].
+    calm_credit: usize,
+    /// The lossless pass has begun: a few changed tiles are sent lossless as well.
     sharp: bool,
+    /// Next tile of the running lossless pass, counted row by row.
+    pass_next: Option<usize>,
     /// Tiles changed since the last repeat, and ticks until they are sent once more: a student who
     /// lost one would otherwise show old text until the next lossless pass.
     resend: Vec<(u16, u16)>,
     resend_in: u32,
-    /// This tick produced a lossless pass, which is sent paced instead of as one burst.
+    /// This tick holds the whole picture as tiles, which is sent paced instead of as one burst.
     still_pass: bool,
     target_fps: u32,
     max_w: u16,
@@ -584,6 +592,35 @@ struct BroadcastEncoderState {
     tile_prefer_jpeg: Vec<bool>,
     jobs: Vec<TileJob>,
     tick_idx: usize,
+    /// When to capture, see [`CaptureWindow`]. `None`: at once.
+    window: Option<CaptureWindow>,
+    /// The last tick had a new picture, captured at `tick_at`.
+    moving: bool,
+    tick_at: Instant,
+}
+
+/// A tick captures as soon as the picture changes, but not before `opens` and at the latest at
+/// `closes`. Looking only once per tick would show every change half a tick later on average.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureWindow {
+    opens: Instant,
+    closes: Instant,
+}
+
+/// Pause between two looks at an unchanged screen.
+const CAPTURE_POLL: Duration = Duration::from_millis(4);
+
+impl CaptureWindow {
+    /// A new picture follows the one before it after a full `tick` at the earliest. It may take
+    /// another one, which locks a moving picture onto the rhythm of the screen. After a tick
+    /// without a change the next change is taken at once.
+    fn after(tick_at: Instant, tick: Duration, moving: bool) -> Self {
+        if moving {
+            Self { opens: tick_at + tick, closes: tick_at + tick * 2 }
+        } else {
+            Self { opens: tick_at, closes: tick_at + tick }
+        }
+    }
 }
 
 impl BroadcastEncoderState {
@@ -603,8 +640,9 @@ impl BroadcastEncoderState {
             h264_force_kf: false,
             h264_need_idr: false,
             h264_still_ticks: 0,
-            quiet_ticks: 0,
+            calm_credit: CALM_BURST,
             sharp: false,
+            pass_next: None,
             resend: Vec::new(),
             resend_in: 0,
             still_pass: false,
@@ -620,6 +658,9 @@ impl BroadcastEncoderState {
             tile_prefer_jpeg: Vec::new(),
             jobs: Vec::with_capacity(512),
             tick_idx: 0,
+            window: None,
+            moving: false,
+            tick_at: Instant::now(),
         }
     }
 
@@ -664,12 +705,14 @@ impl BroadcastEncoderState {
         };
         for &tile in &tiles {
             worker.seal_still_corner(frame, &mut self.seq, tile);
-            if worker.pkt_ranges.len() > CALM_PACKETS {
+            if worker.pkt_ranges.len() > self.calm_credit {
+                self.calm_credit = 0;
                 worker.pkt_buf.clear();
                 worker.pkt_ranges.clear();
                 return false;
             }
         }
+        self.calm_credit -= worker.pkt_ranges.len();
         if self.sharp {
             if self.resend.is_empty() {
                 self.resend_in = self.target_fps / 4;
@@ -683,7 +726,8 @@ impl BroadcastEncoderState {
         true
     }
 
-    /// Ends a tick of a sharp picture: due repeats and the marker that shows the new tiles.
+    /// Ends a tick of a sharp picture: due repeats, the marker that shows the new tiles and the next
+    /// part of a lossless pass.
     fn finish_sharp_tick(&mut self) {
         let Some(worker) = self.workers.first_mut() else { return };
         if !self.resend.is_empty() {
@@ -696,7 +740,23 @@ impl BroadcastEncoderState {
         }
         if !worker.pkt_ranges.is_empty() {
             worker.seal_eof(&mut self.seq);
-            self.still_pass = worker.pkt_ranges.len() > STILL_BURST_PACKETS;
+        }
+        let Some(first) = self.pass_next else { return };
+        let tile = usize::from(TILE_SIZE);
+        let cols = usize::from(self.frame_buf.width).div_ceil(tile);
+        let total = cols * usize::from(self.frame_buf.height).div_ceil(tile);
+        let before = worker.pkt_ranges.len();
+        let budget = (PASS_PACKETS_PER_SEC / self.target_fps) as usize;
+        let mut next = first;
+        while next < total && worker.pkt_ranges.len() - before < budget {
+            let corner = ((next % cols * tile) as u16, (next / cols * tile) as u16);
+            worker.seal_still_corner(&self.frame_buf, &mut self.seq, corner);
+            next += 1;
+        }
+        worker.pass_packets += worker.pkt_ranges.len() - before;
+        self.pass_next = (next < total).then_some(next);
+        if self.pass_next.is_none() {
+            worker.seal_eof(&mut self.seq);
         }
     }
 
@@ -712,9 +772,37 @@ impl BroadcastEncoderState {
         }
         self.jobs.clear();
         self.still_pass = false;
-        if !capturer(Some(&mut self.frame_buf)) {
-            return;
+        let window = self.window.take();
+        if let Some(w) = window {
+            // Sources without stamps are too expensive to look at more than once per tick.
+            let stamped = !self.has_prev || self.prev_stamp != 0;
+            let from = if stamped { w.opens } else { w.closes };
+            std::thread::sleep(from.saturating_duration_since(Instant::now()));
         }
+        loop {
+            if !capturer(Some(&mut self.frame_buf)) {
+                self.moving = false;
+                // Without a picture the window still sets the pace.
+                if let Some(w) = window {
+                    std::thread::sleep(w.closes.saturating_duration_since(Instant::now()));
+                }
+                self.tick_at = Instant::now();
+                return;
+            }
+            let stamp = self.frame_buf.stamp;
+            self.moving = stamp != 0 && stamp != self.prev_stamp;
+            let left = window.map(|w| w.closes.saturating_duration_since(Instant::now()));
+            let Some(left) = left.filter(|l| !l.is_zero()) else { break };
+            if stamp == 0
+                || self.moving
+                || refresh_flag.load(Ordering::Acquire)
+                || stop_flag.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            std::thread::sleep(left.min(CAPTURE_POLL));
+        }
+        self.tick_at = Instant::now();
         let fw = self.frame_buf.width as usize;
         let fh = self.frame_buf.height as usize;
         let Some(frame_len) = fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) else {
@@ -751,12 +839,14 @@ impl BroadcastEncoderState {
                 self.h264_ticks_since_kf = self.target_fps;
             }
             let unchanged = self.is_unchanged();
-            self.quiet_ticks = if unchanged { self.quiet_ticks.saturating_add(1) } else { 0 };
             let forced = force_full || !self.has_prev || self.h264_force_kf;
+            let refill = (CALM_PACKETS_PER_SEC / self.target_fps) as usize;
+            self.calm_credit = (self.calm_credit + refill).min(CALM_BURST);
             // The tiles that changed, already sealed into the first worker.
             let calm = unchanged || (!forced && self.seal_calm_changes());
             if forced || !calm {
                 self.sharp = false;
+                self.pass_next = None;
                 self.resend.clear();
             }
             if let Some((_, _, enc)) = self.h264_enc.as_mut() {
@@ -764,8 +854,7 @@ impl BroadcastEncoderState {
                     H264Step::Keyframe
                 } else {
                     next_h264_step(
-                        calm,
-                        self.quiet_ticks,
+                        (unchanged, calm),
                         self.h264_still_ticks,
                         self.h264_ticks_since_kf,
                         self.target_fps,
@@ -773,14 +862,18 @@ impl BroadcastEncoderState {
                 };
                 let force_kf = step == H264Step::Keyframe;
                 self.h264_still_ticks = if calm && !force_kf {
-                    // A pass that is due but has to wait for a pause stays due.
-                    let waits = step != H264Step::Lossless
-                        && lossless_due(self.h264_still_ticks, self.target_fps);
-                    self.h264_still_ticks.saturating_add(u32::from(!waits))
+                    self.h264_still_ticks.saturating_add(1)
                 } else {
                     0
                 };
-                if self.sharp && step != H264Step::Lossless {
+                if step == H264Step::Lossless {
+                    self.sharp = true;
+                    self.pass_next = Some(0);
+                    if let Some(worker) = self.workers.first_mut() {
+                        worker.pass_packets = 0;
+                    }
+                }
+                if self.sharp {
                     self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
                     self.finish_sharp_tick();
                     self.remember_frame(unchanged);
@@ -790,17 +883,8 @@ impl BroadcastEncoderState {
                     worker.pkt_buf.clear();
                     worker.pkt_ranges.clear();
                 }
-                if matches!(step, H264Step::Skip | H264Step::Lossless) {
+                if step == H264Step::Skip {
                     self.h264_ticks_since_kf = self.h264_ticks_since_kf.saturating_add(1);
-                    if step == H264Step::Lossless
-                        && let Some(worker) = self.workers.first_mut()
-                    {
-                        self.sharp = true;
-                        self.resend.clear();
-                        worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
-                        self.still_pass = true;
-                        self.remember_frame(unchanged);
-                    }
                     return;
                 }
                 if enc(&self.frame_buf.bgra, force_kf, &mut self.h264_frame)
@@ -1078,21 +1162,10 @@ pub fn start_broadcast_sender(
         let mut encoder =
             Some(BroadcastEncoderState::new(workers, h264_factory, target_fps, (msg.width, msg.height)));
         let mut active_fps = target_fps;
-        let tick_ms = if active_fps >= 60 { 16 } else { 33 };
-        let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         while !stop_flag.load(Ordering::Relaxed) {
-            interval.tick().await;
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
             let desired_fps = normalize_broadcast_fps(fps_ref.load(Ordering::Acquire));
             if desired_fps != active_fps {
                 active_fps = desired_fps;
-                let new_tick_ms = if active_fps >= 60 { 16 } else { 33 };
-                interval = tokio::time::interval(Duration::from_millis(new_tick_ms));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 if let Some(enc) = encoder.as_mut() {
                     enc.set_target_fps(active_fps);
                 }
@@ -1100,6 +1173,8 @@ pub fn start_broadcast_sender(
             let Some(mut enc) = encoder.take() else {
                 break;
             };
+            let tick = Duration::from_millis(if active_fps >= 60 { 16 } else { 33 });
+            enc.window = Some(CaptureWindow::after(enc.tick_at, tick, enc.moving));
             let cap = capturer.clone();
             let sf = stop_flag.clone();
             let rf = refresh_flag.clone();
@@ -1323,15 +1398,15 @@ mod tests {
     fn unchanged_picture_is_sharpened_and_then_sent_lossless() {
         let fps = 30;
         // Keyframe just sent, picture never changes again.
-        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step(true, t + 1, t, t, fps)).collect();
+        let steps: Vec<_> = (0..fps * 13).map(|t| next_h264_step((true, true), t, t, fps)).collect();
         assert!(steps[..15].iter().all(|s| *s == H264Step::Delta));
         let lossless: Vec<_> =
             (0..steps.len()).filter(|&i| steps[i] == H264Step::Lossless).collect();
         assert_eq!(lossless, [30, 60, 360]);
         assert!(!steps.contains(&H264Step::Keyframe));
         // Moving pictures keep the one-second recovery interval.
-        assert_eq!(next_h264_step(false, 0, 0, fps - 1, fps), H264Step::Delta);
-        assert_eq!(next_h264_step(false, 0, 0, fps, fps), H264Step::Keyframe);
+        assert_eq!(next_h264_step((false, false), 0, fps - 1, fps), H264Step::Delta);
+        assert_eq!(next_h264_step((false, false), 0, fps, fps), H264Step::Keyframe);
     }
 
     #[test]
@@ -1367,7 +1442,7 @@ mod tests {
                     enc.h264_frame.annex_b.clear();
                     enc.encode_next_frame(&source, &stop, &refresh);
                     seen.extend(enc.h264_frame.annex_b.first());
-                    if enc.still_pass {
+                    if enc.h264_frame.annex_b.is_empty() && !enc.workers[0].pkt_ranges.is_empty() {
                         seen.push(enc.frame_buf.bgra[0]);
                     }
                 }
@@ -1518,8 +1593,10 @@ mod tests {
         }
         assert!(all[..30].iter().all(|t| t.1 == 0));
         let first = all.iter().position(|t| t.1 > 0).unwrap();
-        assert!((30..40).contains(&first), "{first}");
-        assert!(all[first..].iter().all(|t| !t.0 && t.2));
+        assert!((30..33).contains(&first), "{first}");
+        // 256 tiles, spread over ticks that still send every new letter.
+        assert!(all[first..].iter().all(|t| !t.0 && t.1 <= 140));
+        assert!(all[first + 2..].iter().all(|t| t.2));
 
         // A changed tile is repeated once, a quarter of a second later.
         for _ in 0..40 {
@@ -1538,19 +1615,66 @@ mod tests {
         }
         assert!(tick().2);
         let mut state = 1u32;
-        paint(4, &mut || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        });
-        let (video, tiles, _) = tick();
-        assert!(video && tiles == 0);
+        // A single one is fine, a small film of them is not.
+        let film: Vec<_> = (0..90)
+            .map(|_| {
+                paint(4, &mut || {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                });
+                tick()
+            })
+            .collect();
+        assert!(film[0].1 > 0 && film[0].2);
+        assert!(film[4..].iter().all(|t| t.0 && t.1 == 0));
     }
 
     #[test]
-    fn lossless_pass_waits_for_a_pause() {
-        assert_eq!(next_h264_step(true, 5, 30, 30, 30), H264Step::Skip);
-        assert_eq!(next_h264_step(true, 0, 30, 30, 30), H264Step::Delta);
-        assert_eq!(next_h264_step(true, 6, 30, 30, 30), H264Step::Lossless);
+    fn capture_waits_for_a_change_but_keeps_the_pace() {
+        let stamp = Arc::new(AtomicU64::new(1));
+        let looks = Arc::new(AtomicU32::new(0));
+        let (s, l) = (stamp.clone(), looks.clone());
+        let source: FrameCapturer = Arc::new(move |out: Option<&mut CapturedFrame>| {
+            l.fetch_add(1, Ordering::Relaxed);
+            if let Some(out) = out {
+                let stamp = s.load(Ordering::Relaxed);
+                out.set(64, 64, stamp, &[stamp as u8; 64 * 64 * 4]);
+            }
+            true
+        });
+        let (key, tag) = derive_stream_crypto("sess-1", &crate::rest::new_show_session_key_b64()).unwrap();
+        let worker = TileWorker::new(&key, tag).unwrap();
+        let factory: VideoEncoderFactory = Arc::new(|_, _, _| Some(Box::new(|_, _, _| true)));
+        let mut enc = BroadcastEncoderState::new(vec![worker], Some(factory), 30, (64, 64));
+        let (stop, refresh) = (AtomicBool::new(false), AtomicBool::new(false));
+        let tick = Duration::from_millis(60);
+        // Waiting time of one tick and how often it looked at the screen.
+        let run = |enc: &mut BroadcastEncoderState| {
+            enc.window = Some(CaptureWindow::after(enc.tick_at, tick, enc.moving));
+            let (from, before) = (enc.tick_at, looks.load(Ordering::Relaxed));
+            enc.encode_next_frame(&source, &stop, &refresh);
+            enc.remember_frame(false);
+            (enc.tick_at - from, looks.load(Ordering::Relaxed) - before)
+        };
+        run(&mut enc);
+        assert!(enc.moving);
+        // No change: gives up after the second tick, and from then on after one.
+        assert!(run(&mut enc).0 >= tick * 2);
+        let (waited, seen) = run(&mut enc);
+        assert!(waited >= tick && seen > 2);
+        // A change is taken at once, the one after it only a full tick later.
+        stamp.store(2, Ordering::Relaxed);
+        assert_eq!(run(&mut enc).1, 1);
+        stamp.store(3, Ordering::Relaxed);
+        let (waited, seen) = run(&mut enc);
+        assert!(waited >= tick && seen == 1);
+        // A source without stamps is looked at once per tick.
+        stamp.store(0, Ordering::Relaxed);
+        run(&mut enc);
+        for _ in 0..2 {
+            let (waited, seen) = run(&mut enc);
+            assert!(waited >= tick && waited < tick * 2 && seen == 1, "{waited:?} {seen}");
+        }
     }
 
     #[test]
