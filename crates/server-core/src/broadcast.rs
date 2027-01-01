@@ -372,9 +372,19 @@ const MAX_LOSSLESS_PACKETS: usize = 2_500;
 /// Packets per second of a lossless pass (~40 Mbit/s): the student's helper queue holds 1024 tiles
 /// and Wi-Fi drops large bursts. It is spread over many ticks, so new pictures never wait for it.
 const PASS_PACKETS_PER_SEC: u32 = 4_000;
-/// The same rate for a picture that has to go out as tiles in one tick.
-const STILL_BURST_PACKETS: usize = 64;
-const STILL_BURST_INTERVAL: Duration = Duration::from_millis(16);
+/// Packets per second of a large H.264 frame (~95 Mbit/s). A switch has to hold back what arrives
+/// faster than a student's 100 Mbit/s port empties, and small ones have room for only ~100 packets.
+const FRAME_PACKETS_PER_SEC: u32 = 8_500;
+/// H.264 frames up to this size are sent in one burst.
+const UNPACED_PACKETS: usize = 64;
+/// Packets a paced send hands to the network at once.
+const PACED_BURST: usize = 32;
+
+/// When the next packet may go out, counted from the first one. `None`: at once.
+fn paced_wait(packets_per_sec: u32, sent: usize) -> Option<Duration> {
+    (packets_per_sec > 0 && sent.is_multiple_of(PACED_BURST))
+        .then(|| Duration::from_secs_f64(sent as f64 / f64::from(packets_per_sec)))
+}
 
 /// Changed tiles per tick that still count as "calm" (typing, a blinking caret, the mouse pointer).
 /// Once the picture is sharp they are sent lossless; anything bigger is motion and goes through H.264.
@@ -577,8 +587,8 @@ struct BroadcastEncoderState {
     /// lost one would otherwise show old text until the next lossless pass.
     resend: Vec<(u16, u16)>,
     resend_in: u32,
-    /// This tick holds the whole picture as tiles, which is sent paced instead of as one burst.
-    still_pass: bool,
+    /// Packets per second this tick is sent with, 0 = in one burst.
+    send_rate: u32,
     target_fps: u32,
     max_w: u16,
     max_h: u16,
@@ -645,7 +655,7 @@ impl BroadcastEncoderState {
             pass_next: None,
             resend: Vec::new(),
             resend_in: 0,
-            still_pass: false,
+            send_rate: 0,
             target_fps,
             max_w,
             max_h,
@@ -771,7 +781,7 @@ impl BroadcastEncoderState {
             w.pkt_ranges.clear();
         }
         self.jobs.clear();
-        self.still_pass = false;
+        self.send_rate = 0;
         let window = self.window.take();
         if let Some(w) = window {
             // Sources without stamps are too expensive to look at more than once per tick.
@@ -908,6 +918,9 @@ impl BroadcastEncoderState {
                         && total_chunks <= usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME)
                         && let Some(worker) = self.workers.first_mut()
                     {
+                        if total_chunks > UNPACED_PACKETS {
+                            self.send_rate = FRAME_PACKETS_PER_SEC;
+                        }
                         let frame_id = self.h264_frame_id;
                         self.h264_frame_id = self.h264_frame_id.wrapping_add(1);
                         let is_kf = self.h264_frame.is_keyframe || force_kf;
@@ -961,7 +974,7 @@ impl BroadcastEncoderState {
                         self.h264_ticks_since_kf = self.target_fps / 2;
                         if let Some(worker) = self.workers.first_mut() {
                             worker.seal_still_frame(&self.frame_buf, &mut self.seq, stop_flag);
-                            self.still_pass = true;
+                            self.send_rate = PASS_PACKETS_PER_SEC;
                         }
                         return;
                     }
@@ -1196,7 +1209,7 @@ pub fn start_broadcast_sender(
                 BroadcastMode::Multicast => false,
             };
             let mut sent = 0usize;
-            let pass_start = tokio::time::Instant::now();
+            let send_start = Instant::now();
             let packets: Vec<&[u8]> = enc
                 .workers
                 .iter()
@@ -1224,9 +1237,10 @@ pub fn start_broadcast_sender(
                     };
                     if sent_ok {
                         sent += 1;
-                        if enc.still_pass && sent.is_multiple_of(STILL_BURST_PACKETS) {
-                            let bursts = (sent / STILL_BURST_PACKETS) as u32;
-                            tokio::time::sleep_until(pass_start + STILL_BURST_INTERVAL * bursts).await;
+                        if let Some(due) = paced_wait(enc.send_rate, sent) {
+                            // Tokio's timers are far too coarse on Windows (~16 ms).
+                            let wait = due.saturating_sub(send_start.elapsed());
+                            let _ = tokio::task::spawn_blocking(move || std::thread::sleep(wait)).await;
                         } else if sent.is_multiple_of(32) {
                             tokio::task::yield_now().await;
                         }
@@ -1675,6 +1689,18 @@ mod tests {
             let (waited, seen) = run(&mut enc);
             assert!(waited >= tick && waited < tick * 2 && seen == 1, "{waited:?} {seen}");
         }
+    }
+
+    #[test]
+    fn large_send_is_spread_over_time() {
+        assert_eq!(paced_wait(0, 3200), None);
+        assert_eq!(paced_wait(FRAME_PACKETS_PER_SEC, 33), None);
+        // The largest frame students accept must not hold up the next pictures for long.
+        let largest = usize::from(elab_stream::MAX_H264_CHUNKS_PER_FRAME);
+        let wait = paced_wait(FRAME_PACKETS_PER_SEC, largest).unwrap();
+        assert!((55..65).contains(&wait.as_millis()), "{wait:?}");
+        // 64 packets per 16 ms, which the students' helper queue keeps up with.
+        assert_eq!(paced_wait(PASS_PACKETS_PER_SEC, 64), Some(Duration::from_millis(16)));
     }
 
     #[test]
