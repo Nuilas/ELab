@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.19] - 2027-01-01
+
+### Eklendi
+
+- H.264 çözücü teşhis satırına ProcessInput ve toplam kare işleme süresi eklendi.
+
 ## [0.3.0-beta.18] - 2027-01-01
 
 ### Düzeltildi

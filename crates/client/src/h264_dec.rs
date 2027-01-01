@@ -238,6 +238,9 @@ mod win_impl {
         diag_need_more: u32,
         diag_dec_us: u64,
         diag_dec_max_us: u64,
+        diag_inp_us: u64,
+        diag_tot_us: u64,
+        diag_tot_max_us: u64,
         diag_conv_us: u64,
         diag_conv_max_us: u64,
         diag_bytes: u64,
@@ -355,6 +358,9 @@ mod win_impl {
                     diag_need_more: 0,
                     diag_dec_us: 0,
                     diag_dec_max_us: 0,
+                    diag_inp_us: 0,
+                    diag_tot_us: 0,
+                    diag_tot_max_us: 0,
                     diag_conv_us: 0,
                     diag_conv_max_us: 0,
                     diag_bytes: 0,
@@ -602,6 +608,7 @@ mod win_impl {
             is_keyframe: bool,
             out_nv12: &mut Vec<u8>,
         ) -> Option<(u16, u16, usize, usize)> {
+            let t_tot = std::time::Instant::now();
             if annex_b.is_empty() {
                 return None;
             }
@@ -629,11 +636,13 @@ mod win_impl {
                 self.sample_idx = self.sample_idx.wrapping_add(1);
                 self.diag_in_frames += 1;
 
+                let t_inp = std::time::Instant::now();
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
                     let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                     self.seen_keyframe = false;
                     return None;
                 }
+                self.diag_inp_us += t_inp.elapsed().as_micros() as u64;
 
                 let mut decoded = None;
                 for _ in 0..4 {
@@ -695,10 +704,13 @@ mod win_impl {
                                 }
                             }
                             if ok_this_sample {
+                                let tot_us = t_tot.elapsed().as_micros() as u64;
                                 self.dxva_lock_failures = 0;
                                 self.diag_frames += 1;
                                 self.diag_dec_us += dec_us;
                                 self.diag_dec_max_us = self.diag_dec_max_us.max(dec_us);
+                                self.diag_tot_us += tot_us;
+                                self.diag_tot_max_us = self.diag_tot_max_us.max(tot_us);
                                 self.diag_conv_us += copy_us;
                                 self.diag_conv_max_us = self.diag_conv_max_us.max(copy_us);
                                 self.diag_bytes += annex_b.len() as u64;
@@ -706,19 +718,16 @@ mod win_impl {
                                 if elapsed >= 1.0 {
                                     let n = self.diag_frames.max(1) as f64;
                                     let line = format!(
-                                        "mode=nv12 dxva={} in_fps={:.1} fps={:.1} need_more={} wh={}x{} stride={} coded_h={} dec_avg={:.2}ms dec_max={:.2}ms copy_avg={:.2}ms copy_max={:.2}ms mbps={:.2}\n",
+                                        "mode=nv12 dxva={} in_fps={:.1} fps={:.1} need_more={} inp_avg={:.2}ms dec_avg={:.2}ms copy_avg={:.2}ms tot_avg={:.2}ms tot_max={:.2}ms mbps={:.2}\n",
                                         self.using_dxva,
                                         f64::from(self.diag_in_frames) / f64::from(elapsed),
                                         f64::from(self.diag_frames) / f64::from(elapsed),
                                         self.diag_need_more,
-                                        self.display_w,
-                                        self.display_h,
-                                        self.stride,
-                                        self.coded_h,
+                                        (self.diag_inp_us as f64 / n) / 1000.0,
                                         (self.diag_dec_us as f64 / n) / 1000.0,
-                                        self.diag_dec_max_us as f64 / 1000.0,
                                         (self.diag_conv_us as f64 / n) / 1000.0,
-                                        self.diag_conv_max_us as f64 / 1000.0,
+                                        (self.diag_tot_us as f64 / n) / 1000.0,
+                                        self.diag_tot_max_us as f64 / 1000.0,
                                         (self.diag_bytes as f64 * 8.0 / f64::from(elapsed)) / 1_000_000.0,
                                     );
                                     let _ = std::fs::write(
@@ -729,8 +738,11 @@ mod win_impl {
                                     self.diag_frames = 0;
                                     self.diag_in_frames = 0;
                                     self.diag_need_more = 0;
+                                    self.diag_inp_us = 0;
                                     self.diag_dec_us = 0;
                                     self.diag_dec_max_us = 0;
+                                    self.diag_tot_us = 0;
+                                    self.diag_tot_max_us = 0;
                                     self.diag_conv_us = 0;
                                     self.diag_conv_max_us = 0;
                                     self.diag_bytes = 0;
