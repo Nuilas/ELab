@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.1-beta.3] - 2027-01-01
+
+### Düzeltildi
+
+- Öğretmen uygulaması her açılışta güvenilir biçimde ekranı kaplayarak (büyütülmüş) başlıyor.
+
 ## [0.3.1-beta.2] - 2027-01-01
 
 ### Düzeltildi

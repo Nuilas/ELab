@@ -298,7 +298,8 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
         DestroyWindow, DispatchMessageW, DrawIconEx, EnumWindows, GWLP_USERDATA, GetClientRect,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
+        GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+        GWL_STYLE, GW_OWNER, HICON,
         ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindowVisible, KillTimer,
         LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, MoveWindow, PostQuitMessage, RegisterClassW,
         SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
@@ -308,8 +309,8 @@ mod win_impl {
         WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
         WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
-        WS_CLIPCHILDREN, WS_DISABLED, WS_OVERLAPPEDWINDOW, WS_VISIBLE, IsZoomed, SWP_NOACTIVATE,
-        SWP_NOZORDER, SetWindowPos,
+        WS_CLIPCHILDREN, WS_DISABLED, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_VISIBLE, IsZoomed,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
     use windows::core::{Interface, PCWSTR};
 
@@ -1508,23 +1509,24 @@ mod win_impl {
 
     pub fn spawn_main_window_icon_watcher() {
         std::thread::spawn(|| unsafe {
-            let Ok(hinst) = GetModuleHandleW(None) else {
-                return;
+            let (big, small) = match GetModuleHandleW(None) {
+                Ok(hinst) => load_embedded_app_icons(hinst.into()),
+                Err(_) => (HICON::default(), HICON::default()),
             };
-            let (big, small) = load_embedded_app_icons(hinst.into());
-            if big.0.is_null() && small.0.is_null() {
-                return;
-            }
             let my_pid = GetCurrentProcessId();
             let mut applied: HashSet<isize> = HashSet::new();
-            let mut maximized_once = false;
+            let mut maximize_hwnd: Option<isize> = None;
+            let mut maximize_pending = true;
+            let mut maximize_ticks = 0u32;
 
             struct EnumState<'a> {
                 pid: u32,
                 big: HICON,
                 small: HICON,
                 applied: &'a mut HashSet<isize>,
-                maximized_once: &'a mut bool,
+                maximize_hwnd: &'a mut Option<isize>,
+                maximize_pending: &'a mut bool,
+                maximize_ticks: u32,
             }
 
             unsafe extern "system" fn enum_cb(
@@ -1562,10 +1564,6 @@ mod win_impl {
                             if let Some(colors) = initial_colors {
                                 apply_window_frame_theme(hwnd, colors);
                             }
-                            if !*st.maximized_once {
-                                *st.maximized_once = true;
-                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                            }
                             if !st.big.0.is_null() {
                                 let _ = SendMessageW(
                                     hwnd,
@@ -1581,6 +1579,23 @@ mod win_impl {
                                     Some(WPARAM(ICON_SMALL as usize)),
                                     Some(LPARAM(st.small.0 as isize)),
                                 );
+                            }
+                        }
+
+                        // Only maximize the real top-level main window (unowned + WS_MAXIMIZEBOX),
+                        // never a transient helper/tray/tooltip window that appeared first.
+                        let is_main = *st.maximize_hwnd == Some(key)
+                            || (st.maximize_hwnd.is_none()
+                                && GetWindow(hwnd, GW_OWNER).is_err()
+                                && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0) != 0);
+                        if *st.maximize_pending && is_main {
+                            *st.maximize_hwnd = Some(key);
+                            if !IsZoomed(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            } else if st.maximize_ticks >= 10 {
+                                // Stayed maximized past the initial ~500 ms startup window; stop
+                                // enforcing so user-initiated Restore/Unmaximize is respected.
+                                *st.maximize_pending = false;
                             }
                         }
                     }
@@ -1601,12 +1616,27 @@ mod win_impl {
                     big,
                     small,
                     applied: &mut applied,
-                    maximized_once: &mut maximized_once,
+                    maximize_hwnd: &mut maximize_hwnd,
+                    maximize_pending: &mut maximize_pending,
+                    maximize_ticks,
                 };
                 let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState<'_> as isize));
-                // Poll every 10 ms right after startup so the EXE icon replaces Rune's default
-                // window icon immediately; then relax to 1 s in case the window is reopened from tray.
-                let sleep_ms = if tick < 200 && applied.is_empty() { 10 } else { 1000 };
+                if maximize_hwnd.is_some() && maximize_pending {
+                    maximize_ticks = maximize_ticks.saturating_add(1);
+                    if maximize_ticks >= 30 {
+                        // Stop enforcing after ~1.5 s so the user can always unmaximize later.
+                        maximize_pending = false;
+                    }
+                }
+                // Poll every 10 ms until the main window appears, every 50 ms during the initial
+                // maximize settle window, then relax to 1 s in case the window is reopened.
+                let sleep_ms = if maximize_hwnd.is_none() && tick < 200 {
+                    10
+                } else if maximize_pending && maximize_hwnd.is_some() {
+                    50
+                } else {
+                    1000
+                };
                 tick = tick.saturating_add(1);
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
