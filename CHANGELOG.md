@@ -5,7 +5,7 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
-## [0.3.0-beta.8] - 2027-01-01
+## [0.3.0-beta.9] - 2027-01-01
 
 ### Eklendi
 
@@ -13,15 +13,15 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ### Çıkarıldı
 
-- Ayarlar → Genel ve Ayarlar → MCP sekmelerindeki "Ekran görüntüsü (KVKK)" anahtarı kaldırıldı; yerel MCP ekran görüntüsü doğrudan açık.
+- Ayarlar Genel ve MCP sekmelerindeki Ekran görüntüsü (KVKK) anahtarı kaldırıldı; yerel MCP ekran görüntüsü doğrudan açık.
 
 ### Düzeltildi
 
-- H.264 yayında düşen kare sonrası video alanındaki bozulmalar IDR keyframe bekleme kapısıyla giderildi; MCP `exec` çıktıları 3500 karaktere kadar korunuyor.
-- MCP `exec` izni açıkken komutlar öğretmen onayı beklemeden doğrudan çalışıyor.
+- H.264 yayında düşen kare sonrası video alanındaki bozulmalar IDR keyframe bekleme kapısıyla giderildi; MCP exec çıktıları 3500 karaktere kadar korunuyor.
+- MCP exec izni açıkken komutlar öğretmen onayı beklemeden doğrudan çalışıyor.
 - Yayın sürerken Ayarlar'dan 30 FPS / 60 FPS geçişi artık o anki yayına anında uygulanıyor.
-- Kurulum sihirbazında (setup) varsayılan rol seçimi "Öğrenci Bilgisayarı" yapıldı.
-- Ayarlar → MCP sekmesinde token yalnız "Göster" açıldığında görünür yapıldı ve kimlik doğrulama yalnız `Authorization: Bearer <token>` olarak sadeleştirildi.
+- Kurulum sihirbazında (setup) varsayılan rol seçimi Öğrenci Bilgisayarı yapıldı.
+- Ayarlar MCP sekmesinde token yalnız Göster açıldığında görünür yapıldı ve kimlik doğrulama yalnız Authorization Bearer başlığıyla sadeleştirildi.
 
 ## [0.3.0-beta.7] - 2027-01-01
 

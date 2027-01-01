@@ -173,7 +173,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.status(), StatusCode::OK);
 
         // MCP power request requires approval (202 Accepted)
         let r = app
@@ -470,6 +470,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(r_bench.status(), StatusCode::FORBIDDEN);
+        while ctrl_rx.try_recv().is_ok() {}
 
         // MCP message to >3 PCs waits for teacher approval, then dispatches ONCE with original text.
         let r_req = app

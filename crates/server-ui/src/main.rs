@@ -813,8 +813,6 @@ mod tests {
         assert!(rt.state.settings_open);
         assert_eq!(rt.state.settings_tab, SettingsTab::General);
         assert!(rt.find("settings-modal-dialog").is_some());
-        click(&mut rt, "sw-mcp-shot");
-        assert!(rt.state.mcp_screenshot_enabled);
 
         click(&mut rt, "st-tab-Restrictions");
         assert_eq!(rt.state.settings_tab, SettingsTab::Restrictions);
