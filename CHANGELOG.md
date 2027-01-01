@@ -5,6 +5,12 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.0-beta.7] - 2027-01-01
+
+### Düzeltildi
+
+- HTTP MCP sunucusunun iç REST çağrılarında oluşan 401 yetki hatası düzeltildi.
+
 ## [0.3.0-beta.6] - 2027-01-01
 
 ### Çıkarıldı
