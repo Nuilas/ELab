@@ -172,6 +172,8 @@ impl UpdateJobSummary {
 #[derive(Clone, Debug)]
 pub struct PcEntry {
     pub id: String,
+    /// Current Windows computer name reported by the client's `Hello`.
+    pub hostname: String,
     /// The teacher's own name for this PC (`""` = none).
     pub alias: String,
     pub account: String,
@@ -505,6 +507,7 @@ impl AppState {
             let n = i + 1;
             pcs.push(PcEntry {
                 id: format!("PC-{n:02}"),
+                hostname: format!("PC-{n:02}"),
                 alias: String::new(),
                 account: format!("LAB5-OGRENCI{n:02}"),
                 fg_app: app_name.into(),

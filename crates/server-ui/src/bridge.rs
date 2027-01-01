@@ -441,6 +441,7 @@ fn host_to_pc_entry(
 
     PcEntry {
         id: h.id.clone(),
+        hostname: h.hostname.clone(),
         alias: h.alias.clone(),
         account: h.account_name.clone(),
         fg_app: h.fg_app.clone(),
@@ -783,6 +784,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                     }
                     for p in h.hosts.values() {
                         p.id.hash(&mut hasher);
+                        p.hostname.hash(&mut hasher);
                         p.alias.hash(&mut hasher);
                         p.online.hash(&mut hasher);
                         p.locked.hash(&mut hasher);

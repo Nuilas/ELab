@@ -216,9 +216,15 @@ pub fn action_label(action: &str) -> &str {
 }
 
 impl PcEntry {
-    /// The teacher's name for this PC, else its own.
+    /// The teacher's name for this PC, else its current Windows name, else its enrollment id.
     pub fn name(&self) -> &str {
-        if self.alias.trim().is_empty() { &self.id } else { &self.alias }
+        if !self.alias.trim().is_empty() {
+            &self.alias
+        } else if !self.hostname.trim().is_empty() {
+            &self.hostname
+        } else {
+            &self.id
+        }
     }
 
     pub fn is_on(&self) -> bool {

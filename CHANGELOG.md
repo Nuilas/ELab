@@ -11,6 +11,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ### Düzeltildi
 
+- Uzaktan kontrolde yönetici yetkili pencerelere (Aygıt Yöneticisi, Görev Yöneticisi vb.) tıklama ve yazma çalışıyor.
+- Adı değiştirilen öğrenci bilgisayarının yeni adı öğretmen uygulamasında güncel olarak görünüyor.
 - Uygulama ilk açıldığında ekranı kaplayarak (büyütülmüş) ve varsayılan olarak açık temayla başlıyor.
 
 ## [0.3.0-beta.5] - 2026-12-31
