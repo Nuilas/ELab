@@ -41,13 +41,40 @@ pub struct ApprovalRecord {
     pub created_at: Instant,
 }
 
+/// Program and arguments of an `exec` request on one line, for the approval strip and the audit log
+/// (OWASP A09). Arguments with spaces are quoted so their borders stay visible; a shortened line
+/// says how much is hidden.
+pub fn exec_command_line(params: &serde_json::Value, max_chars: usize) -> String {
+    let program = params.get("program").and_then(|v| v.as_str()).unwrap_or_default().trim();
+    let args = params.get("args").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str());
+    let line = std::iter::once(program)
+        .chain(args)
+        .map(|word| {
+            // A line break separates commands in a script: it must not glue two words together.
+            let word: String = word.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            if word.is_empty() || word.contains(char::is_whitespace) { format!("“{word}”") } else { word }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let total = line.chars().count();
+    let mut shown = elab_proto::sanitize_display_text(&line, max_chars);
+    if total > max_chars {
+        shown.push_str(&format!(" (+{} karakter daha)", total - max_chars));
+    }
+    shown
+}
+
 impl ApprovalRecord {
-    /// What the teacher approves besides action and PCs: message or lock text and options.
-    /// One line without control characters; a shortened text says how much is hidden.
+    /// What the teacher approves besides action and PCs: message or lock text, the command and
+    /// options. One line without control characters; a shortened text says how much is hidden.
     pub fn detail(&self) -> String {
         const MAX_TEXT: usize = 200;
+        const MAX_COMMAND: usize = 600;
         let p = &self.params;
         let mut parts = Vec::new();
+        if self.action == "exec" {
+            parts.push(format!("komut: {}", exec_command_line(p, MAX_COMMAND)));
+        }
         if let Some(text) = p.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
             let total = text.chars().count();
             let mut shown = format!("metin: “{}”", elab_proto::sanitize_display_text(text, MAX_TEXT));
@@ -227,6 +254,21 @@ mod tests {
         assert!(!first.detail().contains('\n'));
         let long = q.request("mcp", "message", vec![], serde_json::json!({"text": "a".repeat(250)}));
         assert!(long.detail().contains("+50 karakter"));
+    }
+
+    #[test]
+    fn teacher_sees_the_command_that_an_exec_request_runs() {
+        let mut q = ApprovalQueue::default();
+        let params = serde_json::json!({
+            "program": "powershell.exe", "args": ["-Command", "Get-Date\nRestart-Computer"], "timeout_s": 30
+        });
+        let detail = q.request("mcp", "exec", vec!["PC-01".into()], params).detail();
+        assert_eq!(detail, "komut: powershell.exe -Command “Get-Date Restart-Computer”");
+
+        // Padding cannot push the rest out of sight unnoticed.
+        let params = serde_json::json!({"program": "a.exe", "args": ["x".repeat(700), "gizli"]});
+        let detail = q.request("mcp", "exec", vec![], params).detail();
+        assert!(!detail.contains("gizli") && detail.ends_with("karakter daha)"));
     }
 
     #[test]

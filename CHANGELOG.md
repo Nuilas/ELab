@@ -5,6 +5,11 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Düzeltildi
+
+- Yapay zekâ aracının çalıştırdığı komut, onay isteğinde ve işlem kayıtlarında programı ve argümanlarıyla görünüyor.
+- Süresi dolan komut başlattığı programlarla birlikte kapatılıyor; öğrenci bilgisayarı sonraki komutları beklemede bırakmıyor.
+
 ## [0.3.1-beta.1] - 2027-01-01
 
 ### Düzeltildi

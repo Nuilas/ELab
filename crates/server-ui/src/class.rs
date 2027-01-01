@@ -205,6 +205,7 @@ pub fn action_label(action: &str) -> &str {
         "freeze.disabled" => "İzinsiz çözülme",
         "folder_clear" => "Ödev klasörü temizleme",
         "update" => "Güncelleme",
+        "exec" => "Komut çalıştırma",
         "revoke" => "Kayıt silme",
         "alias" => "Ad değiştirme",
         "enroll.ok" => "Yeni kayıt",

@@ -72,6 +72,9 @@ const MCP_APPROVAL_ACTIONS: &[&str] = &[
     "usb_unblock", "sites_off",
 ];
 
+/// Longest `exec` command line kept in one audit entry.
+const MAX_AUDIT_COMMAND_CHARS: usize = 4000;
+
 #[derive(Clone)]
 pub struct SharedHub {
     pub hub: Arc<Mutex<ServerHub>>,
@@ -843,6 +846,12 @@ async fn dispatch_live_action(
             crate::wol::wake_note(targets.len() - macs.len(), targets.len())
         } else {
             st.sessions.lock().await.reach_note(targets)
+        };
+        // What ran matters more than that something ran (OWASP A09).
+        let result = if action == "exec" {
+            format!("{} → {result}", crate::approval::exec_command_line(params, MAX_AUDIT_COMMAND_CHARS))
+        } else {
+            result
         };
         hub.audit.record(actor, action, targets.to_vec(), result);
         st.persist(&hub);

@@ -277,6 +277,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_leaves_its_command_in_the_audit_log() {
+        let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
+        hub.upsert_host(sample_host("PC-01"));
+        hub.mcp_exec_enabled = true;
+        let shared = SharedHub::in_memory(Arc::new(Mutex::new(hub)));
+        let (mut rx, _bulk) = attach_fake_session(&mut *shared.sessions.lock().await, "PC-01");
+        let body = r#"{"action":"exec","targets":{"ids":["PC-01"]},
+            "params":{"program":"ipconfig.exe","args":["/all"]}}"#;
+        let resp = build_router(shared.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/actions")
+                    .header(header::HOST, "127.0.0.1:7080")
+                    .header(header::AUTHORIZATION, "Bearer mcp-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "a few PCs need no approval once exec is on");
+        assert!(rx.try_recv().is_ok());
+        let log = shared.hub.lock().await;
+        let entry = &log.audit.recent(1)[0];
+        assert_eq!((entry.actor.as_str(), entry.action.as_str()), ("mcp", "exec"));
+        assert_eq!(entry.result, "ipconfig.exe /all → ok");
+    }
+
+    #[tokio::test]
     async fn wake_reports_pcs_without_a_known_mac() {
         let mut hub = ServerHub::new("BT Lab 1", "admin-secret", "mcp-secret");
         for (id, mac) in [("PC-01", "AA:BB:CC:11:22:33"), ("PC-02", "")] {

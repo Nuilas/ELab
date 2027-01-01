@@ -215,6 +215,30 @@ pub fn initiate_forced_power_win(kind: PowerKind) -> Result<(), String> {
     }
 }
 
+/// Job Object around a started process; closing it leaves the processes alone.
+pub struct ProcessTreeWin(std::os::windows::io::OwnedHandle);
+
+impl ProcessTreeWin {
+    pub fn adopt(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle, OwnedHandle};
+        // SAFETY: the new job handle is owned by nobody else, and `child` keeps its process handle
+        // open for the whole call.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let tree = Self(OwnedHandle::from_raw_handle(job.0));
+            AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).ok()?;
+            Some(tree)
+        }
+    }
+
+    pub fn terminate(&self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self` owns a live job handle.
+        let _ = unsafe { TerminateJobObject(HANDLE(self.0.as_raw_handle()), 1) };
+    }
+}
+
 pub(super) fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }

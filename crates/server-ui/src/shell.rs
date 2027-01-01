@@ -385,6 +385,11 @@ enum Mood {
 }
 
 fn pill(key: String, mood: Mood, ic: &'static rune::Icon, msg: String, actions: Vec<El>, theme: &AppTheme) -> El {
+    let words = text(msg).font(theme.kit.ty.small_medium).color(theme.kit.c.text_base).truncate();
+    pill_of(key, mood, ic, words, actions, theme)
+}
+
+fn pill_of(key: String, mood: Mood, ic: &'static rune::Icon, words: El, actions: Vec<El>, theme: &AppTheme) -> El {
     let (k, c) = (&theme.kit, &theme.kit.c);
     let (bg, border, fg) = match mood {
         Mood::Info => (theme.colors.accent_soft, theme.colors.accent.alpha(0.35), theme.colors.accent),
@@ -403,7 +408,7 @@ fn pill(key: String, mood: Mood, ic: &'static rune::Icon, msg: String, actions: 
         .fill(bg)
         .border(1.0, border)
         .child(icon(ic, 14.0).color(fg))
-        .child(text(msg).font(k.ty.small_medium).color(c.text_base).truncate().shrink().min_w(0.0))
+        .child(words.shrink().min_w(0.0))
         .child(row().gap(4.0).center_y().children(actions))
 }
 
@@ -417,11 +422,17 @@ fn some_names(s: &AppState, ids: &[String]) -> String {
 pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
     let mut items: Vec<El> = Vec::new();
     if let Some(what) = &s.mcp_pending_approval {
-        let item = pill(
+        // Wrapped, never cut: the teacher has to see all of what is approved, a command above all.
+        let words = text(format!("Yapay zekâ aracı onay istiyor (60 sn): {what}"))
+            .font(theme.kit.ty.small_medium)
+            .color(theme.kit.c.text_base)
+            .wrap()
+            .py(6.0);
+        let item = pill_of(
             "mcp-banner".into(),
             Mood::Warning,
             &icons::KEY,
-            format!("Yapay zekâ aracı onay istiyor (60 sn): {what}"),
+            words,
             vec![
                 text_btn("mcp-approve", "Onayla", Tone::Active, theme, |st| st.decide_mcp_approval(true)),
                 text_btn("mcp-deny", "Reddet", Tone::Normal, theme, |st| st.decide_mcp_approval(false)),
@@ -528,8 +539,12 @@ pub(crate) fn now_strip(s: &AppState, theme: &AppTheme) -> Option<El> {
 pub(crate) fn now_strip_height(s: &AppState, width: f32) -> f32 {
     let words = |n: usize, buttons: f32| 7.0 * n as f32 + 60.0 + buttons;
     let mut pills: Vec<f32> = Vec::new();
+    let mut wrapped = 0.0;
     if let Some(what) = &s.mcp_pending_approval {
-        pills.push(words(40 + what.chars().count(), 130.0).min(760.0));
+        let chars = 40 + what.chars().count();
+        pills.push(words(chars, 130.0).min(760.0));
+        // About 80 characters fit on a line beside the buttons.
+        wrapped = chars.div_ceil(80).saturating_sub(1) as f32 * 18.0;
     }
     if !s.alarm_ids().is_empty() {
         pills.push(words(48, 120.0));
@@ -555,7 +570,7 @@ pub(crate) fn now_strip_height(s: &AppState, width: f32) -> f32 {
         }
         x += w + 8.0;
     }
-    rows * 42.0 + 2.0
+    rows * 42.0 + 2.0 + wrapped
 }
 
 /// The short answer to the last command, at the bottom in the middle.

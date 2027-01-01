@@ -621,8 +621,49 @@ pub fn execute_command(
 
 const UPDATE_RX_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long `exec` waits for the rest of the output, and for a killed process to be gone.
+const EXEC_GRACE: Duration = Duration::from_secs(2);
+
+/// Output of a running command, collected on its own thread. What came so far is readable at any
+/// time: a process left in the background can hold the pipe open long after the command ended.
+struct OutputCapture {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    closed: std::sync::mpsc::Receiver<()>,
+}
+
+impl OutputCapture {
+    /// Keeps the first `cap` bytes and reads the rest away, so the command never blocks on output.
+    fn start(stream: Option<impl std::io::Read + Send + 'static>, cap: usize) -> Self {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (open, closed) = std::sync::mpsc::channel::<()>();
+        if let Some(mut stream) = stream {
+            let sink = bytes.clone();
+            std::thread::spawn(move || {
+                let _open = open; // Dropped at the end: `closed` reports it.
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = stream.read(&mut chunk) {
+                    let Ok(mut kept) = sink.lock() else { break };
+                    let room = cap.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            });
+        }
+        Self { bytes, closed }
+    }
+
+    /// The output so far, and whether it is complete; waits for the rest until `until` at most.
+    fn finish(self, until: std::time::Instant) -> (String, bool) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let complete =
+            matches!(self.closed.recv_timeout(left), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        let bytes = self.bytes.lock().map(|b| b.clone()).unwrap_or_default();
+        (String::from_utf8_lossy(&bytes).trim().to_owned(), complete)
+    }
+}
+
+/// Runs `program` and returns its output. Commands run one after the other, so this must end soon
+/// after `timeout_s` whatever the program started (OWASP A04).
 fn exec_direct_command(program: &str, args: &[String], timeout_s: u16) -> Result<String, String> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
 
     elab_proto::validate::validate_exec(program, args, timeout_s).map_err(str::to_owned)?;
@@ -640,42 +681,26 @@ fn exec_direct_command(program: &str, args: &[String], timeout_s: u16) -> Result
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("komut başlatılamadı ({program}): {e}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(64 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s.take(32 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
+    let tree = crate::win::ProcessTree::adopt(&child);
+    let stdout = OutputCapture::start(child.stdout.take(), 64 * 1024);
+    let stderr = OutputCapture::start(child.stderr.take(), 32 * 1024);
     let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(timeout_s));
-    let mut timed_out = false;
-    let status = loop {
+    let wait_until = |child: &mut std::process::Child, until: std::time::Instant| loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(status) => break status,
             Err(_) => break None,
         }
     };
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
-    let mut combined = String::from_utf8_lossy(&out_bytes).trim().to_owned();
-    let err_text = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+    let mut status = wait_until(&mut child, deadline);
+    let timed_out = status.is_none();
+    if timed_out {
+        tree.kill(&mut child);
+        status = wait_until(&mut child, std::time::Instant::now() + EXEC_GRACE);
+    }
+    let until = std::time::Instant::now() + EXEC_GRACE;
+    let (mut combined, out_complete) = stdout.finish(until);
+    let (err_text, err_complete) = stderr.finish(until);
     if !err_text.is_empty() {
         if !combined.is_empty() {
             combined.push_str("\n[stderr]\n");
@@ -686,6 +711,9 @@ fn exec_direct_command(program: &str, args: &[String], timeout_s: u16) -> Result
     let max_chars = 3500usize;
     if combined.chars().count() > max_chars {
         combined = combined.chars().take(max_chars).collect::<String>() + "…";
+    }
+    if !(out_complete && err_complete) {
+        combined.push_str("\n[arka planda süren süreç var, çıktı eksik olabilir]");
     }
     if timed_out {
         return Err(format!("zaman aşımı ({timeout_s} sn)\n{combined}"));
@@ -2100,6 +2128,27 @@ async fn run_multicast_receiver(
 #[cfg(test)]
 mod collect_pattern_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn exec_ends_on_time_whatever_the_command_started() {
+        let run = |args: &[&str], timeout_s| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let started = Instant::now();
+            (exec_direct_command("cmd.exe", &args, timeout_s), started.elapsed())
+        };
+        assert_eq!(run(&["/c", "echo", "merhaba"], 30).0.as_deref(), Ok("[çıkış=0]\nmerhaba"));
+
+        // `ping` is a child of `cmd` and holds the output pipe.
+        let (result, took) = run(&["/c", "ping", "-n", "20", "127.0.0.1"], 1);
+        assert!(result.is_err_and(|e| e.starts_with("zaman aşımı")));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        // `cmd` itself ends at once; what it left behind may go on.
+        let (result, took) = run(&["/c", "start", "/b", "ping", "-n", "20", "127.0.0.1"], 30);
+        assert!(result.is_ok_and(|m| m.contains("arka planda")));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
 
     #[test]
     fn pictures_slow_down_when_unneeded_and_a_screenshot_stays_a_while() {

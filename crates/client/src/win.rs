@@ -881,6 +881,32 @@ pub fn set_udp_rcvbuf(sock: &tokio::net::UdpSocket, bytes: i32) {
     }
 }
 
+/// A started process together with everything it starts afterwards, to end them all at once.
+/// Something the process starts before [`ProcessTree::adopt`] returns is not covered.
+pub struct ProcessTree {
+    #[cfg(windows)]
+    job: Option<win_impl::ProcessTreeWin>,
+}
+
+impl ProcessTree {
+    pub fn adopt(child: &std::process::Child) -> Self {
+        #[cfg(not(windows))]
+        let _ = child;
+        Self {
+            #[cfg(windows)]
+            job: win_impl::ProcessTreeWin::adopt(child),
+        }
+    }
+
+    pub fn kill(&self, child: &mut std::process::Child) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = child.kill();
+    }
+}
+
 /// Executes an immediate forced shutdown or reboot (plan.md §6, §13).
 pub fn initiate_forced_power(kind: PowerKind) -> Result<(), String> {
     #[cfg(windows)]
