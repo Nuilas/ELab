@@ -66,9 +66,19 @@ jobs:
           $pre = [bool]$Matches[3]
           if (-not $pre) {
             # Kararlı sürüm tüm okullara otomatik gider: yalnız korumalı main'den çıkabilir.
-            git fetch --no-tags origin main
-            git merge-base --is-ancestor HEAD origin/main
-            if ($LASTEXITCODE -ne 0) { throw "Kararlı etiket ($tag) main dalındaki bir commit'e konmalı." }
+            if (Get-Command git -ErrorAction SilentlyContinue) {
+              git fetch --no-tags origin main
+              git merge-base --is-ancestor HEAD origin/main
+              if ($LASTEXITCODE -ne 0) { throw "Kararlı etiket ($tag) main dalındaki bir commit'e konmalı." }
+            } else {
+              # Self-hosted NetworkService PATH'inde git yoksa GitHub compare API ile doğrula.
+              $repo = '${{ github.repository }}'
+              $sha = '${{ github.sha }}'
+              $cmp = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/compare/main...$sha" -Headers @{ 'User-Agent' = 'ELab-Release' }
+              if ($cmp.status -notin @('identical', 'behind')) {
+                throw "Kararlı etiket ($tag) main dalındaki bir commit'e konmalı (compare=$($cmp.status))."
+              }
+            }
           }
           "ELAB_VERSION=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "ELAB_NUM_VERSION=$numVer" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
