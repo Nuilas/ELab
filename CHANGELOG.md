@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.1-beta.2] - 2027-01-01
+
 ### Düzeltildi
 
 - Yapay zekâ aracının çalıştırdığı komut, onay isteğinde ve işlem kayıtlarında programı ve argümanlarıyla görünüyor.
