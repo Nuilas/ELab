@@ -74,6 +74,7 @@ mod tests {
             last_result: None,
             last_seen_unix: 0,
             muted: None,
+            student_name: String::new(),
         }
     }
 

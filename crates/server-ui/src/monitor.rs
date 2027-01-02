@@ -731,8 +731,9 @@ fn list_view(s: &AppState, shown: &[usize], area: Area, theme: &AppTheme) -> El 
             .gap(6.0)
             .center_y()
             .child(text(pc.name().to_owned()).font(k.ty.ui_medium).color(c.text_base).truncate().min_w(0.0));
-        if pc.name() != pc.hostname && !pc.hostname.is_empty() {
-            name = name.child(text(pc.hostname.clone()).font(k.ty.small).color(c.text_faint).truncate().shrink().min_w(0.0));
+        let other = if pc.student.is_empty() { pc.hostname.as_str() } else { pc.pc_name() };
+        if pc.name() != other && !other.is_empty() {
+            name = name.child(text(other.to_owned()).font(k.ty.small).color(c.text_faint).truncate().shrink().min_w(0.0));
         }
         let off = !pc.is_on();
         let cell = |n: usize, blocked: bool, flip: fn(&mut AppState, &str, bool)| {

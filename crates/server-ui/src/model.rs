@@ -209,6 +209,8 @@ pub struct PcEntry {
     pub hostname: String,
     /// The teacher's own name for this PC (`""` = none).
     pub alias: String,
+    /// What the student typed as their name on this logon (`""` = nothing).
+    pub student: String,
     pub account: String,
     pub fg_app: String,
     pub os_label: String,
@@ -565,6 +567,7 @@ impl AppState {
                 id: format!("PC-{n:02}"),
                 hostname: format!("PC-{n:02}"),
                 alias: String::new(),
+                student: String::new(),
                 account: format!("LAB5-OGRENCI{n:02}"),
                 fg_app: app_name.into(),
                 os_label: if n == 12 {

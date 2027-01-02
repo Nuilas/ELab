@@ -5,6 +5,16 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Öğrenci, bilgisayar açılınca adını ve soyadını yazıyor; yazana kadar bu ekran kapanmıyor. Öğrenci bilgisayarında da yeni sürüm gerekir.
+- Öğretmen ekranında bilgisayar adının yerine öğrencinin adı görünüyor; sıralama bilgisayar adına göre kalıyor.
+- Öğrencinin gördüğü kilit ekranı, acil parola penceresi ve mesaj kartı yeni koyu görünüme geçti.
+
+### Düzeltildi
+
+- Acil parola penceresi, ekran ölçeği %100'den büyük öğrenci bilgisayarında küçük görünmüyor.
+
 ## [0.3.1-beta.4] - 2027-01-02
 
 ### Eklendi

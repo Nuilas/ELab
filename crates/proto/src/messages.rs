@@ -117,6 +117,10 @@ pub struct ThumbPaceMsg {
 pub struct FgAppMsg {
     pub display_name: String,
     pub has_icon_png: bool,
+    /// What the student typed as their name on this logon, `""` = nothing yet. Older clients never
+    /// ask for it and leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub student_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

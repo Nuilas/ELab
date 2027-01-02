@@ -124,7 +124,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(pc.name().to_owned())
+                            text(pc.pc_name().to_owned())
                                 .font(k.ty.small_medium)
                                 .color(if is_alarm { c.danger.fg } else { c.text_base })
                                 .truncate(),
@@ -729,7 +729,7 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     for pc in &s.pcs {
         let id = pc.id.clone();
         pc_chips = pc_chips.child(
-            Button::new(pc.name().to_owned())
+            Button::new(pc.pc_name().to_owned())
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(move |st: &mut AppState| st.issue_uninstall_code(id.clone()))
@@ -787,7 +787,7 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .center_y()
                         .fill(sp.row_active_bg)
                         .child(icon(&icons::KEY, 15.0).color(sp.accent))
-                        .child(text(format!("{} kaldırma kodu", s.name_of(&id))).font(k.ty.small_medium).color(c.text_base))
+                        .child(text(format!("{} kaldırma kodu", s.pc_name_of(&id))).font(k.ty.small_medium).color(c.text_base))
                         .child(text(code).font(rune::TextStyle::new(18.0, 600.0)).color(sp.accent))
                         .child(el().grow(1.0))
                         .child(text(format!("{minutes} dk geçerli")).font(k.ty.small).color(c.text_muted))
@@ -1483,7 +1483,7 @@ fn settings_audit_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         if i > 0 {
             card = card.child(settings_row_divider(sp));
         }
-        let names: Vec<String> = e.targets.iter().take(3).map(|t| s.name_of(t)).collect();
+        let names: Vec<String> = e.targets.iter().take(3).map(|t| s.pc_name_of(t)).collect();
         let who = match e.targets.as_slice() {
             [] => String::new(),
             [all] if all == "all" => "tüm sınıf".into(),

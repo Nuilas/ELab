@@ -40,7 +40,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Etki alanı | **Domain'de değil**, çalışma grubu (2026-12-15) | Yerel hesaplar yeterli; makine hesabı parola yenilemesi ve GPO ile UWF çakışması yok. Ayarlar istemci tarafından yerel olarak yapılır |
 | Windows baskısı | Şu an Pro; **Education'a geçirilecek** | UWF yalnız Education / Enterprise / IoT Enterprise'da var; Pro ve Pro Education'da yok (§13 baskı tablosu). Dondurma **yalnız UWF** ile (`C:` her zaman korunur; iç diskteki ek birimler kurulumda tek tek sorulur, USB diskler atlanır). **Yedek yöntem yok** (2026-12-15 kararı, `profile` çıkarıldı): UWF olmayan veya UWF'nin sorun çıkardığı PC'de dondurma olmaz, uygulamanın geri kalanı çalışır (§13) |
 | Öğrenci hesabı | Şu an yerel yönetici. Hesap adları okuldan okula değişir. **Yeni hesap açılmaz, hesap türüne dokunulmaz** (2026-12-15) | PC'de **zaten kullanılan aktif hesap** kullanılır, adı ve türü ne olursa olsun (planda "öğrenci hesabı" = bu ortak hesap). Yöneticiyse yönetici kalır; koruma UWF'nin yeniden başlatmada geri dönmesine ve kurcalama alarmına dayanır (§5 A01, §10) |
-| Oturum açma | Öğrenciler parolasız masaüstüne düşüyor, **öğrenciler oturum açmaz, öğrenci adı yok** | Tek parolasız yerel hesap zaten şifresiz açıldığı için oturum ayarına dokunulmaz (yalnız birden çok hesap varsa kurulum raporlar). Izgarada makine adı + oturumdaki ortak hesabın adı; yardımcı her zaman çalışır |
+| Oturum açma | Öğrenciler parolasız masaüstüne düşüyor, **öğrenciler oturum açmaz** | Tek parolasız yerel hesap zaten şifresiz açıldığı için oturum ayarına dokunulmaz (yalnız birden çok hesap varsa kurulum raporlar). Öğrenci açılışta adını ve soyadını yazar (2027-01-02 kararı, §8); ızgarada bu ad, yazılmamışsa makine adı görünür; yardımcı her zaman çalışır |
 | Geri yükleme | Windows'un yerel özelliği; uzaktan ve CLI'dan | `elabctl freeze …` Aşama 2'de; UWF WMI üzerinden |
 | Overlay | 8 GB yeterli, PC'ler her gün kapatılıyor (2026-12-15: artırılmaz) | Disk overlay 8 GB, eşikler %70 / %90. Dolarsa zorla yeniden başlatma yok, %90 uyarısı yeterli. Kapatmanın gerçek olması için Hızlı Başlatma ve hazırda bekletme kapatılır (§13) |
 | BitLocker | Öğrenci PC'lerinde kullanılmıyor; **varsa kapatılır** (2026-12-15) | `freeze setup` onay sormadan şifreyi çözer ve otomatik cihaz şifrelemesini engeller (§13 Hazırlık 1a). Disk şifresiz kalır: bilinçli kabul edilen risk (§5 A02) |
@@ -285,7 +285,7 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
   - Parola veya kısayol değişince yeni özet ilk bağlantıda tüm istemcilere gider; o an kapalı olan PC açılınca alır. Çevrimdışı PC'de eski parola geçerli kalır.
 - **Otomatik oturum:** PC açılınca öğrenci hesabının oturumu kendiliğinden açılır; yardımcı her zaman çalışır.
 - **KVKK:**
-  - Öğrenciler oturum açmaz, öğrenci adı tutulmaz; ızgarada yalnız makine adı, ortak hesabın adı ve ön plandaki programın adı/simgesi (pencere başlığı, site adresi ve geçmiş yok).
+  - Öğrencinin açılışta yazdığı ad yalnız bellekte ve oturum boyunca tutulur: diske, yedeğe, `audit.log`'a yazılmaz, REST/MCP'ye verilmez; PC kapanınca silinir. Izgarada bundan başka makine adı, ortak hesabın adı ve ön plandaki programın adı/simgesi vardır (pencere başlığı, site adresi ve geçmiş yok).
   - İzleme sürerken öğrenci ekranında kırmızı, tıklanamayan "Öğretmen bu ekranı görüntülüyor" göstergesi; anlık görüntüde 5 sn görünür.
   - Keylogger yok (klavye kancası yalnız kilit sırasında ve yalnız kısayol engeller, tuş kaydetmez), ekran kaydı yok.
   - İzleme başlangıç/bitişi audit'e yazılır; MCP ekran görüntüsü varsayılan kapalı.
@@ -388,6 +388,9 @@ Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalı
 - **MCP onayları:** MCP'den gelen yüksek etkili istekler ana ekranda Onayla / Reddet ile bekler; 60 sn içinde onaylanmazsa reddedilir.
 - **Onay isteyen işlemler:** kapatma, yeniden başlatma, dondurma ve çözme (PC'ler hemen yeniden başlar), ödev klasörünü temizleme, programları kapatma ve kayıt silme; pencere kaç PC'nin etkileneceğini adlarıyla yazar.
 - **Görünüm:** açık ve koyu tema (varsayılan: Windows'un seçimi). En küçük pencere 1080×600.
+- **Ad Soyad ekranı (2027-01-02 kararı):** öğrenci oturumu açılınca tam ekran gelir; en az iki sözcük yazılana kadar kapatılamaz, küçültülemez, Windows tuşu ve Alt+Tab ile geçilemez; öğretmen bağlı olmasa da çıkar. Üstüne yalnız kilit, yayın, öğretmen mesajı ve acil parola penceresi gelir; öğretmen uzaktan kontrolle yazabilir. Ad o Windows oturumu boyunca geçerlidir: yardımcı yeniden başlarsa (ör. güncelleme) yeniden sorulmaz, yeni oturumda sorulur.
+- **Görünen ad:** öğrencinin adı, yoksa PC adı. Sıralama ve oda düzeni her zaman PC adına göredir; listede ve Bilgiler'de PC adı da yazar. Ad öğrencinin beyanıdır: hedef seçiminde, kayıtlarda ve kaldırma kodunda PC adı geçer.
+- **Öğrencinin gördüğü pencereler** (ad, kilit, acil parola, mesaj) öğretmen uygulamasının koyu renklerini ve düğme biçimini kullanır, her zaman koyudur ve ekran ölçeğine uyar. Yazı tipi Windows'un Segoe UI'ıdır; öğrenci programına yazı tipi gömülmez.
 - **Deneme kipi (yalnız geliştirme derlemesi):** `ELAB_DEMO=1` örnek bir sınıf açar; ağ, kayıt ve ayar dosyası kullanmaz.
 - **Ayarlar → Güvenlik, acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7), "bağlantı kopunca kilidi ve sesi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider.
 
@@ -619,7 +622,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
     1. Otomatik oturum açan hesap varsa (Winlogon `DefaultUserName`) o;
     2. yoksa kurulum anında ekranda açık olan oturumun hesabı (`WTSGetActiveConsoleSessionId`);
     3. ikisi de yoksa kurulum durur ve "PC'de öğrencilerin kullandığı hesapla oturum açıp tekrar çalıştırın" der.
-    Hesap SID'iyle `client.json`'a yazılır; adı sunucu kartında gösterilir. Öğrenciler oturum açmaz, öğrenci adı yoktur.
+    Hesap SID'iyle `client.json`'a yazılır; adı sunucu kartında gösterilir. Öğrenciler oturum açmaz.
   - **Oturum açma:** PC'de tek parolasız yerel hesap zaten şifresiz açılıyorsa kayıt defterine dokunulmaz. Birden çok hesap yüzünden oturum açma ekranında kalınıyorsa kurulum raporlar (parola kayıt defterine düz metin yazılmaz).
   - **Hesap türüne dokunulmaz** (2026-12-15 kararı): hesap yöneticiyse yönetici, standartsa standart kalır. Başka hiçbir hesabın parolasına, grubuna veya görünürlüğüne dokunulmaz. Gerekçe: dondurma açıkken öğrencinin yaptığı değişiklikler yeniden başlatınca silinir. Kalan riskler §5 A01'de.
   - WoL ayarlarını yalnız **denetler** (NIC "Wake on Magic Packet", `powercfg /devicequery wake_armed`, Hızlı Başlatma); çalışan mevcut ayarlara dokunmaz. Eksik bulursa raporlar; `--fix-wol` verilirse düzeltir.
@@ -1192,7 +1195,7 @@ Toplanan\Sınav\2026-12-15 10.40\
 | Başkasının adıyla klasör açılmış | Engellenemez; `_liste.csv` her klasörün hangi PC'den geldiğini gösterir |
 
 - `_liste.csv` her satırda klasör adı, PC adı, dosya sayısı, toplam boyut ve toplama saatini içerir. Bu dosya Excel'de Türkçe karakterleri doğru göstermek için UTF-8 BOM'lu yazılır. CSV formül enjeksiyonuna karşı `=`, `+`, `-`, `@` ile başlayan hücrelerin başına `'` eklenir (öğrencinin yazdığı klasör adları bu dosyaya girer).
-- Ad klasörünü her zaman öğrenci kendisi açar; ELab öğrenci adı sormaz ve saklamaz (yoklama yok, 2026-12-15 kararı).
+- Ad klasörünü her zaman öğrenci kendisi açar; açılışta yazılan ad toplamada kullanılmaz (yoklama yok, 2026-12-15 kararı).
 
 **Sonuç listesi:** her PC için ✓ dosya sayısı ve boyutu / boş / çevrimdışı / oturum yok / sınır aşıldı / açık dosya okunamadı / hata. Liste CSV olarak dışa aktarılabilir.
 
@@ -1283,7 +1286,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | Uygulama ve web geçmişi kaydı (öğrenci başına) | Kişisel veri birikimi; yalnız anlık görünüm alındı |
 | İzinli site listesi ("yalnız bunlar", beyaz liste) | DNS süzgeci ve proxy gerektirir; yasaklı site listesi hosts ile alındı (2026-12-15), izinli liste alınmadı |
 | Sohbet, sohbet kaydı, öğrenci günlüğü | Öğretmen kararıyla yok (2026-12-15) |
-| Yoklama ("Adını yaz" penceresi, şube/numara alanları) | Öğretmen kararıyla yok (2026-12-15); öğrenci adı sorulmaz, saklanmaz |
+| Yoklama (gelen/gelmeyen listesi, şube/numara alanları) | Öğretmen kararıyla yok (2026-12-15). Açılışta ad sorulur (2027-01-02 kararı) ama saklanmaz |
 | Kısa sınav, otomatik puanlama, anket | Öğretmen kararıyla yok (2026-12-15) |
 | Sınav modu / politika profilleri | Öğretmen kararıyla yok (2026-12-15); kısıtlamalar ve dosya toplama ayrı ayrı kullanılır |
 | Yasaklı program listesi (uygulama engelleme) | Şimdilik yok (2026-12-15 kararı); ileride istenirse Aşama 3'e eklenir |

@@ -116,7 +116,6 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let lock_cls = wide("ELabLockWindow");
         let kvkk_cls = wide("ELabKvkkOverlay");
-        let emg_cls = wide("ELabEmergencyWindow");
         let show_cls = wide("ELabShowWindow");
 
         let wc_show = WNDCLASSW {
@@ -169,17 +168,6 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         .ok()
         .map(|h| HICON(h.0))
         .unwrap_or_default();
-
-        let wc_emg = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(emergency_wnd_proc),
-            hInstance: hinst.into(),
-            hIcon: big_icon,
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
-            lpszClassName: PCWSTR(emg_cls.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc_emg);
 
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -239,122 +227,15 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         KVKK_HWND.store(kvkk_hwnd.0 as isize, Ordering::SeqCst);
 
         // Hidden topmost Emergency Panel dialog (shown on Ctrl+Shift+F7)
-        let emg_w = 460;
-        let emg_h = 220;
-        let emg_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
-            PCWSTR(emg_cls.as_ptr()),
-            PCWSTR(wide("ELab — Acil Durum Paneli").as_ptr()),
-            WS_CAPTION | WS_SYSMENU,
-            vx + (vw - emg_w) / 2,
-            vy + (vh - emg_h) / 2,
-            emg_w,
-            emg_h,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .map_err(|e| format!("Acil durum penceresi oluşturulamadı: {e}"))?;
+        let emg_hwnd = emergency::create(hinst.into(), big_icon)?;
         if !big_icon.is_invalid() {
             SendMessageW(emg_hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big_icon.0 as isize)));
         }
         if !small_icon.is_invalid() {
             SendMessageW(emg_hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small_icon.0 as isize)));
         }
-        EMERGENCY_HWND.store(emg_hwnd.0 as isize, Ordering::SeqCst);
 
         student_ui::create_notice_window(hinst.into())?;
-
-        let _ = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("STATIC").as_ptr()),
-            PCWSTR(wide("Öğretmen acil durum parolası:").as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            16,
-            14,
-            410,
-            22,
-            Some(emg_hwnd),
-            None,
-            Some(hinst.into()),
-            None,
-        );
-        let edit_hwnd = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("EDIT").as_ptr()),
-            PCWSTR(wide("").as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
-            16,
-            40,
-            412,
-            26,
-            Some(emg_hwnd),
-            Some(HMENU(ID_EDIT_PASS as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .map_err(|e| format!("Parola alanı oluşturulamadı: {e}"))?;
-        EMERGENCY_EDIT_HWND.store(edit_hwnd.0 as isize, Ordering::SeqCst);
-
-        let _ = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("BUTTON").as_ptr()),
-            PCWSTR(wide("Kilidi Aç").as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            16,
-            80,
-            110,
-            30,
-            Some(emg_hwnd),
-            Some(HMENU(ID_BTN_UNLOCK as *mut _)),
-            Some(hinst.into()),
-            None,
-        );
-        let _ = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("BUTTON").as_ptr()),
-            PCWSTR(wide("Kilit + USB/İnternet Aç").as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            136,
-            80,
-            190,
-            30,
-            Some(emg_hwnd),
-            Some(HMENU(ID_BTN_UNBLOCK as *mut _)),
-            Some(hinst.into()),
-            None,
-        );
-        let _ = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("BUTTON").as_ptr()),
-            PCWSTR(wide("İptal").as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            336,
-            80,
-            92,
-            30,
-            Some(emg_hwnd),
-            Some(HMENU(ID_BTN_CANCEL as *mut _)),
-            Some(hinst.into()),
-            None,
-        );
-        let status_hwnd = CreateWindowExW(
-            Default::default(),
-            PCWSTR(wide("STATIC").as_ptr()),
-            PCWSTR(wide("").as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            16,
-            124,
-            412,
-            44,
-            Some(emg_hwnd),
-            Some(HMENU(ID_LBL_STATUS as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .map_err(|e| format!("Durum etiketi oluşturulamadı: {e}"))?;
-        EMERGENCY_STATUS_HWND.store(status_hwnd.0 as isize, Ordering::SeqCst);
 
         if updating {
             if let Ok(mut t) = LOCK_TEXT.lock() {
@@ -363,6 +244,8 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
             LOCK_ACTIVE.store(true, Ordering::SeqCst);
             let _ = ShowWindow(lock_hwnd, SW_SHOW);
         }
+        // While ELab updates itself nobody types; the helper after the update asks.
+        let name_hwnd = if updating { None } else { name_screen::start(hinst.into())? };
 
         // Unidirectional reply writer thread (Helper -> Service)
         std::thread::spawn(|| {
@@ -372,6 +255,13 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
                     continue;
                 };
                 let mut write_f = BufWriter::with_capacity(64 * 1024, raw_write_f);
+                // The service keeps the name only as long as this pipe is open.
+                if let Some(name) = name_screen::given()
+                    && let Err(_) = write_pipe_reply(&mut write_f, &PipeReply::StudentName { name }).and_then(|()| write_f.flush())
+                {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
                 loop {
                     let replies: Vec<PipeReply> = match HELPER_OUTBOX.lock() {
                         Ok(guard) => match HELPER_OUTBOX_CV.wait_timeout_while(
@@ -655,8 +545,10 @@ pub fn run_ui_helper_win(updating: bool) -> Result<(), String> {
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0).ok();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            // Enable Tab/Enter keyboard navigation inside the Emergency Panel dialog.
-            if !IsDialogMessageW(emg_hwnd, &msg).as_bool() {
+            // Enable Tab/Enter keyboard navigation inside the Emergency Panel and the name screen.
+            if !IsDialogMessageW(emg_hwnd, &msg).as_bool()
+                && !name_hwnd.is_some_and(|h| IsDialogMessageW(h, &msg).as_bool())
+            {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

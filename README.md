@@ -45,6 +45,7 @@ Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince
 | İnternet, USB bellek, site engeli, ses | Sağ üstteki anahtarlar; **Liste** görünümünde her bilgisayar için ayrı |
 | Oda düzeni | `Ctrl+K` → **Oda**, sonra altta **Yerleşimi düzenle** → ekranları sürükle |
 | Tek bilgisayar | Sağ tık: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme, bilgiler |
+| Öğrenci adı | Öğrenci bilgisayar açılınca adını ve soyadını yazar; ekranlarda bilgisayar adının yerine bu görünür, sıralama bilgisayar adına göre kalır. Yazılmamışsa bilgisayar adı görünür |
 | Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
 
 Yayın altta süresiyle durur; sorunlar sol menüde sayılır. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
@@ -193,12 +194,14 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 22. **Ses** kapalıyken öğrenci ses tuşu, ses ayarı ya da kulaklıkla sesi açamamalı; bağlantı kesilip gelince yeniden kapanmalı; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
 23. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı.
 24. **Liste**: tek bilgisayarın internet, USB, site engeli ve ses anahtarı yalnız onu değiştirmeli; kapalı bilgisayarda anahtar olmamalı.
+25. **Ad Soyad ekranı**: PC açılınca çıkmalı; `Alt+F4`, Windows tuşu, `Alt+Tab`, `Ctrl+Alt+Del` → Görev Yöneticisi ile geçilememeli, başlangıçta açılan programlar üstüne çıkmamalı; yazılan ad öğretmende birkaç saniyede görünmeli, sıra değişmemeli. Ekran açıkken kilit, yayın, mesaj ve `Ctrl+Shift+F7` denenir. Yeniden başlatınca yine sormalı, güncellemeden sonra sormamalı.
 
 **G. Kaldırma**
-25. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
+26. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.
 
 ## Güvenlik ve KVKK Notları
-- Öğrenciler oturum açmaz; öğrenci adı/yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.
+- Öğrencinin açılışta yazdığı ad soyad yalnız ders sırasında öğretmenin ekranında görünür; diske, yedeğe ve kayıtlara yazılmaz, bilgisayar kapanınca silinir.
+- Öğrenciler oturum açmaz; yoklama, klavye kaydı (keylogger), pencere başlığı veya web geçmişi tutulmaz.
 - Ekran akışı AES-256-GCM ile şifrelenir; anahtar her oturumda 32 rastgele bayttır, UDP TTL=1 (yönlendiriciyi geçmez). Paketleri öğretmen ayrıca Ed25519 ile imzalar; aynı anahtarı bilen bir öğrenci sahte görüntü yayınlayamaz. Eski istemciler güncellenene kadar yayını göremez.
 - REST API yalnız `127.0.0.1`'i dinler; yönetim işlemleri Admin token'ı ister. MCP araçları **izin listesi** (`MCP_ALLOWED_ACTIONS`) ile sınırlıdır; yasak listesi yaklaşımı kullanılmaz. Kısıtlama kaldıran işlemler ve 10 dakikada 3'ten fazla PC'ye giden işlemler öğretmen onayı bekler.
 - İlk sürümler kod imzasızdır; indirmeleri yalnız GitHub Releases'tan yapıp `SHA256SUMS` ve GitHub derleme kanıtı (`gh attestation verify`) ile doğrulayın.

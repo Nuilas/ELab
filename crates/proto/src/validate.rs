@@ -424,6 +424,18 @@ pub fn validate_program(raw: &str) -> Result<String, ValidationError> {
     if ok { Ok(s.to_owned()) } else { Err(invalid()) }
 }
 
+pub const STUDENT_NAME_MAX_CHARS: usize = 48;
+
+/// Checks what a student typed as first and last name and tidies its spaces. `None` = not a name:
+/// fewer than two words, too long, or something else than letters and the marks used in names.
+/// Who a PC is never depends on it.
+pub fn clean_student_name(raw: &str) -> Option<String> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let allowed = |c: char| c.is_alphabetic() || matches!(c, ' ' | '.' | '-' | '\'' | '’');
+    let words = name.split(' ').filter(|w| w.chars().any(char::is_alphabetic)).count();
+    (words >= 2 && name.chars().count() <= STUDENT_NAME_MAX_CHARS && name.chars().all(allowed)).then_some(name)
+}
+
 /// Only `http://` and `https://` links are allowed to be clickable in student messages (plan.md §5.5a).
 pub fn is_safe_message_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -578,6 +590,21 @@ mod tests {
         // `transport::collect_dest_path`).
         assert_eq!(sanitize_student_folder_name("  Şule Öğrenci.. "), "Şule Öğrenci");
         assert_eq!(sanitize_student_folder_name("..."), "_adsız");
+    }
+
+    #[test]
+    fn a_student_name_has_two_words_of_letters() {
+        for (typed, name) in [
+            ("  Şule   Öğrenci ", "Şule Öğrenci"),
+            ("Ahmet Can Yılmaz-Ak", "Ahmet Can Yılmaz-Ak"),
+            ("Ayşe K.", "Ayşe K."),
+        ] {
+            assert_eq!(clean_student_name(typed).as_deref(), Some(name));
+        }
+        let long = format!("Ali {}", "a".repeat(STUDENT_NAME_MAX_CHARS));
+        for bad in ["", "   ", "Ali", "Ali .", "Ali 123", "=Ali Veli", "Ali\u{202E} Veli", "<b>Ali Veli", &long] {
+            assert_eq!(clean_student_name(bad), None, "{bad}");
+        }
     }
 
     #[test]

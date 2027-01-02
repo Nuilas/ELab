@@ -2,6 +2,10 @@
 //! Window procedures of the lock, broadcast, KVKK and emergency windows; input hooks.
 
 use super::*;
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_LBUTTONDOWN,
+};
 
 /// Toggles `HKCU\...\Policies\{System,Explorer}` values (`DisableTaskMgr`,
 /// `DisableLockWorkstation`, `DisableChangePassword`, `NoLogoff`) so pressing `Ctrl+Alt+Del`
@@ -625,6 +629,7 @@ pub(super) unsafe extern "system" fn emergency_wnd_proc(hwnd: HWND, msg: u32, wp
             let edit = HWND(EMERGENCY_EDIT_HWND.load(Ordering::SeqCst) as *mut _);
             let status = HWND(EMERGENCY_STATUS_HWND.load(Ordering::SeqCst) as *mut _);
             let empty = wide("");
+            emergency::fit_to_scale(hwnd);
             let prompt = wide("Parola doğrulaması Session 0 servisinde yapılır (5 yanlışta kilitlenir).");
             let _ = SetWindowTextW(edit, PCWSTR(empty.as_ptr()));
             let _ = SetWindowTextW(status, PCWSTR(prompt.as_ptr()));
@@ -662,9 +667,17 @@ pub(super) unsafe extern "system" fn emergency_wnd_proc(hwnd: HWND, msg: u32, wp
             LRESULT(0)
         },
         WM_COMMAND => {
-            let ctrl_id = (wparam.0 & 0xFFFF) as isize;
+            let ctrl_id = match (wparam.0 & 0xFFFF) as isize {
+                1 => emergency::enter_presses(unsafe { emergency::focused_control() }),
+                id => id,
+            };
             match ctrl_id {
-                1 | ID_BTN_UNLOCK | ID_BTN_UNBLOCK => {
+                // Got or lost the focus, or its text changed.
+                ID_EDIT_PASS => unsafe {
+                    emergency::redraw_field(hwnd);
+                    LRESULT(0)
+                },
+                ID_BTN_UNLOCK | ID_BTN_UNBLOCK => {
                     let password = read_and_clear_emergency_password();
                     if password.is_empty() {
                         let status = HWND(EMERGENCY_STATUS_HWND.load(Ordering::SeqCst) as *mut _);
@@ -694,6 +707,29 @@ pub(super) unsafe extern "system" fn emergency_wnd_proc(hwnd: HWND, msg: u32, wp
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
         }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            paint::buffered(hdc, rc, |dc| emergency::draw_background(dc, rc));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        },
+        WM_DRAWITEM => unsafe {
+            emergency::draw_button(&*(lparam.0 as *const DRAWITEMSTRUCT));
+            LRESULT(1)
+        },
+        WM_CTLCOLOREDIT => unsafe { emergency::control_colors(HDC(wparam.0 as *mut _), true) },
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe { emergency::control_colors(HDC(wparam.0 as *mut _), false) },
+        WM_LBUTTONDOWN => unsafe {
+            let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+            if emergency::in_field(x, y) {
+                let _ = SetFocus(Some(HWND(EMERGENCY_EDIT_HWND.load(Ordering::SeqCst) as *mut _)));
+            }
+            LRESULT(0)
+        },
         WM_CLOSE => unsafe {
             let _ = read_and_clear_emergency_password();
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -745,10 +781,13 @@ pub(super) unsafe extern "system" fn low_level_kb_proc(code: i32, wparam: WPARAM
                 if covered && !emg_open && (is_down || win_key) {
                     return LRESULT(1);
                 }
+                if is_down && !emg_open && name_screen::keys_go_elsewhere() {
+                    return LRESULT(1);
+                }
                 // Lock escape shortcuts stay blocked even while the emergency panel is open:
                 // it opens without a password, so it must not become a way to switch
-                // desktops/windows away from the lock screen.
-                if LOCK_ACTIVE.load(Ordering::Relaxed) {
+                // desktops/windows away from the lock screen. The name screen can't be left either.
+                if LOCK_ACTIVE.load(Ordering::Relaxed) || name_screen::ASKING.load(Ordering::Relaxed) {
                     let blocked = win_key
                         || (alt && (vk == VK_TAB.0 || vk == VK_F4.0 || vk == VK_ESCAPE.0))
                         || (ctrl && vk == VK_ESCAPE.0);

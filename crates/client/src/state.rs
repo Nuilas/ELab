@@ -271,6 +271,8 @@ pub enum PipeReply {
     },
     RemoteStatus { ok: bool, message: String },
     ToolResult { id: u64, ok: bool, message: String },
+    /// The student gave their name, now or before this helper was started.
+    StudentName { name: String },
     Error { message: String },
 }
 

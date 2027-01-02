@@ -248,6 +248,8 @@ pub struct UiPipeHandle {
     /// The teacher's window with the PC cards is hidden.
     pictures_unwatched: StdAtomicBool,
     latest_fg_app: Mutex<String>,
+    /// What the logged-on student typed as their name, `""` = nothing yet.
+    student_name: Mutex<String>,
     expected_helper_pid: Mutex<Option<u32>>,
     /// Last lock state (`Some(text)` = locked) and overlay text, replayed whenever a new helper
     /// connects — otherwise killing the helper (or a logon) would silently unlock the PC.
@@ -767,6 +769,17 @@ impl UiPipeHandle {
             .and_then(|g| if g.is_empty() { None } else { Some(g.clone()) })
     }
 
+    /// An empty name takes the last one away: the helper is gone, and a new one says it again.
+    pub fn store_student_name(&self, name: String) {
+        if let Ok(mut g) = self.student_name.lock() {
+            *g = name;
+        }
+    }
+
+    pub fn student_name(&self) -> String {
+        self.student_name.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     pub fn push_emergency_request(&self, password: String, action: String) {
         if let Ok(mut q) = self.pending_emergency.lock() {
             if q.len() >= 8 {
@@ -1186,6 +1199,16 @@ mod tests {
         assert!(p.set_muted(true, Duration::ZERO, || true).is_err(), "no answer");
         assert!(!p.is_muted(), "the teacher is told that it failed, so it must not happen later");
         assert_eq!(p.drain_queued(), [again(false)]);
+    }
+
+    #[test]
+    fn the_teacher_is_told_who_sits_at_the_pc_until_the_helper_is_gone() {
+        let p = UiPipeHandle::new();
+        assert_eq!(p.student_name(), "");
+        p.store_student_name("Ali Veli".into());
+        assert_eq!(p.student_name(), "Ali Veli");
+        p.store_student_name(String::new());
+        assert_eq!(p.student_name(), "");
     }
 
     #[test]

@@ -226,8 +226,14 @@ pub fn action_label(action: &str) -> &str {
 }
 
 impl PcEntry {
-    /// The teacher's name for this PC, else its current Windows name, else its enrollment id.
+    /// Who sits at the PC; the name of the PC while the student has given none.
     pub fn name(&self) -> &str {
+        if self.student.is_empty() { self.pc_name() } else { &self.student }
+    }
+
+    /// The teacher's name for this PC, else its current Windows name, else its enrollment id.
+    /// Places in the class go by it: they must not move when a student gives a name.
+    pub fn pc_name(&self) -> &str {
         if !self.alias.trim().is_empty() {
             &self.alias
         } else if !self.hostname.trim().is_empty() {
@@ -301,6 +307,10 @@ impl AppState {
         self.pcs.iter().find(|p| p.id == id).map_or(id, |p| p.name()).to_owned()
     }
 
+    pub fn pc_name_of(&self, id: &str) -> String {
+        self.pcs.iter().find(|p| p.id == id).map_or(id, |p| p.pc_name()).to_owned()
+    }
+
     /// Whether a command can reach anybody; says so if not.
     fn anybody_on(&mut self) -> bool {
         if self.targets_on() > 0 {
@@ -335,7 +345,7 @@ impl AppState {
 
     /// The live backend has a new list of PCs: natural order, and no selection of a PC that is gone.
     pub fn set_pcs(&mut self, mut pcs: Vec<PcEntry>) {
-        pcs.sort_by(|a, b| natural_cmp(a.name(), b.name()).then_with(|| natural_cmp(&a.id, &b.id)));
+        pcs.sort_by(|a, b| natural_cmp(a.pc_name(), b.pc_name()).then_with(|| natural_cmp(&a.id, &b.id)));
         self.pcs = pcs;
         let known = |id: &String| self.pcs.iter().any(|p| &p.id == id);
         self.selected_ids.retain(known);
@@ -948,7 +958,7 @@ fn state_of(pcs: &[&PcEntry], blocked: impl Fn(&PcEntry) -> bool) -> SwitchState
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PowerConfirmAction;
+    use crate::model::{MonitorLayout, PowerConfirmAction};
 
     #[test]
     fn pcs_are_listed_the_way_people_count() {
@@ -956,6 +966,23 @@ mod tests {
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["PC-1", "pc-2", "PC-02b", "PC-10", "Öğretmen"]);
         assert_eq!(fold("ISPARTA İzmir ılık"), "isparta izmir ilik");
+    }
+
+    #[test]
+    fn a_student_name_is_shown_but_does_not_move_the_pc() {
+        let mut s = AppState::sample_lab();
+        let order = |s: &AppState| s.pcs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let before = (order(&s), s.room_plan());
+        let mut pcs = s.pcs.clone();
+        pcs[0].student = "Zeynep Yılmaz".into();
+        pcs[14].student = "Ahmet Ak".into();
+        pcs.reverse();
+        s.set_pcs(pcs);
+        assert_eq!((order(&s), s.room_plan()), before);
+        assert_eq!((s.name_of("PC-01"), s.pc_name_of("PC-01")), ("Zeynep Yılmaz".into(), "PC-01".into()));
+        assert_eq!(s.name_of("PC-02"), "PC-02", "no name given: the PC");
+        s.set_view(MonitorLayout::List);
+        assert_eq!(s.filtered_indices(), (0..15).collect::<Vec<_>>(), "also in the list");
     }
 
     #[test]

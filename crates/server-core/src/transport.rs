@@ -1688,6 +1688,8 @@ where
         rec.folder_total_mb = hello.folder_total_mb;
         rec.cert_sha256 = client_cert_sha256.clone();
         rec.app_version = sanitize_display_text(&hello.app_version, 32);
+        // The PC may have been restarted for another student: it says the name again right away.
+        rec.student_name.clear();
         h.upsert_host(rec);
         let mut clean_freeze = hello.freeze;
         clean_freeze.protected_volumes = clean_freeze
@@ -1930,6 +1932,9 @@ where
                     let mut h = hub.lock().await;
                     if let Some(host) = h.hosts.get_mut(&host_id) {
                         host.fg_app = sanitize_display_text(&fg.display_name, 64);
+                        if let Some(name) = fg.student_name {
+                            host.student_name = elab_proto::validate::clean_student_name(&name).unwrap_or_default();
+                        }
                     }
                 }
             }
@@ -2336,6 +2341,7 @@ where
             let remote_ended = s.remote.on_disconnect(&host_id);
             if let Some(host) = h.hosts.get_mut(&host_id) {
                 host.online = false;
+                host.student_name.clear();
                 host.last_seen_unix = chrono::Utc::now().timestamp();
             }
             if let Some(e) = remote_ended {
@@ -3167,6 +3173,29 @@ mod tests {
         })
         .await
         .expect("a command that failed is not shown as if it held");
+
+        for (sent, shown) in [
+            (Some("  Şule   Öğrenci "), "Şule Öğrenci"),
+            (None, "Şule Öğrenci"),
+            (Some("=CMD|'x'"), ""),
+            (Some("Ali Veli"), "Ali Veli"),
+        ] {
+            let fg = FgAppMsg { display_name: "Word".into(), has_icon_png: false, student_name: sent.map(Into::into) };
+            let header_json = serde_json::to_string(&fg).unwrap();
+            let f = Frame { kind: FrameKind::FgApp, header_json, payload: vec![] };
+            write_frame(&mut cli, &f, MAX_SESSION_FRAME_BYTES).await.unwrap();
+            let arrived = async {
+                while hub.lock().await.hosts["PC-04"].student_name != shown {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), arrived).await.expect(shown);
+        }
+        {
+            let h = hub.lock().await;
+            assert!(!serde_json::to_string(&h.hosts["PC-04"]).unwrap().contains("Ali"), "not stored, not in REST");
+            assert!(h.resolve_targets(&crate::hub::TargetSelector { ids: vec!["Ali Veli".into()], ..Default::default() }).is_err());
+        }
 
         let tx = sessions.lock().await.senders.get("PC-04").cloned().expect("PC-04 registered");
         let req_err = tx

@@ -92,6 +92,10 @@ pub struct HostRecord {
     /// `None` until the teacher or the PC said something since this program started.
     #[serde(skip)]
     pub muted: Option<bool>,
+    /// What the student typed as their name on this logon, `""` = nothing. Only for the teacher's
+    /// screen: never stored, never given to REST/MCP, and no command is aimed by it.
+    #[serde(skip)]
+    pub student_name: String,
 }
 
 impl HostRecord {
@@ -139,6 +143,7 @@ impl HostRecord {
             last_result: None,
             last_seen_unix: 0,
             muted: None,
+            student_name: String::new(),
         }
     }
 }

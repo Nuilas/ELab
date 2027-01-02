@@ -80,6 +80,9 @@ pub(crate) fn info(s: &AppState, id: &str, theme: &AppTheme) -> El {
     }
     let or_dash = |t: &str| if t.trim().is_empty() { "—".to_owned() } else { t.to_owned() };
     let mut facts = col().w_full().gap(8.0);
+    if !pc.student.is_empty() {
+        facts = facts.child(fact("Öğrenci", pc.student.clone(), c.text_base, theme));
+    }
     if pc.is_on() {
         facts = facts.child(fact("Şu anda", or_dash(&pc.fg_app), c.text_base, theme));
     }

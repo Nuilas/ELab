@@ -117,7 +117,12 @@ fn hits(s: &AppState) -> Vec<Hit> {
     }));
     all.extend(s.pcs.iter().map(|p| Hit {
         ic: &icons::MONITOR,
-        title: if p.alias.is_empty() { p.id.clone() } else { format!("{} ({})", p.alias, p.id) },
+        title: match (p.student.is_empty(), p.alias.is_empty()) {
+            (true, true) => p.id.clone(),
+            (true, false) => format!("{} ({})", p.alias, p.id),
+            (false, true) => format!("{} ({})", p.student, p.id),
+            (false, false) => format!("{} ({}, {})", p.student, p.alias, p.id),
+        },
         hint: if p.is_on() { p.fg_app.clone() } else { "kapalı".into() },
         act: Act::Pc(p.id.clone()),
     }));

@@ -354,6 +354,16 @@ fn is_demo() -> bool {
     cfg!(debug_assertions) && std::env::var_os("ELAB_DEMO").is_some()
 }
 
+/// Most students have given their name.
+fn give_names(s: &mut AppState, view: MonitorLayout) {
+    let names = ["Zeynep Yılmaz", "Ali Kaya", "", "Mehmet Can Demir", "Ayşe Nur Karaosmanoğlu", "Ece Ak"];
+    for (pc, name) in s.pcs.iter_mut().filter(|p| p.is_on()).zip(names) {
+        pc.student = name.into();
+    }
+    s.set_view(view);
+    s.set_theme(Some(true));
+}
+
 /// Views of the window for `--scene`, to look at them without clicking through.
 type Scene = (&'static str, fn(&mut AppState));
 const SCENES: &[Scene] = &[
@@ -368,6 +378,8 @@ const SCENES: &[Scene] = &[
     ("settings", |s: &mut AppState| s.settings_open = true),
     ("room", |s: &mut AppState| s.set_view(MonitorLayout::Room)),
     ("list", |s: &mut AppState| s.set_view(MonitorLayout::List)),
+    ("names", |s: &mut AppState| give_names(s, MonitorLayout::Screens)),
+    ("names-list", |s: &mut AppState| give_names(s, MonitorLayout::List)),
     ("one", |s: &mut AppState| s.open_zoom("PC-02")),
     ("one-alarm", |s: &mut AppState| s.open_zoom("PC-04")),
     ("several", |s: &mut AppState| s.selected_ids.extend(["PC-01", "PC-02", "PC-05"].map(String::from))),

@@ -443,6 +443,7 @@ fn host_to_pc_entry(
         id: h.id.clone(),
         hostname: h.hostname.clone(),
         alias: h.alias.clone(),
+        student: h.student_name.clone(),
         account: h.account_name.clone(),
         fg_app: h.fg_app.clone(),
         os_label: format!("{} {}", h.os_version, h.os_edition).trim().to_owned(),
@@ -787,6 +788,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         p.id.hash(&mut hasher);
                         p.hostname.hash(&mut hasher);
                         p.alias.hash(&mut hasher);
+                        p.student_name.hash(&mut hasher);
                         p.online.hash(&mut hasher);
                         p.locked.hash(&mut hasher);
                         p.muted.hash(&mut hasher);

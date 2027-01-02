@@ -925,6 +925,12 @@ impl PicturePace {
     }
 }
 
+/// The app in front and who sits at the PC.
+fn fg_app_frame(ui_pipe: &crate::win::UiPipeHandle, app: String) -> Frame {
+    let student_name = Some(ui_pipe.student_name());
+    frame_of(FrameKind::FgApp, &FgAppMsg { display_name: app, has_icon_png: false, student_name })
+}
+
 /// Sends the screen picture and the app in front, each only when it changed. A requested
 /// screenshot is sent at once and in any case: somebody waits for it.
 async fn picture_loop(ui_pipe: Arc<crate::win::UiPipeHandle>, out_tx: mpsc::Sender<Frame>) {
@@ -933,11 +939,21 @@ async fn picture_loop(ui_pipe: Arc<crate::win::UiPipeHandle>, out_tx: mpsc::Send
     let mut pace = PicturePace::default();
     let mut sent_picture: Option<[u8; 32]> = None;
     let mut sent_app = String::new();
+    let mut sent_name = String::new();
     loop {
         let round = tokio::select! {
             _ = tick.tick() => true,
             () = ui_pipe.screenshot_asked() => false,
         };
+        // Also while no pictures are taken, and when the student logged off.
+        let name = ui_pipe.student_name();
+        if name != sent_name {
+            sent_name = name;
+            let app = ui_pipe.latest_fg_app().unwrap_or_else(|| "Masaüstü".into());
+            if out_tx.send(fg_app_frame(&ui_pipe, app)).await.is_err() {
+                return;
+            }
+        }
         if !ui_pipe.is_helper_connected() {
             // Nobody is logged on: an empty picture takes the last user's screen off the card.
             if sent_picture.take().is_some() {
@@ -964,8 +980,7 @@ async fn picture_loop(ui_pipe: Arc<crate::win::UiPipeHandle>, out_tx: mpsc::Send
         };
         if let Some(app) = ui_pipe.latest_fg_app().filter(|a| *a != sent_app) {
             sent_app.clone_from(&app);
-            let f = frame_of(FrameKind::FgApp, &FgAppMsg { display_name: app, has_icon_png: false });
-            if out_tx.send(f).await.is_err() {
+            if out_tx.send(fg_app_frame(&ui_pipe, app)).await.is_err() {
                 return;
             }
         }
@@ -1003,7 +1018,7 @@ fn collect_telemetry(
 
     ui_pipe.send(&PipeCommand::GetForegroundApp);
     let fg_name = ui_pipe.latest_fg_app().unwrap_or_else(crate::win::query_foreground_app_name);
-    out.push(frame_of(FrameKind::FgApp, &FgAppMsg { display_name: fg_name, has_icon_png: false }));
+    out.push(fg_app_frame(ui_pipe, fg_name));
 
     let freeze_state = frame_of(
         FrameKind::FreezeState,

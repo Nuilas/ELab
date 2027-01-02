@@ -28,10 +28,14 @@ pub(super) fn show_notice(text: String, timeout_s: Option<u32>) {
         }
         notices.push(Notice { text, link, until });
     }
-    let hwnd = HWND(NOTICE_HWND.load(Ordering::SeqCst) as *mut _);
+    let hwnd = notice_window();
     if !hwnd.0.is_null() {
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_NOTICE, WPARAM(0), LPARAM(0)) };
     }
+}
+
+pub(super) fn notice_window() -> HWND {
+    HWND(NOTICE_HWND.load(Ordering::SeqCst) as *mut _)
 }
 
 /// Creates the window hidden. Must run on the thread with the message loop.
@@ -61,6 +65,7 @@ pub(super) unsafe fn create_notice_window(hinst: windows::Win32::Foundation::HIN
             None,
         )
         .map_err(|e| format!("Mesaj penceresi oluşturulamadı: {e}"))?;
+        paint::dark_frame(hwnd);
         NOTICE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     }
     Ok(())

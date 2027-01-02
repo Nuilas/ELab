@@ -286,9 +286,13 @@ pub fn start_pipe_and_supervisor_win(
                     PipeReply::ToolResult { id, ok, message } => {
                         sup_pipe_wake.store_tool_result(id, ok, message);
                     }
+                    PipeReply::StudentName { name } => {
+                        sup_pipe_wake.store_student_name(elab_proto::validate::clean_student_name(&name).unwrap_or_default());
+                    }
                     _ => {}
                 }
             }
+            sup_pipe_wake.store_student_name(String::new());
             // Helper disconnected/died: wake the outbound command pipe only if this PID is
             // still the active helper (never tear down a freshly spawned replacement helper).
             if rep_active_pid
