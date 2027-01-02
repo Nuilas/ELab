@@ -424,7 +424,7 @@ pub fn execute_command(
             ui_pipe.run_tool(LessonTool::CloseApps, TOOL_WAIT, crate::win::has_logged_on_user)
         }
         ClientAction::Mute { on } => {
-            ui_pipe.run_tool(LessonTool::Mute { on }, TOOL_WAIT, crate::win::has_logged_on_user)
+            ui_pipe.set_muted(on, TOOL_WAIT, crate::win::has_logged_on_user)
         }
         ClientAction::Screenshot => {
             ui_pipe.request_screenshot();
@@ -1080,6 +1080,7 @@ pub fn handle_emergency_request(
 
     cfg.emergency_lockout.record_success();
     ui_pipe.send(&PipeCommand::Unlock);
+    ui_pipe.release_mute();
 
     let msg = match action {
         "unlock_and_unblock" => {
@@ -1252,6 +1253,7 @@ pub async fn run_service_loop(store: Arc<ClientStore>, ui_pipe: Arc<crate::win::
             // Connection dropped: optionally auto-unlock student PC (plan.md §6)
             if !crate::win::is_service_stopping() && cfg.lock().await.unlock_on_disconnect {
                 ui_pipe.send(&PipeCommand::Unlock);
+                ui_pipe.release_mute();
             }
             break;
         }
@@ -1333,6 +1335,7 @@ async fn run_session<IO>(
         lesson_tools: true,
         large_files: true,
         stream_repair: true,
+        muted: ui_pipe.is_muted(),
     };
     if !write_session_frame(&mut wr, &frame_of(FrameKind::Hello, &hello)).await {
         return;

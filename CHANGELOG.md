@@ -5,6 +5,11 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Düzeltildi
+
+- Öğretmen sesi kapatınca öğrenci ses tuşlarıyla, ayarlardan ya da kulaklık takarak sesi yeniden açamıyor.
+- Ses aygıtı olmayan ya da bağlantısı gidip gelen bilgisayarda ses anahtarı artık kendiliğinden açık konuma dönmüyor.
+
 ## [0.3.1-beta.3] - 2027-01-01
 
 ### Düzeltildi

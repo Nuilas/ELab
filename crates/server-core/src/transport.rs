@@ -1633,7 +1633,7 @@ where
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<Frame>(32);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let (generation, cfg_action, sites_action, auto_show_frame, session_tx) = {
+    let (generation, cfg_action, sites_action, mute_again, auto_show_frame, session_tx) = {
         let mut h = hub.lock().await;
         let mut s = sessions.lock().await;
         // Re-verify certificate registration under the combined lock so a host revoked while
@@ -1665,6 +1665,10 @@ where
         rec.online = true;
         rec.last_seen_unix = chrono::Utc::now().timestamp();
         rec.locked = hello.locked;
+        // The PC frees its sound when the connection is lost; a short break must not end the
+        // teacher's command.
+        let wanted = *rec.muted.get_or_insert(hello.muted);
+        let mute_again = (hello.lesson_tools && wanted != hello.muted).then_some(wanted);
         let new_mac = sanitize_display_text(&hello.mac, 32);
         if !new_mac.is_empty() && crate::wol::parse_mac(&new_mac).is_ok() {
             rec.mac = new_mac;
@@ -1741,7 +1745,7 @@ where
         } else {
             None
         };
-        (g, cfg, sites, show_frame, tx)
+        (g, cfg, sites, mute_again, show_frame, tx)
     };
     // Push authoritative server config (emergency Argon2id hash, hotkey, safety-net) on every Hello.
     let _ = session_tx.send_action(cfg_action).await;
@@ -1750,6 +1754,9 @@ where
         && let Err(e) = session_tx.send_action(sites_action).await
     {
         audit_and_persist(&mut *hub.lock().await, store.as_deref(), &host_id, "sites.push_failed", &host_id, &e);
+    }
+    if let Some(on) = mute_again {
+        let _ = session_tx.send_action(ClientAction::Mute { on }).await;
     }
     let auto_show_session_id = if let Some((sid, show_frame)) = auto_show_frame {
         let _ = session_tx.send_control(show_frame).await;
@@ -1980,6 +1987,12 @@ where
                             {
                                 host.locked = true;
                             }
+                        }
+                        if let "mute" | "unmute" = action_label
+                            && !r.ok
+                            && let Some(host) = h.hosts.get_mut(&host_id)
+                        {
+                            host.muted = Some(action_label == "unmute");
                         }
                         let result_msg = if action_label == "exec" {
                             sanitize_display_text(&r.message, 3500)
@@ -2758,6 +2771,7 @@ mod tests {
             lesson_tools: true,
             large_files: true,
             stream_repair: true,
+            muted: false,
         };
         write_frame(
             &mut cli_mtls,
@@ -2846,6 +2860,7 @@ mod tests {
             lesson_tools: true,
             large_files: true,
             stream_repair: true,
+            muted: false,
         };
         write_frame(
             &mut cli,
@@ -2960,6 +2975,7 @@ mod tests {
             lesson_tools: true,
             large_files: true,
             stream_repair: true,
+            muted: false,
         };
         write_frame(
             &mut cli,
@@ -3070,7 +3086,9 @@ mod tests {
         let signed = ca.sign_client_csr(&csr_pem, "PC-04").unwrap();
 
         let mut hub_inner = ServerHub::new("BT Lab 1", "adm", "mcp");
-        hub_inner.upsert_host(HostRecord::enrolled("PC-04", "PC-04", &signed.serial_hex, &signed.sha256_hex));
+        let mut enrolled = HostRecord::enrolled("PC-04", "PC-04", &signed.serial_hex, &signed.sha256_hex);
+        enrolled.muted = Some(true);
+        hub_inner.upsert_host(enrolled);
         let hub = Arc::new(Mutex::new(hub_inner));
         let mut live = LiveSessions::default();
         live.begin_collect_job("job-99".into(), None, CollectNaming::ByPc);
@@ -3115,6 +3133,7 @@ mod tests {
             lesson_tools: true,
             large_files: true,
             stream_repair: true,
+            muted: false,
         };
         write_frame(
             &mut cli,
@@ -3128,6 +3147,26 @@ mod tests {
         let cfg_frame = read_frame(&mut cli, MAX_SESSION_FRAME_BYTES).await.unwrap();
         assert_eq!(cfg_frame.kind, FrameKind::Cmd);
         let cfg_cmd: CommandMsg = serde_json::from_str(&cfg_frame.header_json).unwrap();
+
+        // The PC comes back with its sound on, but the teacher had switched it off.
+        let mute_frame = read_frame(&mut cli, MAX_SESSION_FRAME_BYTES).await.unwrap();
+        let mute: CommandMsg = serde_json::from_str(&mute_frame.header_json).unwrap();
+        assert!(matches!(mute.action, ClientAction::Mute { on: true }));
+        let refused = CommandResultMsg { request_id: mute.request_id, ok: false, message: "ses değiştirilemedi".into() };
+        write_frame(
+            &mut cli,
+            &Frame { kind: FrameKind::Result, header_json: serde_json::to_string(&refused).unwrap(), payload: vec![] },
+            MAX_SESSION_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while hub.lock().await.hosts["PC-04"].muted != Some(false) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a command that failed is not shown as if it held");
 
         let tx = sessions.lock().await.senders.get("PC-04").cloned().expect("PC-04 registered");
         let req_err = tx
@@ -3194,7 +3233,7 @@ mod tests {
             .audit
             .recent(10)
             .iter()
-            .filter(|e| e.action == "cmd.result_error" && e.actor == "PC-04")
+            .filter(|e| e.action == "cmd.result_error" && e.actor == "PC-04" && !e.result.starts_with("mute: "))
             .collect();
         assert_eq!(err_audits.len(), 1);
         assert!(err_audits[0].result.starts_with("freeze_on: uwfmgr hata (5):"));

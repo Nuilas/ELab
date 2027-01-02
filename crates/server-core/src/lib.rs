@@ -73,6 +73,7 @@ mod tests {
             app_version: String::new(),
             last_result: None,
             last_seen_unix: 0,
+            muted: None,
         }
     }
 

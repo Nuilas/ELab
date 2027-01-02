@@ -70,6 +70,9 @@ pub struct HelloMsg {
     /// not enough ([`ShowReportMsg`]). For older clients keyframes are sent every second.
     #[serde(default)]
     pub stream_repair: bool,
+    /// The sound is held off on the teacher's command. Older clients never say so.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

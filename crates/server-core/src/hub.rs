@@ -88,6 +88,10 @@ pub struct HostRecord {
     /// When the PC was last connected (Unix seconds); 0 = never.
     #[serde(default)]
     pub last_seen_unix: i64,
+    /// What the teacher wants of the sound: `Some(true)` is off, also after the PC was away.
+    /// `None` until the teacher or the PC said something since this program started.
+    #[serde(skip)]
+    pub muted: Option<bool>,
 }
 
 impl HostRecord {
@@ -134,6 +138,7 @@ impl HostRecord {
             app_version: String::new(),
             last_result: None,
             last_seen_unix: 0,
+            muted: None,
         }
     }
 }

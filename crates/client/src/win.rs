@@ -257,6 +257,8 @@ pub struct UiPipeHandle {
     sticky_show: Mutex<Option<(u16, u16, bool)>>,
     /// Active remote view/control session `(control, max_fps)`, replayed if helper restarts.
     sticky_remote: Mutex<Option<(bool, u8)>>,
+    /// The teacher switched the sound off: every new helper holds it off again.
+    sticky_mute: StdAtomicBool,
     remote_cv: Condvar,
     /// Emergency panel requests `(password, action)` submitted from the verified user helper.
     pending_emergency: Mutex<Vec<(String, String)>>,
@@ -288,6 +290,9 @@ pub struct UiPipeHandle {
 /// Bound for queued helper commands while no helper is connected (prevents unbounded growth
 /// while holding a full 1920×1080 broadcast frame of 510 tiles without dropping mid-frame tiles).
 const MAX_PENDING_PIPE_COMMANDS: usize = 1024;
+
+/// Id of a lesson tool whose answer nobody waits for; those of `run_tool` start at 1.
+const UNASKED: u64 = 0;
 
 impl UiPipeHandle {
     pub fn new() -> Self {
@@ -496,8 +501,46 @@ impl UiPipeHandle {
         Err("öğrenci ekranı yanıt vermedi".into())
     }
 
+    /// Switches the sound off for as long as the teacher wants, or on again. The helper holds it
+    /// off; without a logged-on user the next one starts with it. What failed is taken back, so
+    /// that the PC never stays silent while the teacher is told that the command failed.
+    pub fn set_muted(
+        &self,
+        on: bool,
+        timeout: Duration,
+        user_logged_on: impl Fn() -> bool,
+    ) -> Result<String, String> {
+        let before = self.sticky_mute.swap(on, StdOrdering::AcqRel);
+        if !user_logged_on() {
+            let then = if on { "kullanıcı oturum açınca ses kapatılacak" } else { "ses serbest" };
+            return Ok(format!("{NO_USER_ON_SCREEN}; {then}"));
+        }
+        let result = self.run_tool(LessonTool::Mute { on }, timeout, user_logged_on);
+        if result.is_err() {
+            self.sticky_mute.store(before, StdOrdering::Release);
+            if before != on && self.is_helper_connected() {
+                self.send(&PipeCommand::Tool { id: UNASKED, tool: LessonTool::Mute { on: before } });
+            }
+        }
+        result
+    }
+
+    /// Nobody holds the sound off any more: the teacher is gone, or the emergency password was given.
+    pub fn release_mute(&self) {
+        if self.sticky_mute.swap(false, StdOrdering::AcqRel) {
+            self.send(&PipeCommand::Tool { id: UNASKED, tool: LessonTool::Mute { on: false } });
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.sticky_mute.load(StdOrdering::Acquire)
+    }
+
     pub fn store_tool_result(&self, id: u64, ok: bool, message: String) {
         const MAX_UNREAD: usize = 16;
+        if id == UNASKED {
+            return;
+        }
         if let Ok(mut results) = self.tool_results.lock() {
             if results.len() >= MAX_UNREAD {
                 results.pop_front();
@@ -511,7 +554,8 @@ impl UiPipeHandle {
         self.sticky_lock.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
-    /// Called when a verified helper connects: re-applies show + overlay + lock + remote (lock stays on top).
+    /// Called when a verified helper connects: re-applies show + overlay + lock + remote (lock stays
+    /// on top) and the sound that is held off.
     pub fn replay_sticky_state(&self) {
         let lock = self.sticky_lock.lock().ok().and_then(|g| g.clone());
         let overlay = self.sticky_overlay.lock().ok().and_then(|g| g.clone());
@@ -528,9 +572,13 @@ impl UiPipeHandle {
                         | PipeCommand::ShowStop
                         | PipeCommand::RemoteStart { .. }
                         | PipeCommand::RemoteStop
+                        | PipeCommand::Tool { id: UNASKED, .. }
                 )
             });
             let mut front: Vec<PipeCommand> = Vec::new();
+            if self.is_muted() {
+                front.push(PipeCommand::Tool { id: UNASKED, tool: LessonTool::Mute { on: true } });
+            }
             if let Some((width, height, windowed)) = show {
                 // The new helper's decoder can start with a keyframe only.
                 self.h264_awaiting_keyframe.store(true, StdOrdering::Release);
@@ -1116,6 +1164,28 @@ mod tests {
         };
         assert_eq!(p.run_tool(mute(), Duration::from_secs(30), || true), Ok("ses kapatıldı".into()));
         helper.join().unwrap();
+    }
+
+    #[test]
+    fn the_sound_stays_off_until_the_teacher_or_the_emergency_password_frees_it() {
+        let again = |on| PipeCommand::Tool { id: UNASKED, tool: LessonTool::Mute { on } };
+        let p = UiPipeHandle::new();
+        assert!(p.set_muted(true, Duration::ZERO, || false).is_ok(), "waits for the logon");
+        p.replay_sticky_state();
+        assert_eq!(p.drain_queued(), [again(true)]);
+        p.replay_sticky_state();
+        assert_eq!(p.drain_queued(), [again(true)], "also in a helper that was ended and restarted");
+
+        p.release_mute();
+        assert!(!p.is_muted());
+        assert_eq!(p.drain_queued(), [again(false)]);
+        p.release_mute();
+        assert!(p.drain_queued().is_empty(), "a sound nobody holds is left alone");
+
+        p.set_helper_connected(true);
+        assert!(p.set_muted(true, Duration::ZERO, || true).is_err(), "no answer");
+        assert!(!p.is_muted(), "the teacher is told that it failed, so it must not happen later");
+        assert_eq!(p.drain_queued(), [again(false)]);
     }
 
     #[test]

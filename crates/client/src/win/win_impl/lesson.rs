@@ -5,10 +5,11 @@
 use super::*;
 use crate::state::LessonTool;
 use elab_proto::validate::{validate_lesson_url, validate_program};
+use std::sync::Condvar;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::Media::Audio::{DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eRender};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -36,7 +37,15 @@ pub(super) fn run_lesson_tool(tool: &LessonTool) -> Result<String, String> {
             0 => "açık pencere yok".into(),
             n => format!("{n} pencereye kapanması söylendi"),
         }),
-        LessonTool::Mute { on } => set_mute(*on).map(|()| if *on { "ses kapatıldı" } else { "ses açıldı" }.into()),
+        LessonTool::Mute { on } => hold_mute(*on).map(|devices| {
+            match (*on, devices) {
+                (true, 0) => "ses aygıtı yok; takılırsa sesi kapalı kalır",
+                (true, _) => "ses kapatıldı",
+                (false, 0) => "ses serbest; ses aygıtı yok",
+                (false, _) => "ses açıldı",
+            }
+            .into()
+        }),
     }
 }
 
@@ -154,14 +163,72 @@ unsafe fn is_program_window(hwnd: HWND) -> bool {
     }
 }
 
-fn set_mute(on: bool) -> Result<(), String> {
+/// The teacher wants the sound off. Whoever changes the devices holds this lock, so that the
+/// keeper never mutes once more after the teacher switched the sound on.
+static MUTE_HELD: Mutex<bool> = Mutex::new(false);
+static MUTE_CV: Condvar = Condvar::new();
+/// How long a sound that the student switched on can be heard.
+const MUTE_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Switches the sound off and keeps it off, or on again; returns the number of devices.
+fn hold_mute(on: bool) -> Result<usize, String> {
+    static KEEPER: std::sync::Once = std::sync::Once::new();
     let _com = ComApartment::enter();
+    let mut held = MUTE_HELD.lock().map_err(|_| "iç hata")?;
+    let devices = mute_devices(on)?;
+    *held = on;
+    drop(held);
+    if on {
+        KEEPER.call_once(|| {
+            std::thread::spawn(keep_muted);
+        });
+        MUTE_CV.notify_all();
+    }
+    Ok(devices)
+}
+
+/// The student may use the volume keys, the mixer or other headphones: none of them brings the
+/// sound back. Sleeps without any work while the sound is free.
+fn keep_muted() {
+    let _com = ComApartment::enter();
+    let Ok(mut held) = MUTE_HELD.lock() else { return };
+    loop {
+        held = match if *held {
+            MUTE_CV.wait_timeout(held, MUTE_CHECK_EVERY).map(|(held, _)| held).map_err(|_| ())
+        } else {
+            MUTE_CV.wait(held).map_err(|_| ())
+        } {
+            Ok(held) => held,
+            Err(()) => return,
+        };
+        if *held {
+            // A device that was just unplugged is no reason to stop.
+            let _ = mute_devices(true);
+        }
+    }
+}
+
+/// Mutes or unmutes every sound output that is in use, and not only the default one: the student
+/// can choose another. Returns how many there are.
+fn mute_devices(on: bool) -> Result<usize, String> {
     unsafe {
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("ses aygıtı okunamadı: {e}"))?;
-        let speaker = devices.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|_| "ses aygıtı yok")?;
-        let volume: IAudioEndpointVolume =
-            speaker.Activate(CLSCTX_ALL, None).map_err(|e| format!("ses aygıtı açılamadı: {e}"))?;
-        volume.SetMute(on, std::ptr::null()).map_err(|e| format!("ses değiştirilemedi: {e}"))
+        let outputs = devices
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .map_err(|e| format!("ses aygıtı okunamadı: {e}"))?;
+        let count = outputs.GetCount().map_err(|e| format!("ses aygıtı okunamadı: {e}"))?;
+        let mut failed = None;
+        for i in 0..count {
+            let done = outputs.Item(i).and_then(|device| {
+                let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+                if volume.GetMute()?.as_bool() == on { Ok(()) } else { volume.SetMute(on, std::ptr::null()) }
+            });
+            failed = failed.or(done.err());
+        }
+        match failed {
+            Some(e) => Err(format!("ses değiştirilemedi: {e}")),
+            None => Ok(count as usize),
+        }
     }
 }
