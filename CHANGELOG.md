@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.1-beta.5] - 2027-01-02
+
 ### Eklendi
 
 - Öğrenci, bilgisayar açılınca adını ve soyadını yazıyor; yazana kadar bu ekran kapanmıyor. Öğrenci bilgisayarında da yeni sürüm gerekir.
