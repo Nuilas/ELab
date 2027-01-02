@@ -468,6 +468,7 @@ fn host_to_pc_entry(
         last_result: h.last_result.clone(),
         app_version: h.app_version.clone(),
         last_seen_unix: h.last_seen_unix,
+        muted: h.muted == Some(true),
     }
 }
 
@@ -788,6 +789,7 @@ pub fn start_live_backend(handle: AppHandle<AppState>) -> LiveBridge {
                         p.alias.hash(&mut hasher);
                         p.online.hash(&mut hasher);
                         p.locked.hash(&mut hasher);
+                        p.muted.hash(&mut hasher);
                         p.freeze.supported.hash(&mut hasher);
                         p.freeze.uwf_enabled.hash(&mut hasher);
                         p.freeze.current_enabled.hash(&mut hasher);
@@ -1384,6 +1386,13 @@ async fn apply_ui_command(
         UiCommand::Lesson { host_ids, action } => {
             {
                 let mut h = hub.lock().await;
+                if let ClientAction::Mute { on } = action {
+                    // One that is off gets no command, but must not come back muted later.
+                    let meant = |x: &&mut elab_server_core::hub::HostRecord| {
+                        (x.online || !on) && host_ids.as_ref().is_none_or(|ids| ids.contains(&x.id))
+                    };
+                    h.hosts.values_mut().filter(meant).for_each(|x| x.muted = Some(on));
+                }
                 let name = elab_server_core::transport::client_action_short_name(&action);
                 let detail = match &action {
                     ClientAction::OpenUrl { url } => url.clone(),

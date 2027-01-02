@@ -36,7 +36,7 @@ flowchart LR
 
 ## 2. Arayüz (Referans Tasarım)
 
-Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran; üstte hedef ve komutlar, altında süzgeç ve süren işler, ortada kart / oda / liste görünümü, sağda ayrıntı paneli. Aşağıdaki maddelerde geçen sol gezinti, dört gruplu araç çubuğu, alt durum çubuğu ve `Dondurma & O:` görünümü o tasarımdan öncesini anlatır; karşılıkları ana ekran ile **Ayarlar → Dondurma**'dır.
+Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2027-01-02): tek ana ekran; solda durum ve kayıtlı öğeler, üstte komutlar, ortada ekranlar / liste / oda, altta görünüm, yayın durumu ve ekran boyutu. Aşağıdaki maddelerde geçen sol gezinti, dört gruplu araç çubuğu, sağ ayrıntı çekmecesi ve `Dondurma & O:` görünümü o tasarımdan öncesini anlatır; karşılıkları ana ekran ile **Ayarlar → Dondurma**'dır.
 
 ---
 
@@ -193,7 +193,8 @@ Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran;
 - [ ] `crates/server-ui`:
   - `Ekranımı göster ▾` (kodda var, okulda denenmedi: `Yayın` düğmesi → ana ekran / pencere / monitör seçimi; düşük bant seçeneği yok) + yayın sırasında öğretmen masaüstünde `rune::overlay` (`WS_EX_NOACTIVATE`) yüzen kontrol ve ekran çizim (ok/kalem/vurgulayıcı) şeridi.
   - 1:1 canlı izleme/kontrol penceresi (`media-viewer` / `zoom-pan`, gecikme/kayıp telemetrisi), "Bu öğrencinin ekranını sınıfa göster", Hızlı Başlat, Ses Kapat, Çift Monitör.
-- [ ] Rune `dev` revizyon güncellemesi (`[patch.crates-io]` uyumuyla) + varsa Authenticode kod imzalama / MSI değerlendirmesi.
+- [x] Rune `dev` revizyon güncellemesi (2027-01-02: `96f2f57`, `[patch.crates-io]` kalktı)
+- [ ] Rune kararlı sürüm çıkarsa geçiş + varsa Authenticode kod imzalama / MSI değerlendirmesi.
 
 **Aşama 1b Pilot & Kabul Ölçütleri (15 PC, 1080p):**
 - Yazı/menü: < 1 Mbit/sn, öğretmen & öğrenci CPU < %3, gecikme p95 ≤ 50 ms, renkli küçük yazı bulanıksız.
@@ -258,7 +259,7 @@ Geçerli tasarım ve gerekçesi `plan.md` §8'dedir (2026-12-23): tek ana ekran;
 ---
 
 ### Aşama 5 — İleri Yönetim (Opsiyonel)
-- [x] **Grup çalışması:** PC'leri gruplara ayırma, toplu komut/kısıtlamayı tek gruba uygulama (kodda, 2026-12-23; okulda denenmedi).
+- [x] **Grup çalışması:** 2026-12-23'te yazıldı, kullanılmadığı için 2027-01-02'de kaldırıldı (plan §8).
 - [ ] **Donanım/yazılım envanteri & teknik görünüm:** Süreçler/servisler, Defender/güvenlik duvarı durumu, kurulu yazılımlar (`Table` görünümü).
 - [ ] **Uzaktan komut:** Seçili PC'lerde PowerShell çalıştırma (yalnız öğretmen arayüzü/CLI, onaylı, audit'li; MCP'ye kapalı).
 
@@ -275,6 +276,6 @@ Her aşama kapanmadan önce şu kontrollerin tamamı yeşil olmalıdır:
 | **A03 Enjeksiyon** | İstemci metinleri kontrol karakterlerinden temizlenir, Rune `text(...)` ile işlenir (Markdown kapalı); `_liste.csv` `=+-@` kaçışlı; `hosts` yalnız doğrulanmış alan adı → `0.0.0.0`/`::` | 1a, 3, 4 |
 | **A04 Güvensiz Tasarım** | `Winlogon\Shell` güncelleme güvenlik ağı (elektrik kesintisinde `explorer.exe` geri yükleme); WFP sabit GUID temizliği; toplama disk kotası + 4 PC eşzamanlılık sınırı | 1a, 3, 4 |
 | **A05 Yanlış Yapılandırma** | REST yalnız `127.0.0.1:7080` + `Host` denetimi; `LimitBlankPasswordUse=1`; öğrenci PC'de yalnız 1b'de `7445/udp` (yerel alt ağ + AES-GCM) | 1a, 1b |
-| **A06 Bileşenler** | `cargo deny` (RustSec açıkları dahil; `allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, CI'daki Rune `rev` denetimi ile `[patch.crates-io]` uyumu | 0b ve tüm aşamalar |
+| **A06 Bileşenler** | `cargo deny` (RustSec açıkları dahil; `allow-git` yalnız `anomalyco/rune`), `Cargo.lock` repoda, CI'daki Rune `rev` denetimi | 0b ve tüm aşamalar |
 | **A08 Bütünlük** | Ed25519 (`.epkg`) güncelleme doğrulaması, sürüm geri düşürme reddi, `SHA256SUMS` + GitHub attestation, alınan dosyalarda `Zone.Identifier` ADS + SHA-256 | 1a, 4 |
 | **A09 Loglama** | Tüm eylemler (`app`/`elabctl`/`mcp`), acil panel denemeleri, kurcalama olayları `audit.log`'a JSON satırı olarak yazılır (dönemlik saklama) | 1a ve sonrası |

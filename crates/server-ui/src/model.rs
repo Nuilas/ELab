@@ -42,6 +42,20 @@ impl SettingsTab {
             Self::Audit => "İşlem kayıtları",
         }
     }
+
+    /// One line under the title of the page.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::General => "Laboratuvarın adı, görünüm ve yayın",
+            Self::Enroll => "Öğrenci bilgisayarı ekleme ve kaldırma",
+            Self::Freeze => "Yeniden başlatınca eski hâline dönen bilgisayarlar",
+            Self::Restrictions => "Öğrencilerin açamayacağı siteler",
+            Self::Security => "Bağlantı yokken öğrenci bilgisayarını açan parola",
+            Self::Mcp => "Yapay zekâ ajanlarının bağlantısı ve izinleri",
+            Self::Maintenance => "Sürümler ve parolalı yedek",
+            Self::Audit => "Son 50 işlem, en yenisi üstte; tamamı audit.log dosyasında",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +88,30 @@ impl MonitorLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterKind {
     All,
-    Online,
     Locked,
     Offline,
     /// Needs a look: tampered freeze, failed command or update.
     Problem,
+}
+
+/// Column the list is sorted by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Doing,
+    Status,
+    Freeze,
+}
+
+/// The card that stays where it is while the size of the cards changes.
+#[derive(Clone, Debug)]
+pub struct SizeAnchor {
+    /// Point of the page the teacher meant; `None` = its middle.
+    pub at: Option<[f32; 2]>,
+    pub host_id: String,
+    /// Which part of the card lies at that point (0 = its top, 1 = its end).
+    pub part: f32,
+    pub used: std::time::Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +227,8 @@ pub struct PcEntry {
     /// Installed ELab client version reported in the last `Hello` (`""` = unknown).
     pub app_version: String,
     pub last_seen_unix: i64,
+    /// The teacher switched the sound off. It stays so after the PC was away.
+    pub muted: bool,
 }
 
 impl PcEntry {
@@ -296,19 +331,21 @@ pub struct AppState {
     pub lab_name: String,
     /// The saved state has arrived: until then an empty class says nothing about the lab.
     pub loaded: bool,
-    /// Saved with the server: look of the window, saved texts, groups.
+    /// Saved with the server: look of the window, saved texts.
     pub prefs: elab_server_core::lesson::TeacherPrefs,
     /// Seat (column, row) of each PC in the room plan.
     pub layout: BTreeMap<String, (i32, i32)>,
     pub tool: Option<Tool>,
     pub menu: Option<(MenuKind, [f32; 2])>,
+    /// The PC whose menu was opened while it was not one of the chosen: what the menu, or the
+    /// small window opened from it, does is for this PC only.
+    pub menu_pc: Option<String>,
     pub palette_open: bool,
     pub palette_edit: TextEdit,
     pub palette_index: usize,
-    pub search_edit: TextEdit,
     pub lock_edit: TextEdit,
     pub open_edit: TextEdit,
-    /// Name typed for a PC, a group or a quick item.
+    /// Name typed for a PC or a quick item.
     pub name_edit: TextEdit,
     pub lab_edit: TextEdit,
     /// Name typed on the main screen of a new lab. Not `lab_edit`: of two fields on the screen that
@@ -324,15 +361,24 @@ pub struct AppState {
     pub uninstall_code: Option<(String, String, std::time::Instant)>,
     pub pending_power_confirm: Option<PendingPowerConfirm>,
     pub marquee: Option<MarqueeDrag>,
-    /// Wheel movement over the cards that is not a whole notch yet.
+    /// Wheel movement for the size of the cards that is not a whole step yet.
     pub wheel_rest: f32,
-    /// Where the mouse was when it last turned the wheel over the cards, and the PC it meant.
-    pub wheel_over: Option<([f32; 2], Option<String>)>,
+    pub size_anchor: Option<SizeAnchor>,
+    /// Place of the knob while the size slider is being dragged.
+    pub size_drag: Option<f32>,
+    /// Width of the side menu when a drag of its edge began.
+    pub menu_drag: Option<f32>,
     /// How far the cards are scrolled, and the farthest they can be.
     pub cards_scroll: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
+    /// Width and height the cards have, as the window was last drawn; for the keys.
+    pub cards_area: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
     pub source_picker: Option<SourcePicker>,
     pub release_notes: Option<crate::release_notes::ReleaseNotes>,
     pub filter: FilterKind,
+    /// The PC shown large in place of the cards.
+    pub zoom: Option<String>,
+    /// Order of the list; `true` = from the end.
+    pub sort: (SortBy, bool),
     pub files: crate::file_manager::FileManager,
     pub pcs: Vec<PcEntry>,
     /// Teacher's choice per PC for its extra internal volumes (`true` = frozen).
@@ -374,6 +420,7 @@ pub struct AppState {
     pub broadcast_source_label: Option<String>,
     /// Students keep seeing one still picture while the teacher works on.
     pub broadcast_frozen: bool,
+    pub broadcast_since: Option<std::time::Instant>,
     pub remote_sessions: Vec<RemoteSessionSummary>,
     pub update_job: Option<UpdateJobSummary>,
     /// Last answer of the updater service (`None` until the first poll).
@@ -384,6 +431,8 @@ pub struct AppState {
     pub restart_pending: bool,
     /// Short answer to what the teacher just did; goes away by itself.
     pub status_banner: Option<String>,
+    /// The last of these answers that reported success: only that one gets the green tick.
+    pub banner_done: Option<String>,
     pub audit: AuditLog,
     pub bridge: Option<LiveBridge>,
 }
@@ -403,10 +452,10 @@ impl AppState {
             layout: BTreeMap::new(),
             tool: None,
             menu: None,
+            menu_pc: None,
             palette_open: false,
             palette_edit: TextEdit::default(),
             palette_index: 0,
-            search_edit: TextEdit::default(),
             lock_edit: TextEdit::default(),
             open_edit: TextEdit::default(),
             name_edit: TextEdit::default(),
@@ -420,11 +469,16 @@ impl AppState {
             pending_power_confirm: None,
             marquee: None,
             wheel_rest: 0.0,
-            wheel_over: None,
+            size_anchor: None,
+            size_drag: None,
+            menu_drag: None,
             cards_scroll: Default::default(),
+            cards_area: Default::default(),
             source_picker: None,
             release_notes: None,
-            filter: FilterKind::Online,
+            filter: FilterKind::All,
+            zoom: None,
+            sort: (SortBy::Name, false),
             files: Default::default(),
             pcs: Vec::new(),
             freeze_volume_choices: BTreeMap::new(),
@@ -470,12 +524,14 @@ impl AppState {
             broadcast_source_host: None,
             broadcast_source_label: None,
             broadcast_frozen: false,
+            broadcast_since: None,
             remote_sessions: Vec::new(),
             update_job: None,
             updater: None,
             updater_error: None,
             restart_pending: false,
             status_banner: None,
+            banner_done: None,
             audit: AuditLog::default(),
             bridge: None,
         }
@@ -549,6 +605,7 @@ impl AppState {
                 last_result: None,
                 app_version: env!("CARGO_PKG_VERSION").into(),
                 last_seen_unix: chrono::Utc::now().timestamp() - if n == 9 { 3 * 86_400 } else { 0 },
+                muted: false,
             });
         }
 
@@ -572,7 +629,6 @@ impl AppState {
                 quick: vec![page("EBA", "https://www.eba.gov.tr"), page("Scratch", "https://scratch.mit.edu"), program("Excel", "Excel")],
                 lock_notes: vec!["Lütfen tahtaya bakın".into()],
                 messages: vec!["Kaydedip çıkın".into(), "5 dakika kaldı".into()],
-                groups: BTreeMap::from([("Ön sıra".into(), (1..=5).map(|n| format!("PC-{n:02}")).collect())]),
                 lab_named: true,
                 ..Default::default()
             },
@@ -581,6 +637,7 @@ impl AppState {
             enroll_open: true,
             enroll_code: "482 917".into(),
             mcp_pending_approval: Some("Dondurma (hemen yeniden başlatır): PC-04, PC-13".into()),
+            mcp_pending_since: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(2)),
             audit,
             ..Self::live_initial()
         }
@@ -640,25 +697,11 @@ impl AppState {
         self.files_modal_open = false;
     }
 
-    pub fn toggle_files_modal(&mut self) {
-        if self.files_modal_open {
-            self.files_modal_open = false;
-        } else {
-            self.open_files_modal();
-        }
-    }
-
     pub fn open_files_modal(&mut self) {
         self.files_modal_open = true;
         self.settings_open = false;
         self.marquee = None;
         self.files_opened();
-    }
-
-    /// The one PC that is chosen, if it is just one.
-    pub fn only_selected(&self) -> Option<&PcEntry> {
-        let id = self.selected_ids.first().filter(|_| self.selected_ids.len() == 1)?;
-        self.pcs.iter().find(|p| &p.id == id)
     }
 
     pub fn view(&self) -> MonitorLayout {
@@ -669,6 +712,8 @@ impl AppState {
         self.prefs.view = view.id().into();
         self.room_edit = false;
         self.room_drag = None;
+        self.zoom = None;
+        self.leave_page();
         self.save_prefs();
     }
 
@@ -693,6 +738,7 @@ impl AppState {
 
     /// Everybody who is on, among those shown; again: nobody.
     pub fn toggle_select_all(&mut self) {
+        self.zoom = None;
         let before = self.selected_ids.clone();
         self.select_all_filtered();
         if self.selected_ids == before {
@@ -701,7 +747,8 @@ impl AppState {
     }
 
     pub fn select_all_filtered(&mut self) {
-        let ids: Vec<String> = self.filtered_indices().into_iter().map(|i| self.pcs[i].id.clone()).collect();
+        let shown = self.filtered_indices().into_iter().map(|i| &self.pcs[i]);
+        let ids: Vec<String> = shown.filter(|p| p.is_on()).map(|p| p.id.clone()).collect();
         if let Some(first) = ids.first()
             && (self.selected_id.is_empty() || !ids.contains(&self.selected_id))
         {
@@ -728,7 +775,7 @@ impl AppState {
         let cnt = ids.len();
         if let Some(b) = &self.bridge {
             b.send(UiCommand::RefreezeAllAlarms);
-            self.status_banner = Some(format!("{cnt} bilgisayara yeniden dondurma komutu gönderildi."));
+            self.done(format!("{cnt} bilgisayara yeniden dondurma komutu gönderildi."));
             return;
         }
         for pc in &mut self.pcs {
@@ -739,14 +786,15 @@ impl AppState {
             }
         }
         self.audit.record("app", "freeze.refreeze", ids, "ok");
-        self.status_banner = Some(format!("{cnt} bilgisayar yeniden donduruldu."));
+        self.done(format!("{cnt} bilgisayar yeniden donduruldu."));
     }
 
     pub fn request_power_confirm(&mut self, action: PowerConfirmAction) {
         self.menu = None;
         let targets = self.target_ids();
         let effective_targets = match action {
-            PowerConfirmAction::Forget => self.selected_ids.iter().cloned().collect(),
+            // Never the whole class by mistake.
+            PowerConfirmAction::Forget => self.chosen_ids().unwrap_or_default(),
             // Asked for one PC of the freeze page, see `ask_for_pc`.
             PowerConfirmAction::Freeze | PowerConfirmAction::Thaw | PowerConfirmAction::ClearFolder => return,
             PowerConfirmAction::Refreeze => self.alarm_ids().into_iter().map(str::to_owned).collect(),
@@ -775,7 +823,7 @@ impl AppState {
                     .map(|p| p.id.clone())
                     .collect();
                 if online.is_empty() {
-                    self.status_banner = Some(if self.selected_ids.is_empty() {
+                    self.status_banner = Some(if self.chosen_ids().is_none() {
                         "Açık bilgisayar yok.".into()
                     } else {
                         "Seçili bilgisayarlar kapalı.".into()
@@ -824,7 +872,7 @@ impl AppState {
     fn forget_hosts(&mut self, ids: Vec<String>) {
         self.pcs.retain(|p| !ids.contains(&p.id));
         self.clear_selection();
-        self.status_banner = Some(format!("{} bilgisayarın kaydı silindi.", ids.len()));
+        self.done(format!("{} bilgisayarın kaydı silindi.", ids.len()));
         match &self.bridge {
             Some(b) => b.send(UiCommand::ForgetHosts { host_ids: ids }),
             None => {
@@ -839,7 +887,7 @@ impl AppState {
         }
         if let Some(b) = &self.bridge {
             b.send(UiCommand::WakeHosts { host_ids: woken.clone() });
-            self.status_banner = Some(format!("{} açılıyor. Bir iki dakika sürebilir.", self.who(&woken)));
+            self.done(format!("{} açılıyor. Bir iki dakika sürebilir.", self.who(&woken)));
             return;
         }
         for pc in &mut self.pcs {
@@ -848,7 +896,7 @@ impl AppState {
                 pc.ram_label = "6+11 MB".into();
             }
         }
-        self.status_banner = Some(format!("{} açıldı.", self.who(&woken)));
+        self.done(format!("{} açıldı.", self.who(&woken)));
         self.audit.record("app", "wake", woken, "ok");
     }
 
@@ -891,13 +939,9 @@ impl AppState {
             PowerKind::Reboot => ("reboot", "yeniden başlatılıyor"),
             PowerKind::Shutdown => ("shutdown", "kapatılıyor"),
         };
-        let msg = if targets.len() == 1 {
-            format!("{} {tr}.", targets[0])
-        } else {
-            format!("{} PC {tr}: {}.", targets.len(), targets.join(", "))
-        };
+        let msg = format!("{} {tr}.", self.who(&targets));
         self.audit.record("app", act, targets, "ok");
-        self.status_banner = Some(msg);
+        self.done(msg);
     }
 
     pub fn save_emergency_password(&mut self) {
@@ -1141,23 +1185,16 @@ impl AppState {
 
     fn set_broadcast(&mut self, active: bool, source: Option<(CaptureTarget, String)>) {
         self.broadcast_active = active;
+        self.broadcast_since = active.then(std::time::Instant::now);
         self.broadcast_source_host = None;
         self.broadcast_source_label = source.as_ref().map(|(_, label)| label.clone());
         self.broadcast_frozen = false;
         let target_host_ids = if active {
-            let all_online_selected = self
-                .pcs
-                .iter()
-                .filter(|p| p.status != PcStatus::Offline)
-                .all(|p| self.selected_ids.contains(&p.id));
-            if !self.selected_ids.is_empty() && !all_online_selected {
-                let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
-                self.broadcast_targets = ids.clone();
-                Some(ids)
-            } else {
-                self.broadcast_targets.clear();
-                None
-            }
+            // The teacher's screen is for everybody, also while one PC is shown large.
+            let chosen = self.chosen_ids().filter(|_| self.zoom.is_none());
+            let some = chosen.filter(|ids| self.pcs.iter().any(|p| p.is_on() && !ids.contains(&p.id)));
+            self.broadcast_targets = some.clone().unwrap_or_default();
+            some
         } else {
             self.broadcast_targets.clear();
             None
@@ -1178,6 +1215,7 @@ impl AppState {
         self.menu = None;
         if self.broadcast_active && self.broadcast_source_host.as_deref() == Some(host_id.as_str()) {
             self.broadcast_active = false;
+            self.broadcast_since = None;
             self.broadcast_source_host = None;
             self.broadcast_targets.clear();
             if let Some(b) = &self.bridge {
@@ -1195,6 +1233,7 @@ impl AppState {
             return;
         }
         self.broadcast_active = true;
+        self.broadcast_since = Some(std::time::Instant::now());
         self.broadcast_source_host = Some(host_id.clone());
         self.broadcast_source_label = None;
         self.broadcast_frozen = false;
@@ -1408,11 +1447,11 @@ impl AppState {
         if self.mcp_pending_approval.take().is_some() {
             if let (Some(b), Some(id)) = (&self.bridge, self.mcp_pending_id.take()) {
                 b.send(UiCommand::DecideMcpApproval { approval_id: id, approved: approve });
-                self.status_banner = Some(if approve {
-                    "MCP onay isteği onaylandı.".into()
+                if approve {
+                    self.done("Yapay zekâ isteği onaylandı.");
                 } else {
-                    "MCP onay isteği reddedildi.".into()
-                });
+                    self.status_banner = Some("Yapay zekâ isteği reddedildi.".into());
+                }
                 return;
             }
             if approve {
@@ -1420,31 +1459,72 @@ impl AppState {
                 self.audit.record("mcp", "approval.approved", vec!["PC-04".into(), "PC-13".into()], "ok");
             } else {
                 self.audit.record("mcp", "approval.denied", vec!["PC-04".into(), "PC-13".into()], "exit_4");
-                self.status_banner = Some("MCP onay isteği reddedildi (çıkış kodu 4).".into());
+                self.status_banner = Some("Yapay zekâ isteği reddedildi.".into());
             }
         }
     }
 
-    /// PCs that pass the filter and the search, in the order they are shown.
+    fn passes(&self, filter: FilterKind, p: &PcEntry) -> bool {
+        match filter {
+            FilterKind::All => true,
+            FilterKind::Locked => p.status == PcStatus::Locked,
+            FilterKind::Offline => p.status == PcStatus::Offline,
+            FilterKind::Problem => self.problem_of(p).is_some(),
+        }
+    }
+
+    pub fn count_of(&self, filter: FilterKind) -> usize {
+        self.pcs.iter().filter(|p| self.passes(filter, p)).count()
+    }
+
+    /// The chosen filter, as long as any PC passes it; then the whole class again.
+    pub fn shown_filter(&self) -> FilterKind {
+        if self.count_of(self.filter) > 0 { self.filter } else { FilterKind::All }
+    }
+
+    /// PCs that pass the filter, in the order they are shown.
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let wanted = crate::class::fold(self.search_edit.text.trim());
-        let found = |p: &PcEntry| {
-            wanted.is_empty()
-                || [p.name(), &p.id, &p.fg_app, &p.account].iter().any(|t| crate::class::fold(t).contains(&wanted))
+        let filter = self.shown_filter();
+        let mut shown: Vec<usize> = (0..self.pcs.len()).filter(|&i| self.passes(filter, &self.pcs[i])).collect();
+        if self.view() != MonitorLayout::List {
+            return shown;
+        }
+        // Equal ones stay in the order of their names.
+        let (by, turned) = self.sort;
+        let rank = |p: &PcEntry| match by {
+            SortBy::Name | SortBy::Doing => 0,
+            SortBy::Status if self.problem_of(p).is_some() => 0,
+            SortBy::Status => match p.status {
+                PcStatus::Locked => 1,
+                PcStatus::Online => 2,
+                PcStatus::Offline => 3,
+            },
+            SortBy::Freeze => match p.freeze {
+                FreezeStatus::TamperedAlarm => 0,
+                FreezeStatus::ThawedByTeacher => 1,
+                FreezeStatus::UwfDisabled | FreezeStatus::UnsupportedPro => 2,
+                FreezeStatus::Frozen => 3,
+            },
         };
-        self.pcs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| found(p))
-            .filter(|(_, p)| match self.filter {
-                FilterKind::All => true,
-                FilterKind::Online => p.status != PcStatus::Offline,
-                FilterKind::Locked => p.status == PcStatus::Locked,
-                FilterKind::Offline => p.status == PcStatus::Offline,
-                FilterKind::Problem => self.problem_of(p).is_some(),
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let order = |&a: &usize, &b: &usize| {
+            let (a, b) = (&self.pcs[a], &self.pcs[b]);
+            let by = match by {
+                SortBy::Doing => crate::class::fold(&a.fg_app).cmp(&crate::class::fold(&b.fg_app)),
+                _ => rank(a).cmp(&rank(b)),
+            };
+            if turned { by.reverse() } else { by }
+        };
+        match by {
+            SortBy::Name if turned => shown.reverse(),
+            SortBy::Name => {}
+            // What a PC that is off last did says nothing: those come last either way.
+            SortBy::Doing => shown.sort_by(|a, b| {
+                let off = |i: &usize| !self.pcs[*i].is_on();
+                off(a).cmp(&off(b)).then_with(|| order(a, b))
+            }),
+            SortBy::Status | SortBy::Freeze => shown.sort_by(order),
+        }
+        shown
     }
 }
 

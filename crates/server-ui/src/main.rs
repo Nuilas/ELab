@@ -28,152 +28,77 @@ mod theme;
 mod tools;
 mod views;
 
-use model::{AppState, MonitorLayout, SettingsTab};
+use model::{AppState, FilterKind, MonitorLayout, SettingsTab};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit_core::{Button, ButtonVariant, ControlSize, Dialog, Kit, root};
+use rune_kit_core::{Dialog, Kit, root};
 use source_capture::SourceKind;
 use theme::AppTheme;
 use views::settings_view;
-
-const PAGE_PAD: f32 = 14.0;
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = s.prefs.dark.unwrap_or_else(|| cx.system_dark());
     let theme = AppTheme::build(dark);
     let k = &theme.kit;
     let c = &k.c;
-    let modal_open = s.covered();
+    let modal_open = s.window_open();
     cx.caption_color(if modal_open { rune_kit_core::over(c.scrim, c.text_base) } else { c.text_base });
     #[cfg(windows)]
     remote_viewer::set_main_window_theme(theme.window_frame_colors(modal_open));
     let win = (cx.window_width(), cx.window_height());
 
-    // Downloaded + verified release waiting: the only place it is announced (plan.md §8.1).
-    let restart_btn = s.ready_update_version().map(|ver| {
-        let label = if s.restart_pending {
-            format!("ELab {ver} kuruluyor…")
-        } else {
-            format!("↻ ELab {ver} hazır — Yeniden başlat")
-        };
-        Button::new(label)
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
-            .on_press(AppState::restart_for_update)
-            .build(k)
-            .key("btn-restart-update")
-    });
-    let title_bar = theme.build_title_bar(
-        &if s.lab_unnamed() { "ELab".to_owned() } else { format!("ELab — {}", s.lab_name) },
-        env!("CARGO_PKG_VERSION"),
-        cx.chrome_insets(),
-        restart_btn,
-    );
+    let menu_w = s.menu_width(win.0);
+    let left_edge = if menu_w > 0.0 { menu_w } else { PANEL_MARGIN };
+    let page_w = win.0 - left_edge - PANEL_MARGIN;
+    let bars = theme::TITLEBAR_HEIGHT + PANEL_MARGIN + shell::COMMAND_BAR_H + shell::BOTTOM_BAR_H;
+    let area = monitor::Area { w: page_w - 2.0 * monitor::PAGE_PAD, h: win.1 - bars - monitor::PAGE_ENDS };
+    s.cards_area.set([area.w, area.h]);
 
-    // The panel gives way when the window is too narrow for it and two cards.
-    let with_panel = !s.prefs.panel_hidden && win.0 >= 860.0;
-    let now = shell::now_strip(s, &theme);
-    let bars = theme::TITLEBAR_HEIGHT + shell::COMMAND_BAR_H + shell::FILTER_ROW_H + 2.0;
-    let area = monitor::Area {
-        w: win.0 - 2.0 * PAGE_PAD - if with_panel { details::PANEL_W } else { 0.0 },
-        h: win.1 - bars - shell::now_strip_height(s, win.0 - if with_panel { details::PANEL_W } else { 0.0 }) - PAGE_PAD,
-    };
-    let shown = s.filtered_indices();
-    let card_w = monitor::card_width(s, shown.len(), area);
-
-    let cards_scroll = s.cards_scroll.clone();
-    let mut page = col()
-        .key("page-Monitor")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |at| cards_scroll.set([at.offset[1], at.max[1]]))
-        .on_drag(monitor::handle_marquee_drag)
-        .on_background_press(|st: &mut AppState| {
-            if !st.room_edit {
-                st.clear_selection();
-            }
-        })
-        .child(
-            col()
-                .w_full()
-                .px(PAGE_PAD)
-                .pb(PAGE_PAD)
-                .child(monitor::page(s, &shown, card_w, area, &theme)),
-        );
-    if s.view() == model::MonitorLayout::Screens && !shown.is_empty() {
-        page = page.on_wheel(move |st: &mut AppState, ev, tx| monitor::handle_wheel(st, ev, tx, area));
-    }
-    let main = col()
+    let mut panel = col()
+        .key("main-panel")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(theme.colors.canvas)
-        .children(now)
-        .child(page);
-    let mut body = row().w_full().grow(1.0).min_h(0.0).child(main);
-    if with_panel {
-        body = body.child(details::panel(s, &theme));
-    }
-    let app_shell = col()
+        .radius(k.radius.xl)
+        .clip_rounded(k.radius.xl)
+        .fill(theme.colors.window_bg);
+    panel = if s.settings_open {
+        panel.child(settings_view(s, page_w, dark, k))
+    } else if s.files_modal_open {
+        panel.child(file_manager::files_view(s, dark, k))
+    } else {
+        let grid = monitor::Grid::of(s, area);
+        panel
+            .child(shell::command_bar(s, page_w, &theme))
+            .child(cards_page(s, grid, area, &theme))
+            .child(shell::bottom_bar(s, grid, page_w, area, &theme))
+    };
+    // Over what the panel holds, so that its edge is never painted over.
+    let panel = panel.child(
+        el().key("panel-edge")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(k.radius.xl)
+            .border(1.0, c.border_base)
+            .a11y_hidden(),
+    );
+
+    let mut body = row().w_full().grow(1.0).min_h(0.0).pr(PANEL_MARGIN).pb(PANEL_MARGIN);
+    body = if menu_w > 0.0 { body.child(shell::side_menu(s, menu_w, &theme)) } else { body.pl(PANEL_MARGIN) };
+    let mut app_shell = col()
         .key("app-shell")
         .w_full()
         .h_full()
-        .fill(c.bg_base)
-        .child(title_bar)
-        .child(theme.h_divider("div-title-bar"))
-        .child(shell::command_bar(s, &theme))
-        .child(theme.h_divider("div-ribbon"))
-        .child(shell::filter_row(s, card_w, area, &theme))
-        .child(body);
+        .fill(theme.colors.canvas)
+        .child(shell::top_bar(s, cx.chrome_insets(), &theme))
+        .child(body.child(panel));
+    if menu_w > 0.0 {
+        app_shell = app_shell.child(shell::menu_edge(menu_w, win.0, &theme));
+    }
 
-    // The two big windows shrink with a low main window instead of running out of it.
-    let fit = |wanted: f32| wanted.min(win.1 - 48.0);
     let mut overlays = Vec::new();
     overlays.extend(monitor::marquee(s, &theme));
     tools::tool_dialog(s, &theme, &mut overlays);
-
-    if s.files_modal_open {
-        let panel = k.elevate(
-            file_manager::files_view(s, dark, k).h(fit(680.0)).token_motion(k.motion.overlay),
-            &k.elevation.overlay,
-        );
-        rune_kit_core::headless::Dialog::new("files-modal")
-            .open(true)
-            .modal(true)
-            .role("dialog")
-            .click_outside(true)
-            .label("Dosyalar")
-            .focus_return("act-files")
-            .on_close(AppState::close_files_modal)
-            .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
-            .layer_box(col().padding(24.0).center())
-            .content(panel)
-            .build(&mut overlays);
-    }
-
-    if s.settings_open {
-        let panel = k.elevate(
-            settings_view(s, dark, k).h(fit(660.0)).token_motion(k.motion.overlay),
-            &k.elevation.overlay,
-        );
-        rune_kit_core::headless::Dialog::new("settings-modal")
-            .open(true)
-            .modal(true)
-            .role("dialog")
-            .click_outside(true)
-            .label("Ayarlar")
-            .focus_return("nav-Settings")
-            .on_close(AppState::close_settings)
-            .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
-            .layer_box(col().padding(24.0).center())
-            .content(panel)
-            .build(&mut overlays);
-    }
-
     source_picker_dialog(s, k, &mut overlays);
     release_notes::dialog(s, k, &mut overlays);
-    // Over the settings window too: the freeze page asks from there.
     tools::confirm_dialog(s, &theme, &mut overlays);
     overlays.extend(palette::layer(s, win, &theme).into_iter().flatten());
     if let Some((backdrop, menu)) = shell::menu_layers(s, win, &theme) {
@@ -181,9 +106,39 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         overlays.push(menu);
     }
     // Last, so that the answer to a command is seen over an open window too.
-    overlays.extend(shell::toast(s, win, &theme));
+    overlays.extend(shell::notices(s, win, &theme));
 
     root(app_shell, overlays)
+}
+
+/// Free space right of and under the main panel.
+const PANEL_MARGIN: f32 = 8.0;
+
+fn cards_page(s: &AppState, grid: monitor::Grid, area: monitor::Area, theme: &AppTheme) -> El {
+    let mut page = col()
+        .key("page-Monitor")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(monitor::page(s, grid, area, theme));
+    if s.zoomed().is_some() {
+        return page;
+    }
+    // Not while one PC is large: the page goes back to where it was.
+    let cards_scroll = s.cards_scroll.clone();
+    page = page
+        .on_scroll_offset(move |at| cards_scroll.set([at.offset[1], at.max[1]]))
+        .on_drag(monitor::handle_marquee_drag)
+        .on_background_press(|st: &mut AppState| {
+            if !st.room_edit {
+                st.clear_selection();
+            }
+        });
+    if s.view() == MonitorLayout::Screens && !s.pcs.is_empty() {
+        page = page.on_wheel(move |st: &mut AppState, ev, tx| monitor::page_wheel(st, &ev, area, tx));
+    }
+    page
 }
 
 fn source_card(index: usize, item: &model::SourceChoice, kind: SourceKind, k: &Kit) -> El {
@@ -281,14 +236,22 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_menu();
         } else if s.palette_open {
             s.close_palette();
-        } else if s.covered() {
+        } else if s.window_open() {
             return false;
+        } else if s.settings_open {
+            s.close_settings();
+        } else if s.files_modal_open {
+            s.close_files_modal();
         } else if s.room_edit {
             s.finish_room();
-        } else if s.selected_ids.is_empty() {
-            return false;
-        } else {
+        } else if s.zoom.is_some() {
+            monitor::leave_zoom(s, tx);
+        } else if !s.selected_ids.is_empty() {
             s.clear_selection();
+        } else if s.shown_filter() != FilterKind::All {
+            s.set_filter(FilterKind::All);
+        } else {
+            return false;
         }
         return true;
     }
@@ -305,9 +268,26 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.covered() {
         return false;
     }
-    if ev.key == Key::Function(1) && ev.mods == Mods::NONE {
+    let area = || {
+        let [w, h] = s.cards_area.get();
+        monitor::Area { w, h }
+    };
+    let sized = s.view() == MonitorLayout::Screens && s.zoom.is_none() && !s.pcs.is_empty();
+    if s.zoom.is_some() && matches!(ev.key, Key::Left | Key::Right) && ev.mods == Mods::NONE {
+        s.zoom_step(ev.key == Key::Left);
+    } else if sized && (ev.is_command('+') || ev.is_command('=')) {
+        let area = area();
+        monitor::step_cards(s, true, None, area, tx);
+    } else if sized && ev.is_command('-') {
+        let area = area();
+        monitor::step_cards(s, false, None, area, tx);
+    } else if sized && ev.is_command('0') {
+        let area = area();
+        monitor::resize_cards(s, 0, None, area, tx);
+        s.save_prefs();
+    } else if ev.key == Key::Function(1) && ev.mods == Mods::NONE {
         s.open_tool(class::Tool::Shortcuts);
-    } else if ev.is_command('k') {
+    } else if ev.is_command('k') || ev.is_command('f') {
         s.open_palette();
     } else if ev.is_command('a') {
         s.toggle_select_all();
@@ -319,15 +299,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_tool(class::Tool::Open);
     } else if ev.is_command('d') {
         s.open_files_modal();
-    } else if ev.is_command('f') {
-        tx.focus("inp-search", true);
     } else {
         return false;
     }
     true
 }
-
-const IBM_PLEX_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 
 /// Prevents running two `ELab.exe` instances (e.g. installed + local `target/release`) that would
 /// fight over `7443/tcp` and leave clients attached to the stale instance.
@@ -392,8 +368,18 @@ const SCENES: &[Scene] = &[
     ("settings", |s: &mut AppState| s.settings_open = true),
     ("room", |s: &mut AppState| s.set_view(MonitorLayout::Room)),
     ("list", |s: &mut AppState| s.set_view(MonitorLayout::List)),
-    ("one", |s: &mut AppState| s.select_only_pc("PC-02".into())),
-    ("several", |s: &mut AppState| s.select_group("Ön sıra")),
+    ("one", |s: &mut AppState| s.open_zoom("PC-02")),
+    ("one-alarm", |s: &mut AppState| s.open_zoom("PC-04")),
+    ("several", |s: &mut AppState| s.selected_ids.extend(["PC-01", "PC-02", "PC-05"].map(String::from))),
+    ("problems", |s: &mut AppState| s.set_filter(FilterKind::Problem)),
+    ("large", |s: &mut AppState| s.prefs.columns = 3),
+    ("info", |s: &mut AppState| s.open_tool(class::Tool::Info("PC-04".into()))),
+    ("dark", |s: &mut AppState| {
+        s.set_theme(Some(true));
+        s.selected_ids.extend(["PC-01", "PC-08"].map(String::from));
+    }),
+    ("no-menu", |s: &mut AppState| s.prefs.menu_hidden = true),
+    ("done", |s: &mut AppState| s.toggle_lock()),
     ("palette", AppState::open_palette),
     ("message", |s: &mut AppState| s.open_tool(class::Tool::Message)),
     ("open", |s: &mut AppState| s.open_tool(class::Tool::Open)),
@@ -429,19 +415,27 @@ const SCENES: &[Scene] = &[
     #[cfg(any(test, debug_assertions))]
     ("sending", AppState::show_running_send),
     ("audit", |s: &mut AppState| s.open_settings_tab(SettingsTab::Audit)),
-    ("menu-lock", |s: &mut AppState| s.open_menu(class::MenuKind::Lock, [220.0, 94.0])),
-    ("menu-broadcast", |s: &mut AppState| s.open_menu(class::MenuKind::Broadcast, [280.0, 94.0])),
-    ("menu-open", |s: &mut AppState| s.open_menu(class::MenuKind::Open, [400.0, 94.0])),
-    ("menu-power", |s: &mut AppState| s.open_menu(class::MenuKind::Power, [940.0, 94.0])),
-    ("menu-group", |s: &mut AppState| s.open_menu(class::MenuKind::Group, [670.0, 138.0])),
+    ("menu-lock", |s: &mut AppState| s.open_menu(class::MenuKind::Lock, [460.0, 94.0])),
+    ("menu-broadcast", |s: &mut AppState| s.open_menu(class::MenuKind::Broadcast, [268.0, 94.0])),
+    ("menu-power", |s: &mut AppState| s.open_menu(class::MenuKind::Power, [770.0, 94.0])),
     ("menu-pc", |s: &mut AppState| s.open_pc_menu("PC-08".into(), [470.0, 420.0])),
     ("confirm", |s: &mut AppState| s.request_power_confirm(model::PowerConfirmAction::Shutdown)),
-    ("random", |s: &mut AppState| s.open_tool(class::Tool::Random("PC-05".into()))),
     ("alias", |s: &mut AppState| s.open_tool(class::Tool::Alias("PC-05".into()))),
     ("lock-note", |s: &mut AppState| s.open_tool(class::Tool::LockNote)),
     ("lesson", |s: &mut AppState| {
         s.mcp_pending_approval = None;
         s.toggle_broadcast();
+    }),
+    ("mcp-token", |s: &mut AppState| {
+        s.prefs.dark = Some(true);
+        s.open_settings_tab(SettingsTab::Mcp);
+        s.mcp_token = "0123456789abcdef".repeat(4);
+        s.mcp_token_edit = rune::TextEdit::new(&s.mcp_token);
+        s.mcp_token_visible = true;
+    }),
+    ("settings-dark", |s: &mut AppState| {
+        s.prefs.dark = Some(true);
+        s.open_settings_tab(SettingsTab::General);
     }),
     ("calm", |s: &mut AppState| {
         s.mcp_pending_approval = None;
@@ -469,7 +463,9 @@ fn main() {
         }
     };
 
-    rune::text::add_static_font(IBM_PLEX_MONO_TTF);
+    for font in rune_theme_opencode::FONTS {
+        rune::text::add_static_font(font);
+    }
     rune::text::set_language(Some("tr"));
 
     #[cfg(debug_assertions)]
@@ -478,7 +474,7 @@ fn main() {
     let initial: fn() -> AppState = AppState::live_initial;
 
     let app = rune::App::new(AppSpec {
-        families: ("Inter", "IBM Plex Mono"),
+        families: rune_theme_opencode::FAMILIES,
         on_key: Some(on_key),
         scenes: SCENES,
         // The command bar in full; a 1366×768 screen at 125 % still has room for it.
@@ -507,7 +503,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FilterKind, PcStatus};
+    use crate::model::PcStatus;
     use rune::{Env, Runtime};
 
     fn headless_rt() -> Runtime<AppState> {
@@ -528,106 +524,205 @@ mod tests {
     fn renders_shell_with_alarm_mcp_and_15_pcs() {
         let rt = headless_rt();
         assert!(rt.find("title-bar").is_some());
-        assert!(rt.find("ribbon-bar").is_some());
-        assert!(rt.find("details-panel").is_some());
-        assert!(rt.find("settings-modal-dialog").is_none());
-        assert!(rt.find("alarm-banner").is_some());
+        assert!(rt.find("command-bar").is_some());
+        assert!(rt.find("side-menu").is_some());
+        assert!(rt.find("bottom-bar").is_some());
+        assert!(rt.find("settings-page").is_none());
+        assert!(rt.find("filter-Problem").is_some());
         assert!(rt.find("mcp-banner").is_some());
         assert!(rt.find("pc-PC-01").is_some());
         assert!(rt.find("pc-PC-04").is_some());
+    }
+
+    /// Lets every glide come to rest.
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.invalidate();
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
     }
 
     /// Pressing again without moving the mouse must do the same thing again.
     #[test]
     fn card_size_buttons_stay_under_the_mouse() {
         let mut rt = headless_rt();
-        rt.state.pcs.truncate(2);
-        rt.invalidate();
-        rt.frame(0.0);
-        rt.frame(1.0);
-        let (x, y) = rt.find("card-smaller").unwrap();
+        let (x, y) = rt.find("card-larger").unwrap();
         let mut columns = Vec::new();
         for _ in 0..3 {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(0.0);
-            rt.frame(1.0);
+            settle(&mut rt);
             columns.push(rt.state.prefs.columns);
-            assert_eq!(rt.find("card-smaller"), Some((x, y)));
+            assert_eq!(rt.find("card-larger"), Some((x, y)));
         }
-        assert!(columns[0] > 1 && columns.is_sorted_by(|a, b| a < b), "{columns:?}");
+        assert!(columns[2] > 0 && columns.is_sorted_by(|a, b| a > b), "{columns:?}");
         click(&mut rt, "card-fit");
         assert_eq!(rt.state.prefs.columns, 0);
     }
 
+    /// The new size is reached through those between, never in one jump.
+    #[test]
+    fn cards_glide_to_their_new_size() {
+        let mut rt = headless_rt();
+        settle(&mut rt);
+        let (_, from) = rt.find("pc-PC-09").unwrap();
+        let (x, y) = rt.find("card-larger").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let path: Vec<f32> = (0..60).map(|_| {
+            rt.frame(1.0 / 60.0);
+            rt.find("pc-PC-09").unwrap().1
+        }).collect();
+        let to = *path.last().unwrap();
+        assert!((to - from).abs() > 20.0, "{from} {to}");
+        let between = path.iter().filter(|y| (**y - from).abs() > 1.0 && (**y - to).abs() > 1.0).count();
+        assert!(between >= 5, "{path:?}");
+    }
+
+    /// The smallest window still shows every command.
+    #[test]
+    fn the_commands_fit_into_the_smallest_window() {
+        let env = Env { system_dark: true, scale: 1.0 };
+        for on_air in [false, true] {
+            let mut state = AppState::sample_lab();
+            state.toggle_lock();
+            if on_air {
+                state.broadcast_primary();
+                state.broadcast_frozen = true;
+            }
+            let mut rt = Runtime::new(state, view, (1080.0, 600.0), env);
+            settle(&mut rt);
+            let (power, _) = rt.find("act-power").unwrap();
+            let (wan, _) = rt.find("act-wan").unwrap();
+            let (sound, _) = rt.find("act-sound").unwrap();
+            assert!(wan - power > 60.0, "{power} {wan}");
+            assert!(sound < 1080.0 - 8.0 - 30.0, "{sound}");
+        }
+    }
+
     /// One turn of the mouse wheel. `Runtime::wheel` would scroll and leave the handlers out.
-    fn turn_wheel(rt: &mut Runtime<AppState>, (x, y): (f32, f32), dx: f32, dy: f32) {
-        rt.wheel_event(rune::WheelEvent::new(dx, dy).at(x, y));
-        rt.frame(0.0);
-        rt.frame(1.0);
+    fn turn_wheel(rt: &mut Runtime<AppState>, (x, y): (f32, f32), dy: f32, ctrl: bool) {
+        let mut ev = rune::WheelEvent::new(0.0, dy).at(x, y);
+        ev.mods.ctrl = ctrl;
+        rt.wheel_event(ev);
+        settle(rt);
     }
 
     #[test]
-    fn wheel_over_the_cards_changes_their_size() {
+    fn the_wheel_sets_the_size_with_ctrl_or_over_the_slider() {
         let mut rt = headless_rt();
-        rt.state.pcs.truncate(2);
-        rt.invalidate();
-        rt.frame(0.0);
-        rt.frame(1.0);
-        let on_card = rt.find("pc-PC-01").unwrap();
-        let beside = (450.0, 720.0);
-        let panel = rt.find("details-panel").unwrap();
-        let mut notch = |at: (f32, f32), dy: f32| {
-            turn_wheel(&mut rt, at, 0.0, dy);
-            rt.state.prefs.columns
-        };
-        assert_eq!(notch(panel, -40.0), 0, "only over the cards");
-        let smaller = notch(on_card, -40.0);
-        assert!(smaller > 1, "{smaller}");
-        assert!(notch(beside, -40.0) > smaller, "the free space beside the cards counts too");
-        assert_eq!(notch(beside, 40.0), smaller);
-        assert_eq!(notch(beside, 15.0), smaller, "a part of a notch is not a step yet");
-        assert!(notch(beside, 25.0) < smaller, "its rest is");
+        settle(&mut rt);
+        let on_card = rt.find("pc-PC-02").unwrap();
+        let slider = rt.find("card-size").unwrap();
+        turn_wheel(&mut rt, on_card, 40.0, false);
+        assert_eq!(rt.state.prefs.columns, 0, "the wheel alone scrolls");
+        turn_wheel(&mut rt, on_card, 40.0, true);
+        let first = rt.state.prefs.columns;
+        assert!(first > 0);
+        turn_wheel(&mut rt, slider, 40.0, false);
+        assert_eq!(rt.state.prefs.columns, first - 1);
+        turn_wheel(&mut rt, slider, 15.0, false);
+        assert_eq!(rt.state.prefs.columns, first - 1, "a part of a notch is not a step yet");
+        turn_wheel(&mut rt, slider, 25.0, false);
+        assert_eq!(rt.state.prefs.columns, first - 2, "its rest is");
         for _ in 0..12 {
-            notch(beside, 40.0);
+            turn_wheel(&mut rt, on_card, 40.0, true);
         }
-        assert_eq!(notch(beside, 40.0), 1, "stops at the largest");
-        rt.state.set_view(crate::model::MonitorLayout::List);
-        rt.invalidate();
-        rt.frame(0.0);
-        rt.frame(1.0);
-        turn_wheel(&mut rt, beside, 0.0, -40.0);
-        assert_eq!(rt.state.prefs.columns, 1, "the list scrolls");
+        assert_eq!(rt.state.prefs.columns, 1, "stops at the largest");
+        turn_wheel(&mut rt, slider, -40.0, false);
+        assert_eq!(rt.state.prefs.columns, 2);
+    }
+
+    /// Windows can scroll one line for a notch or ten: it is one step of the size either way. A
+    /// small class has steps in both directions too.
+    #[test]
+    fn a_notch_over_the_slider_is_one_step_for_a_few_pcs_as_well() {
+        for (pcs, points) in [(1, 13.0), (2, 40.0), (3, 133.0)] {
+            let mut rt = headless_rt();
+            rt.state.pcs.truncate(pcs);
+            settle(&mut rt);
+            let notch = |rt: &mut Runtime<AppState>, up: f32| {
+                let (x, y) = rt.find("card-size").unwrap();
+                rt.wheel_event(rune::WheelEvent::new(0.0, up * points).at(x, y).ticks(Some(up)));
+                settle(rt);
+                rt.state.prefs.columns
+            };
+            let first = notch(&mut rt, -1.0);
+            assert!(first > 0, "{pcs} PCs can be made smaller");
+            assert_eq!(notch(&mut rt, -1.0), first + 1);
+            assert_eq!(notch(&mut rt, 1.0), first);
+        }
     }
 
     /// The mouse stays, the cards move away under it: the one it pointed at is still followed.
     #[test]
-    fn slow_wheel_keeps_the_card_it_started_on_in_view() {
+    fn the_card_under_the_mouse_stays_there_while_the_size_changes() {
         let mut rt = headless_rt();
-        rt.frame(1.0);
-        let mouse = rt.find("pc-PC-10").unwrap();
-        for dy in [40.0, 40.0, 40.0, 40.0, -40.0, -40.0] {
-            turn_wheel(&mut rt, mouse, 0.0, dy);
-            assert_eq!(rt.state.wheel_over.as_ref().and_then(|(_, id)| id.as_deref()), Some("PC-10"));
-            let (_, now) = rt.find("pc-PC-10").unwrap();
-            assert!((150.0..760.0).contains(&now), "{now}");
+        settle(&mut rt);
+        let mouse = rt.find("pc-PC-08").unwrap();
+        for dy in [40.0, 40.0, 40.0, -40.0, -40.0] {
+            turn_wheel(&mut rt, mouse, dy, true);
+            assert_eq!(rt.state.size_anchor.as_ref().map(|a| a.host_id.as_str()), Some("PC-08"));
+            let [w, h] = rt.state.cards_area.get();
+            let card_h = monitor::Grid::of(&rt.state, monitor::Area { w, h }).card_w * 9.0 / 16.0 + 28.0;
+            let (_, y) = rt.find("pc-PC-08").unwrap();
+            assert!((y - mouse.1).abs() <= card_h / 2.0 + 1.0, "{y} {card_h} {mouse:?}");
         }
     }
 
     #[test]
-    fn shift_and_wheel_scroll_cards_that_do_not_fit() {
+    fn a_pc_shown_large_comes_back_to_the_same_place() {
         let mut rt = headless_rt();
-        rt.state.set_columns(2);
-        rt.invalidate();
-        rt.frame(0.0);
-        rt.frame(1.0);
-        assert!(rt.state.cards_scroll.get()[1] > 100.0, "14 large cards are more than a page");
-        let mouse = rt.find("page-Monitor").unwrap();
-        for (dx, down) in [(-40.0, true), (40.0, false)] {
-            turn_wheel(&mut rt, mouse, dx, 0.0);
-            assert_eq!(rt.state.cards_scroll.get()[0] > 0.0, down);
-        }
-        assert_eq!(rt.state.prefs.columns, 2, "the size stays");
+        rt.state.prefs.columns = 2;
+        settle(&mut rt);
+        let page = rt.find("page-Monitor").unwrap();
+        turn_wheel(&mut rt, page, -400.0, false);
+        let at = rt.state.cards_scroll.get()[0];
+        assert!(at > 100.0, "{at}");
+        rt.state.open_zoom("PC-05");
+        settle(&mut rt);
+        assert!(rt.find("zoom-bar").is_some() && rt.find("card-size").is_none());
+        click(&mut rt, "zoom-next");
+        assert_eq!(rt.state.zoom.as_deref(), Some("PC-06"));
+        click(&mut rt, "zoom-close");
+        settle(&mut rt);
+        assert!(rt.state.zoom.is_none());
+        assert!((rt.state.cards_scroll.get()[0] - at).abs() < 1.0, "{at} {:?}", rt.state.cards_scroll.get());
+    }
+
+    #[test]
+    fn the_edge_of_the_side_menu_sets_its_width() {
+        let mut rt = headless_rt();
+        settle(&mut rt);
+        rt.pointer_down(248.0, 400.0);
+        rt.pointer_move(320.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(320.0, 400.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.prefs.menu_width, 320);
+        click(&mut rt, "act-side-menu");
+        settle(&mut rt);
+        assert!(rt.find("side-menu").is_none() && rt.find("menu-edge").is_none());
+    }
+
+    #[test]
+    fn the_list_sorts_and_switches_one_pc() {
+        let mut rt = headless_rt();
+        click(&mut rt, "mode-list");
+        settle(&mut rt);
+        click(&mut rt, "sort-Freeze");
+        let first = |s: &AppState| s.pcs[s.filtered_indices()[0]].id.clone();
+        assert_eq!(first(&rt.state), "PC-04", "those that need a look come first");
+        click(&mut rt, "sort-Name");
+        click(&mut rt, "sort-Name");
+        assert_eq!(first(&rt.state), "PC-15");
+        click(&mut rt, "sort-Name");
+        settle(&mut rt);
+        let before = rt.state.pcs[1].wan_blocked;
+        click(&mut rt, "row-sw-0-PC-02");
+        assert!(rt.state.pcs.iter().all(|p| (p.wan_blocked != before) == (p.id == "PC-02")));
+        assert!(rt.state.zoom.is_none(), "a switch in the row does not open the PC");
+        assert!(rt.find("row-sw-0-PC-09").is_none(), "nothing to switch at a PC that is off");
     }
 
     #[test]
@@ -646,12 +741,13 @@ mod tests {
         assert!(rt.state.broadcast_active);
         assert!(rt.state.menu.is_none());
         assert!(rt.find("broadcast-banner").is_some());
-        click(&mut rt, "act-stop-broadcast");
+        settle(&mut rt);
+        click(&mut rt, "act-broadcast");
         assert!(!rt.state.broadcast_active);
     }
 
     fn open_broadcast_menu(rt: &mut Runtime<AppState>) {
-        click(rt, "act-broadcast");
+        click(rt, "act-broadcast-more");
         rt.frame(2.0 / 60.0);
         for key in ["bcast-primary", "bcast-window", "bcast-monitor"] {
             assert!(rt.find(key).is_some(), "{key}");
@@ -674,8 +770,9 @@ mod tests {
     #[test]
     fn ribbon_button_stops_without_menu_while_broadcasting() {
         let mut rt = headless_rt();
-        open_broadcast_menu(&mut rt);
-        click(&mut rt, "bcast-primary");
+        click(&mut rt, "act-broadcast");
+        assert!(rt.state.broadcast_active, "the button itself shows the main screen");
+        settle(&mut rt);
         click(&mut rt, "act-broadcast");
         rt.frame(2.0 / 60.0);
         assert!(!rt.state.broadcast_active);
@@ -726,6 +823,8 @@ mod tests {
     #[test]
     fn refreezing_asks_first_because_the_pcs_restart() {
         let mut rt = headless_rt();
+        click(&mut rt, "filter-Problem");
+        settle(&mut rt);
         click(&mut rt, "act-refreeze-all");
         rt.frame(2.0 / 60.0);
         assert_eq!(rt.state.alarm_ids(), ["PC-04", "PC-13"]);
@@ -756,10 +855,12 @@ mod tests {
     #[test]
     fn mcp_approval_refreezes_and_clears_banners() {
         let mut rt = headless_rt();
+        settle(&mut rt);
         click(&mut rt, "mcp-approve");
+        settle(&mut rt);
         assert!(rt.state.mcp_pending_approval.is_none());
         assert!(rt.state.alarm_ids().is_empty());
-        assert!(rt.find("alarm-banner").is_none());
+        assert!(rt.find("filter-Problem").is_none());
     }
 
     #[test]
@@ -767,7 +868,7 @@ mod tests {
         let mut rt = headless_rt();
         click(&mut rt, "act-files");
         assert!(rt.state.files_modal_open);
-        assert!(rt.find("files-modal-dialog").is_some());
+        assert!(rt.find("files-page").is_some());
         // Settles the opening animation first: the targets are too small to hit while they move.
         rt.click("fm-pc-PC-02");
         assert!(!rt.state.files_targets().contains(&"PC-02".to_owned()));
@@ -807,12 +908,11 @@ mod tests {
         click(&mut rt, "btn-close-files");
         assert!(!rt.state.files_modal_open);
 
-        // Ayarlar alt çubuktan ana ekranı değiştirmeden sekmeli modal olarak açılır;
-        // her açılışta Genel sekmesiyle başlar.
+        // Ayarlar ana panelde açılır; her açılışta Genel sekmesiyle başlar.
         click(&mut rt, "nav-Settings");
         assert!(rt.state.settings_open);
         assert_eq!(rt.state.settings_tab, SettingsTab::General);
-        assert!(rt.find("settings-modal-dialog").is_some());
+        assert!(rt.find("settings-page").is_some());
 
         click(&mut rt, "st-tab-Restrictions");
         assert_eq!(rt.state.settings_tab, SettingsTab::Restrictions);
@@ -832,9 +932,43 @@ mod tests {
 
         click(&mut rt, "btn-close-settings");
         assert!(!rt.state.settings_open);
-        assert!(rt.find("settings-modal-dialog").is_none());
+        assert!(rt.find("settings-page").is_none());
         click(&mut rt, "nav-Settings");
         assert_eq!(rt.state.settings_tab, SettingsTab::General, "not the page that was open last");
+    }
+
+    /// A narrow column in the middle, in the smallest window without losing anything.
+    #[test]
+    fn the_settings_stand_in_the_middle_of_the_panel() {
+        let env = Env { system_dark: true, scale: 1.0 };
+        for (w, h) in [(1080.0, 600.0), (1280.0, 760.0), (1920.0, 1040.0)] {
+            let mut state = AppState::sample_lab();
+            state.open_settings_tab(SettingsTab::General);
+            let mut rt = Runtime::new(state, view, (w, h), env);
+            settle(&mut rt);
+            let (nav, _) = rt.find("settings-nav").unwrap();
+            let (switch, _) = rt.find("sw-unlock-disc").unwrap();
+            let middle = (rt.state.menu_width(w) + w - PANEL_MARGIN) / 2.0;
+            let (left, right) = (middle - (nav - 95.0), switch - middle);
+            assert!((left - right).abs() < 60.0 && right < 440.0, "{w}: {left} {right}");
+        }
+    }
+
+    /// The token is longer than its field: it scrolls there and pushes nothing out of the card.
+    #[test]
+    fn a_shown_token_leaves_its_buttons_where_they_are() {
+        let mut state = AppState::sample_lab();
+        state.open_settings_tab(SettingsTab::Mcp);
+        state.mcp_token = "0123456789abcdef".repeat(4);
+        state.mcp_token_edit = rune::TextEdit::new(&state.mcp_token);
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view, (1280.0, 760.0), env);
+        settle(&mut rt);
+        let hidden = rt.find("btn-mcp-tok-regen").unwrap();
+        rt.state.mcp_token_visible = true;
+        settle(&mut rt);
+        let shown = rt.find("btn-mcp-tok-regen").unwrap();
+        assert!((hidden.0 - shown.0).abs() < 1.0, "{hidden:?} {shown:?}");
     }
 
     #[test]
@@ -954,19 +1088,19 @@ mod tests {
         let env = Env { system_dark: true, scale: 1.0 };
         let mut rt = Runtime::new(state, view, (1280.0, 760.0), env);
         rt.frame(0.0);
-        click(&mut rt, "problem-PC-01");
-        assert_eq!(rt.state.selected_id, "PC-01");
-        rt.state.mark_result_seen("PC-01");
-        rt.state.clear_selection();
-        rt.invalidate();
-        rt.frame(1.0);
-        assert!(rt.find("problem-PC-01").is_none(), "a seen error does not come back");
+        let before = rt.state.count_of(FilterKind::Problem);
+        rt.state.open_tool(class::Tool::Info("PC-01".into()));
+        settle(&mut rt);
+        click(&mut rt, "pc-problem-seen");
+        settle(&mut rt);
+        assert!(rt.find("pc-problem").is_none(), "a seen error does not come back");
+        assert_eq!(rt.state.count_of(FilterKind::Problem), before - 1);
     }
 
     #[test]
     fn remote_control_controls_and_stalled_banner_render_cleanly() {
         let mut rt = headless_rt();
-        rt.state.select_only_pc("PC-01".into());
+        rt.state.open_zoom("PC-01");
         // Handler dışı durum değişikliği görünümü ancak invalidate() ile yeniden kurar.
         rt.invalidate();
         rt.frame(0.0);
@@ -1000,21 +1134,25 @@ mod tests {
     #[test]
     fn multi_select_locks_and_broadcasts_only_chosen_pcs() {
         let mut rt = headless_rt();
-        assert_eq!(rt.state.filter, FilterKind::Online);
         let chosen = |s: &AppState| s.selected_ids.iter().cloned().collect::<Vec<_>>();
 
-        // A plain click chooses one PC; from two on it adds and removes.
+        // A plain click only chooses; the box in the corner adds to what is chosen.
         click(&mut rt, "pc-PC-01");
+        assert!(rt.state.zoom.is_none());
+        assert_eq!(chosen(&rt.state), ["PC-01"]);
+        settle(&mut rt);
         click(&mut rt, "pc-PC-02");
         assert_eq!(chosen(&rt.state), ["PC-02"]);
+        settle(&mut rt);
         click(&mut rt, "sel-PC-01");
-        assert_eq!(chosen(&rt.state), ["PC-01", "PC-02"]);
-        click(&mut rt, "pc-PC-04");
+        click(&mut rt, "sel-PC-04");
         assert_eq!(chosen(&rt.state), ["PC-01", "PC-02", "PC-04"]);
         click(&mut rt, "mode-list");
-        click(&mut rt, "row-PC-02");
+        settle(&mut rt);
+        click(&mut rt, "sel-PC-02");
         assert_eq!(chosen(&rt.state), ["PC-01", "PC-04"]);
         click(&mut rt, "mode-grid");
+        settle(&mut rt);
 
         click(&mut rt, "act-lock");
         assert_eq!(rt.state.pcs[0].status, PcStatus::Locked);
@@ -1026,14 +1164,14 @@ mod tests {
         assert!(rt.state.broadcast_active);
         assert_eq!(rt.state.broadcast_targets, vec!["PC-01".to_owned(), "PC-04".to_owned()]);
 
-        click(&mut rt, "many-none");
-        assert!(rt.state.selected_ids.is_empty());
-        click(&mut rt, "pc-PC-01");
+        settle(&mut rt);
         click(&mut rt, "act-select-none");
-        assert!(rt.state.selected_ids.is_empty(), "one PC can be let go from its panel");
+        assert!(rt.state.selected_ids.is_empty());
+        click(&mut rt, "mode-list");
+        settle(&mut rt);
         click(&mut rt, "act-select-all");
         assert_eq!(rt.state.selected_ids.len(), 14);
-        assert!(!rt.state.is_selected("PC-09"), "only those shown");
+        assert!(!rt.state.is_selected("PC-09"), "only those that are on");
         click(&mut rt, "act-select-all");
         assert!(rt.state.selected_ids.is_empty());
     }
@@ -1041,7 +1179,8 @@ mod tests {
     #[test]
     fn network_buttons_follow_the_selection() {
         let mut rt = headless_rt();
-        click(&mut rt, "pc-PC-03");
+        rt.state.toggle_select_pc("PC-03".into());
+        settle(&mut rt);
         click(&mut rt, "act-wan");
         assert!(rt.state.pcs.iter().all(|p| p.wan_blocked == (p.id == "PC-03")));
         click(&mut rt, "act-wan");
@@ -1059,8 +1198,10 @@ mod tests {
     #[test]
     fn a_dragged_pc_keeps_its_new_place_in_the_room() {
         let mut rt = headless_rt();
-        click(&mut rt, "mode-room");
+        rt.state.set_view(MonitorLayout::Room);
+        settle(&mut rt);
         click(&mut rt, "room-edit");
+        settle(&mut rt);
         let before = rt.state.room_plan();
         let (x, y) = rt.find("pc-PC-01").unwrap();
         let (x2, _) = rt.find("pc-PC-02").unwrap();

@@ -169,7 +169,7 @@ pub(crate) fn freeze_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                 .child(kpi("Öğretmen Çözdü", thawed, c.text_base))
                 .child(kpi("Dondurma Yok (Pro)", pro, c.text_muted)),
         )
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Bilgisayarlar", k))
         .child(list_card)
         .child(
@@ -307,7 +307,7 @@ fn restrictions_view(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .gap(10.0)
         .child(settings_group_title("Site engeli", k))
         .child(block_card)
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title(
             &format!("Engelli siteler ({})", s.blocked_sites.len()),
             k,
@@ -337,46 +337,41 @@ fn settings_nav_item(
     let c = &k.c;
     let active = s.settings_tab == tab;
     let fg = if active { c.text_base } else { c.text_muted };
-    let ic_col = if active { sp.accent } else { c.text_muted };
     let bg = if active { sp.nav_active_bg } else { Color::TRANSPARENT };
-    let border_col = if active { sp.nav_active_border } else { Color::TRANSPARENT };
-    let mut item = row()
-        .key(format!("st-tab-{tab:?}"))
-        .role("tab")
-        .label(tab.title().to_owned())
+    let item = nav_row(format!("st-tab-{tab:?}"), "tab", tab.title(), ic, fg, k)
+        .on_press(move |st: &mut AppState| st.settings_tab = tab)
+        .child(el().grow(1.0))
+        .children(badge.map(|(words, variant)| Badge::new(words).variant(variant).build(k)));
+    k.surface_state(item, rune_kit_core::State::Rest, bg, c.hover, c.pressed, true)
+}
+
+fn nav_row(key: String, role: &'static str, label: &'static str, ic: &'static rune::Icon, fg: Color, k: &Kit) -> El {
+    row()
+        .key(key)
+        .role(role)
+        .label(label)
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(9.0)
+        .h(24.0)
+        .px(6.0)
+        .gap(8.0)
         .center_y()
-        .radius(8.0)
-        .border(if active { 1.0 } else { 0.0 }, border_col)
-        .on_press(move |st: &mut AppState| st.settings_tab = tab)
-        .child(icon(ic, 14.0).color(ic_col))
-        .child(
-            text(tab.title().to_owned())
-                .font(if active { k.ty.small_medium } else { k.ty.small })
-                .color(fg),
-        )
-        .child(el().grow(1.0));
-    if let Some((lbl, var)) = badge {
-        item = item.child(Badge::new(lbl).variant(var).build(k));
-    }
-    k.surface_state(item, rune_kit_core::State::Rest, bg, c.hover, c.pressed, true)
+        .radius(k.radius.md)
+        .child(icon(ic, 16.0).color(fg))
+        .child(text(label).font(k.ty.ui_medium).color(fg))
 }
 
 fn omp_card(sp: SettingsPalette) -> El {
     col()
         .w_full()
-        .radius(10.0)
-        .fill(sp.card_bg)
-        .border(1.0, sp.card_border)
+        .radius(8.0)
+        .fill(sp.settings_card)
+        .border(1.0, sp.divider)
 }
 
 fn settings_row_divider(sp: SettingsPalette) -> El {
-    el().w_full().h(1.0).fill(sp.divider).a11y_hidden()
+    row().w_full().px(16.0).a11y_hidden().child(el().grow(1.0).h(1.0).fill(sp.card_border))
 }
 
 fn settings_group_title(title: &str, k: &Kit) -> El {
@@ -514,11 +509,11 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .child(settings_group_title("Laboratuvar", k))
         .child(omp_card(sp).child(settings_row(
             "Laboratuvarın adı",
-            "Başlıkta ve öğrenci bilgisayarı kaydederken görünür. Kayıtlı bilgisayarlar bağlı kalır.",
+            "Öğrenci bilgisayarı kaydederken görünür. Kayıtlı bilgisayarlar bağlı kalır.",
             lab_name,
             k,
         )))
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Tema", k))
         .child(
             omp_card(sp)
@@ -543,7 +538,7 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         .child(appearance_seg),
                 ),
         )
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Yayın Seçenekleri", k))
         .child({
             use elab_server_core::broadcast::BroadcastMode;
@@ -629,7 +624,7 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                     k,
                 ))
         })
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Bağlantı ve Gizlilik", k))
         .child(
             omp_card(sp)
@@ -645,12 +640,12 @@ fn settings_general_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 .grow(1.0)
                                 .gap(2.0)
                                 .child(
-                                    text("Bağlantı kopunca kilidi aç (60 sn güvenlik ağı)")
+                                    text("Bağlantı kopunca kilidi ve sesi aç (60 sn)")
                                         .font(k.ty.small_medium)
                                         .color(c.text_base),
                                 )
                                 .child(
-                                    text("Sunucuyla bağlantı 60 sn kesilirse öğrenci ekranı kilitli kalmaz.")
+                                    text("Bağlantı 60 sn kesilirse öğrenci bilgisayarı kilitli ya da sessiz kalmaz.")
                                         .font(k.ty.small)
                                         .color(c.text_muted),
                                 ),
@@ -673,9 +668,9 @@ fn enroll_code_card(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
     col()
         .w_full()
-        .radius(10.0)
-        .fill(sp.card_bg)
-        .border(1.0, if s.enroll_open { sp.accent } else { sp.card_border })
+        .radius(8.0)
+        .fill(sp.settings_card)
+        .border(1.0, if s.enroll_open { sp.accent } else { sp.divider })
         .child(settings_row(
             "Kayıt kodu",
             format!("Öğrenci bilgisayarında ELab-Setup.exe dosyasını açın, “Öğrenci Bilgisayarı”nı seçip bu kodu yazın. Laboratuvar adı boş kalabilir ya da “{}” yazılır. 5 yanlış denemede kod yenilenir.", s.lab_name),
@@ -764,7 +759,7 @@ fn settings_enroll_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .gap(10.0)
         .child(settings_group_title("Yeni bilgisayar ekle", k))
         .child(enroll_card)
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Bilgisayardan kaldır", k))
         .child(
             omp_card(sp)
@@ -1203,13 +1198,6 @@ fn client_update_card(job: &UpdateJobSummary, sp: SettingsPalette, k: &Kit) -> E
 fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     let c = &k.c;
     let url = format!("http://{}:{}/mcp", s.mcp_bind, s.mcp_port);
-    let tok_display = if s.mcp_token_visible {
-        s.mcp_token.clone()
-    } else if s.mcp_token.is_empty() {
-        "—".into()
-    } else {
-        "•".repeat(24)
-    };
     let is_public = s.mcp_bind.trim() == "0.0.0.0" || s.mcp_bind.trim() == "::";
 
     let mut card = col()
@@ -1285,14 +1273,14 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     }
 
     card = card
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Kimlik Doğrulama (Token / Şifre)", k))
         .child(
             omp_card(sp)
                 .child(settings_row(
                     "Bearer Token / Şifre",
                     "AI ajan Authorization: Bearer <token> başlığıyla bağlanır.",
-                    text(tok_display).font(k.ty.mono).color(c.text_muted),
+                    el().w(0.0),
                     k,
                 ))
                 .child(settings_row_divider(sp))
@@ -1312,6 +1300,7 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 .on_edit(|st: &mut AppState| &mut st.mcp_token_edit)
                                 .build(k)
                                 .grow(1.0)
+                                .min_w(0.0)
                                 .key("inp-mcp-token")
                         } else {
                             el()
@@ -1323,7 +1312,7 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                                 .fill(c.bg_base)
                                 .border(1.0, sp.card_border)
                                 .child(
-                                    text("•".repeat(24))
+                                    text(if s.mcp_token.is_empty() { "—".to_owned() } else { "•".repeat(24) })
                                         .font(k.ty.mono)
                                         .color(c.text_muted),
                                 )
@@ -1361,7 +1350,7 @@ fn settings_mcp_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
                         ),
                 ),
         )
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("İzinler", k))
         .child(
             omp_card(sp)
@@ -1401,10 +1390,10 @@ fn settings_maintenance_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
         .gap(10.0)
         .child(settings_group_title("Bu bilgisayar", k))
         .child(version_card(s, sp, k).key("version-card"))
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Öğrenci PC'leri", k))
         .child(update_card.key("update-job-card"))
-        .child(el().h(6.0))
+        .child(el().h(12.0))
         .child(settings_group_title("Yedek", k))
         .child(
             omp_card(sp)
@@ -1526,150 +1515,86 @@ fn settings_audit_tab(s: &AppState, sp: SettingsPalette, k: &Kit) -> El {
     col()
         .w_full()
         .gap(10.0)
-        .child(settings_group_title("Son 50 işlem", k))
-        .child(
-            text("En yenisi üstte. Tamamı bu bilgisayardaki audit.log dosyasında tutulur.")
-                .font(k.ty.small)
-                .color(c.text_muted),
-        )
         .child(card)
 }
 
-pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
+/// Widths of the settings: menu, space beside it, content. They stand in the middle of the panel.
+const SETTINGS_NAV_W: f32 = 190.0;
+const SETTINGS_GAP: f32 = 34.0;
+const SETTINGS_BODY_W: f32 = 677.0;
+/// Free space above the settings, and the least beside them.
+const SETTINGS_TOP: f32 = 40.0;
+const SETTINGS_PAD: f32 = 24.0;
+
+pub(crate) fn settings_view(s: &AppState, page_w: f32, dark: bool, k: &Kit) -> El {
     let c = &k.c;
     let sp = SettingsPalette::for_mode(dark);
     let enroll_badge = s.enroll_open.then_some(("Açık", BadgeVariant::Accent));
-    let alarm_cnt = s.alarm_ids().len();
-    let alarm_badge = (alarm_cnt > 0).then_some(("Alarm", BadgeVariant::Danger));
+    let alarm_badge = (!s.alarm_ids().is_empty()).then_some(("Alarm", BadgeVariant::Danger));
+    let mcp_badge = s.mcp_enabled.then_some(("Açık", BadgeVariant::Accent));
     type NavSpec<'a> = (SettingsTab, &'static rune::Icon, Option<(&'a str, BadgeVariant)>);
-    let app_items: [NavSpec<'_>; 2] = [
-        (SettingsTab::General, &icons::SETTINGS, None),
-        (SettingsTab::Enroll, &icons::PLUS, enroll_badge),
+    let groups: [&[NavSpec<'_>]; 3] = [
+        &[(SettingsTab::General, &icons::SETTINGS, None), (SettingsTab::Enroll, &icons::MONITOR, enroll_badge)],
+        &[
+            (SettingsTab::Freeze, &icons::SNOW, alarm_badge),
+            (SettingsTab::Restrictions, &icons::SITES, None),
+            (SettingsTab::Security, &icons::KEY, None),
+        ],
+        &[
+            (SettingsTab::Mcp, &icons::MCP, mcp_badge),
+            (SettingsTab::Maintenance, &icons::REFRESH, None),
+            (SettingsTab::Audit, &icons::LIST, None),
+        ],
     ];
-    let sys_items: [NavSpec<'_>; 6] = [
-        (SettingsTab::Freeze, &icons::SNOW, alarm_badge),
-        (SettingsTab::Restrictions, &icons::SITES, None),
-        (SettingsTab::Security, &icons::KEY, None),
-        (SettingsTab::Mcp, &icons::SETTINGS, s.mcp_enabled.then_some(("Açık", BadgeVariant::Accent))),
-        (SettingsTab::Maintenance, &icons::REFRESH, None),
-        (SettingsTab::Audit, &icons::LIST, None),
-    ];
-
-    let mut sidebar_nav = col().w_full().gap(2.0);
-    let app_visible: Vec<_> = app_items
-        .into_iter()
-        .filter(|(t, _, _)| settings_tab_matches(*t, &s.settings_search.text))
-        .collect();
-    if !app_visible.is_empty() {
-        sidebar_nav = sidebar_nav.child(
-            row()
-                .w_full()
-                .px(10.0)
-                .pt(6.0)
-                .pb(4.0)
-                .child(text("Uygulama").font(k.ty.small).color(c.text_faint)),
-        );
-        for (tab, ic, badge) in app_visible {
-            sidebar_nav = sidebar_nav.child(settings_nav_item(s, tab, ic, badge, sp, k));
+    let mut items = col().w_full().gap(11.0);
+    for group in groups {
+        let found: Vec<El> = group
+            .iter()
+            .filter(|(tab, ..)| settings_tab_matches(*tab, &s.settings_search.text))
+            .map(|&(tab, ic, badge)| settings_nav_item(s, tab, ic, badge, sp, k))
+            .collect();
+        if !found.is_empty() {
+            items = items.child(col().w_full().gap(1.0).children(found));
         }
     }
 
-    let sys_visible: Vec<_> = sys_items
-        .into_iter()
-        .filter(|(t, _, _)| settings_tab_matches(*t, &s.settings_search.text))
-        .collect();
-    if !sys_visible.is_empty() {
-        sidebar_nav = sidebar_nav.child(
-            row()
-                .w_full()
-                .px(10.0)
-                .pt(14.0)
-                .pb(4.0)
-                .child(text("Sistem").font(k.ty.small).color(c.text_faint)),
-        );
-        for (tab, ic, badge) in sys_visible {
-            sidebar_nav = sidebar_nav.child(settings_nav_item(s, tab, ic, badge, sp, k));
-        }
-    }
-
-    let sidebar = col()
-        .w(224.0)
-        .h_full()
-        .padding(12.0)
-        .gap(10.0)
-        .fill(sp.sidebar_bg)
-        .child(
-            row()
-                .w_full()
-                .px(4.0)
-                .pt(2.0)
-                .pb(4.0)
-                .gap(9.0)
-                .center_y()
-                .child(
-                    row()
-                        .size(24.0, 24.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(sp.accent)
-                        .child(icon(&icons::SETTINGS, 14.0).color(sp.badge_fg)),
-                )
-                .child(text("Ayarlar").font(k.ty.small_medium).color(c.text_base)),
-        )
+    let back = nav_row("btn-close-settings".into(), "button", "Uygulamaya dön", &icons::BACK, c.text_muted, k)
+        .help("Ekranlara dön (Esc)")
+        .on_press(AppState::close_settings);
+    let back = k.surface_state(back, rune_kit_core::State::Rest, Color::TRANSPARENT, c.hover, c.pressed, true);
+    let search = row()
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .center_y()
+        .child(icon(&icons::SEARCH, 16.0).color(c.text_faint))
         .child(
             TextInput::new(&s.settings_search)
-                .text_style(k.ty.small)
-                .placeholder("Ayarlarda ara")
+                .text_style(k.ty.ui)
+                .label("Ayarlarda ara")
+                .placeholder("Ara")
+                .plain()
                 .width(None)
-                .clear_button()
                 .on_edit(|st: &mut AppState| &mut st.settings_search)
                 .build(k)
-                .key("settings-search"),
-        )
-        .child(
-            col()
-                .w_full()
                 .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(sidebar_nav),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(6.0)
-                .pt(8.0)
-                .center_y()
-                .child(
-                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                ),
+                .key("settings-search"),
         );
-
-    let close_btn = {
-        let b = row()
-            .key("btn-close-settings")
-            .role("button")
-            .label("Kapat".to_owned())
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .size(28.0, 28.0)
-            .center()
-            .radius(6.0)
-            .on_press(AppState::close_settings)
-            .child(icon(&icons::CLEAR, 15.0).color(c.text_muted));
-        k.surface_state(b, rune_kit_core::State::Rest, Color::TRANSPARENT, c.hover, c.pressed, true)
-    };
-
-    let content_header = row()
-        .w_full()
-        .h(54.0)
-        .px(26.0)
-        .center_y()
-        .child(text(s.settings_tab.title().to_owned()).font(k.ty.small_medium).color(c.text_base))
-        .child(el().grow(1.0))
-        .child(close_btn);
+    let nav = col()
+        .key("settings-nav")
+        .w(SETTINGS_NAV_W)
+        .h_full()
+        .min_h(0.0)
+        .pt(SETTINGS_TOP)
+        .pb(16.0)
+        .child(back)
+        .child(el().h(30.0))
+        .child(search)
+        .child(el().h(10.0))
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(items))
+        .child(
+            text(concat!("ELab ", env!("CARGO_PKG_VERSION"))).font(k.ty.small).color(c.text_faint).pl(6.0).pt(8.0),
+        );
 
     let content = match s.settings_tab {
         SettingsTab::Freeze => freeze_view(s, sp, k),
@@ -1681,35 +1606,36 @@ pub(crate) fn settings_view(s: &AppState, dark: bool, k: &Kit) -> El {
         SettingsTab::Maintenance => settings_maintenance_tab(s, sp, k),
         SettingsTab::Audit => settings_audit_tab(s, sp, k),
     };
+    let body_w = (page_w - SETTINGS_NAV_W - SETTINGS_GAP - 2.0 * SETTINGS_PAD).min(SETTINGS_BODY_W);
+    let beside = ((page_w - SETTINGS_NAV_W - SETTINGS_GAP - body_w) / 2.0).max(SETTINGS_PAD).floor();
+    let body = col()
+        .w(body_w)
+        .pt(SETTINGS_TOP)
+        .pb(40.0)
+        .child(text(s.settings_tab.title()).font(rune::TextStyle::new(14.0, 600.0)).color(c.text_base))
+        .child(text(s.settings_tab.about()).font(k.ty.ui).color(c.text_muted).wrap().pt(4.0))
+        .child(el().h(24.0))
+        .child(content);
 
-    let right_pane = col()
-        .grow(1.0)
+    row()
+        .key("settings-page")
+        .w_full()
         .h_full()
-        .min_w(0.0)
         .min_h(0.0)
-        .fill(sp.content_bg)
-        .child(content_header)
+        .pl(beside)
+        .gap(SETTINGS_GAP)
+        .child(nav)
+        // As wide as the panel lets it be: the wheel also works beside the content.
         .child(
             col()
                 .key(format!("settings-pane-{:?}", s.settings_tab))
-                .w_full()
                 .grow(1.0)
+                .min_w(0.0)
+                .h_full()
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(col().w_full().px(26.0).pt(4.0).pb(24.0).child(content)),
-        );
-
-    row()
-        .w_full()
-        .max_w(980.0)
-        .min_h(0.0)
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .fill(sp.content_bg)
-        .border(1.0, sp.card_border)
-        .child(sidebar)
-        .child(el().w(1.0).h_full().fill(sp.divider).a11y_hidden())
-        .child(right_pane)
+                .child(body),
+        )
 }
 
 #[cfg(test)]

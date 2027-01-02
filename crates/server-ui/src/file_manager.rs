@@ -500,13 +500,11 @@ impl FileManager {
 }
 
 impl AppState {
-    /// The window was opened: PCs that are not selected in the main view start unchecked.
+    /// The page was opened: PCs that a command would not go to start unchecked.
     pub fn files_opened(&mut self) {
-        self.files.unchecked = if self.selected_ids.is_empty() {
-            BTreeSet::new()
-        } else {
-            self.pcs.iter().map(|p| p.id.clone()).filter(|id| !self.selected_ids.contains(id)).collect()
-        };
+        let chosen = self.chosen_ids();
+        let left_out = |id: &String| chosen.as_ref().is_some_and(|ids| !ids.contains(id));
+        self.files.unchecked = self.pcs.iter().map(|p| p.id.clone()).filter(left_out).collect();
         let local = &self.files.local;
         let first = local.path.is_empty() && local.entries.is_empty();
         let path = if first { SHORTCUTS[0].to_owned() } else { local.path.clone() };
@@ -2120,7 +2118,7 @@ pub(crate) fn files_view(s: &AppState, dark: bool, k: &Kit) -> El {
         .child(heading("Dosyalar", k))
         .child(modes)
         .child(el().grow(1.0))
-        .child(icon_btn("btn-close-files".into(), &icons::CLEAR, "Kapat", true, k, AppState::close_files_modal));
+        .child(icon_btn("btn-close-files".into(), &icons::CLEAR, "Ekranlara dön (Esc)", true, k, AppState::close_files_modal));
 
     let body = row().key("fm-body").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(12.0).fill(canvas);
     let body = match (fm.mode, &fm.target) {
@@ -2188,12 +2186,11 @@ pub(crate) fn files_view(s: &AppState, dark: bool, k: &Kit) -> El {
     };
 
     col()
+        .key("files-page")
         .w_full()
-        .max_w(1160.0)
+        .h_full()
         .min_h(0.0)
-        .radius(12.0)
         .fill(surface)
-        .border(1.0, sp.card_border)
         .child(header)
         .child(divider(sp))
         .child(body)

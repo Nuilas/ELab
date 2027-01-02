@@ -4,7 +4,7 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 
 ## Mimari ve Aşamalar
 - **Dil:** Rust (MSVC `x86_64-pc-windows-msvc`).
-- **Sunucu Arayüzü:** [anomalyco/rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit-core`, sabitlenmiş `dev` commit `rev` ve kök `[patch.crates-io]`).
+- **Sunucu Arayüzü:** [anomalyco/rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit-core`, `rune-theme-opencode`, sabitlenmiş `dev` commit `rev`).
 - **Desteklenen OS:** Windows 11 (24H2, 25H2, 26H2+) ve Windows 10 (22H2), x64.
 - **Kapsam ve kararlar:** [plan.md](plan.md) (özellikle §13 kararlar) ve [roadmap.md](roadmap.md).
 
@@ -32,35 +32,36 @@ Okul bilgisayar laboratuvarları için geliştirilen, yerel ağda çalışan, ha
 İnternete açılan port yoktur. İnternet erişimi kapatıldığında WFP kuralları yalnız öğretmenin gerçek yerel IP'sine izin verir.
 
 ## Ana Ekran
-Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince yalnız seçilenlere. Seçilenler kartlarda işaretli durur ve sağ panelde yazar.
+Hiçbir bilgisayar seçili değilken her komut **tüm sınıfa** gider; seçince ya da soldan süzünce yalnız onlara. Kaç bilgisayarın seçili olduğu altta yazar.
 
 | İş | Nasıl |
 |---|---|
-| Seçme | Karta tıkla; köşedeki kutu, `Ctrl` ya da `Shift` ile çoğalt; `Esc` kaldırır. Seçilenler **Gruplar**'dan kaydedilir |
-| Kart boyutu | Fare tekerleği yukarı büyütür, aşağı küçültür (ya da **−** / **+**); **Sığdır** hepsini ekrana sığdırır. Sığmayan kartlar `Shift` + tekerlekle kaydırılır |
+| Büyütme | Ekrana sağ tıkla → **Büyüt**; `←` `→` ile öncekine ve sonrakine geç, `Esc` küçültür. Çift tık uzaktan kontrolü açar |
+| Seçme | Ekrana tıkla; birden çoğu için köşedeki kutu, `Ctrl` ya da `Shift` ile tıklama veya boş yerden sürükleme; `Esc` bırakır |
+| Ekran boyutu | Alttaki sürgü, **−** / **+**, sürgünün üstünde tekerlek ya da `Ctrl` + tekerlek; **Sığdır** hepsini gösterir |
 | Kilitleme | **Kilitle**; yanındaki okla kilit ekranına özel yazı |
-| Sayfa ya da program açma | **Aç**; sık kullanılanlar listeye kaydedilir. Aynı menüden açık programlar kapatılır |
-| İnternet, USB, siteler, ses | Üstteki düğmeler; o anki durumu kendileri yazar |
-| Oda düzeni | Oda görünümü → **Yerleşimi düzenle** → kartları sürükle |
-| Tek bilgisayar | Kartı seç: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme sağ panelde |
-| Ders sonu | **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkar |
+| Sayfa ya da program açma | Sol menüde **Tek tıkla aç**; **+** ile yenisi açılır ve listeye kaydedilir |
+| Açık programları kapatma | **Güç** menüsü |
+| İnternet, USB bellek, site engeli, ses | Sağ üstteki anahtarlar; **Liste** görünümünde her bilgisayar için ayrı |
+| Oda düzeni | `Ctrl+K` → **Oda**, sonra altta **Yerleşimi düzenle** → ekranları sürükle |
+| Tek bilgisayar | Sağ tık: izleme, kontrol, dosyalar, ekranı sınıfa gösterme ve kaydetme, ad verme, bilgiler |
 | Arama | `Ctrl+K` her komutu ve bilgisayarı bulur, `F1` kısayolları gösterir |
 
-Süren işler (yayın, kilit) ve sorunlar kartların üstünde durur ve oradan bitirilir. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
+Yayın altta süresiyle durur; sorunlar sol menüde sayılır. Sayfa/program açma ve ses öğrenci programının da güncel olmasını ister.
 
 ## Ekran Yayını
-Araç çubuğundaki **Yayın** düğmesi üç seçenek açar; yayın sürerken düğme **Durdur** olur.
+**Ekranımı göster** yayını hemen başlatır, yanındaki ok öbür seçenekleri açar; yayın sürerken düğme **Yayını bitir** olur.
 
 | Seçenek | Ne yapar |
 |---|---|
-| **Yayınla** | Ana ekranı hemen paylaşır |
-| **Uygulamayı göster** | Açık pencereleri önizlemeleriyle listeler, yalnız seçilen pencereyi paylaşır (Windows 10 1903+) |
-| **Ekranı göster** | Tek ekran varsa hemen başlar; birden fazlaysa ekranların o anki görüntüsüyle seçim penceresi açılır |
+| **Ana ekranım** | Ana ekranı hemen paylaşır |
+| **Yalnız bir pencere** | Açık pencereleri önizlemeleriyle listeler, yalnız seçilen pencereyi paylaşır (Windows 10 1903+) |
+| **Başka bir ekran** | Tek ekran varsa hemen başlar; birden fazlaysa ekranların o anki görüntüsüyle seçim penceresi açılır |
 
-- **Hedef:** seçili PC'ler; seçim yoksa tüm sınıf. Bir öğrencinin ekranını sınıfa göstermek için bilgisayarı seçip sağ paneldeki **Sınıfa göster** düğmesine basılır.
+- **Hedef:** seçili PC'ler; seçim yoksa tüm sınıf. Bir öğrencinin ekranını sınıfa göstermek için ekranı büyütüp **Sınıfa göster** düğmesine basılır.
 - **Pencere küçültülürse** öğrencide son görüntü kalır; **kapatılırsa** (veya seçilen ekran çıkarılırsa) yayın yaklaşık 2 sn içinde durur.
-- **Gizlilik:** paylaşılan pencerenin üstüne gelen başka pencereler öğrenciye gitmez; ELab'ın kendi pencereleri listede çıkmaz. "Yayınla" ve "Ekranı göster" ise o ekrandaki her şeyi, bildirimler dahil gösterir.
-- **Sınır:** uygulamanın ayrı pencerede açtığı menü ve iletişim kutuları öğrencide görünmeyebilir; gerekiyorsa "Ekranı göster" kullanın.
+- **Gizlilik:** paylaşılan pencerenin üstüne gelen başka pencereler öğrenciye gitmez; ELab'ın kendi pencereleri listede çıkmaz. "Ana ekranım" ve "Başka bir ekran" ise o ekrandaki her şeyi, bildirimler dahil gösterir.
+- **Sınır:** uygulamanın ayrı pencerede açtığı menü ve iletişim kutuları öğrencide görünmeyebilir; gerekiyorsa "Başka bir ekran" kullanın.
 - **Ayarlar → Yayın Seçenekleri:** 30/60 FPS ve gönderim yöntemi. "Otomatik" 1–6 PC'de tek tek (unicast), 7+ PC'de çok noktaya (multicast) gönderir.
 - REST ve CLI yalnız ana ekranı yayınlar; pencere/ekran seçimi yalnız arayüzdedir.
 
@@ -174,12 +175,12 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 
 **E. Ekran yayını, uzaktan kontrol ve dosya**
 16. `show start --all` → öğrenci ekranında öğretmen ekranı (7445/udp, yerel alt ağ).
-    - Arayüzde **Yayın → Ekranı göster**: iki ekranlı öğretmen PC'sinde ikinci ekran seçilir, doğru ekran görünür.
-    - **Yayın → Uygulamayı göster**: pencere boyutlandırılır, üstüne başka pencere getirilir (sızmamalı), küçültülür (son görüntü kalmalı), kapatılır (yayın durmalı).
+    - Arayüzde **Ekranımı göster ▾ → Başka bir ekran**: iki ekranlı öğretmen PC'sinde ikinci ekran seçilir, doğru ekran görünür.
+    - **Ekranımı göster ▾ → Yalnız bir pencere**: pencere boyutlandırılır, üstüne başka pencere getirilir (sızmamalı), küçültülür (son görüntü kalmalı), kapatılır (yayın durmalı).
     - Yayın sürerken bir öğrencinin ekranı yayınlanır: o öğrencide eski yayın kapanmalı, diğerleri onun masaüstünü görmeli.
     - Yayın sürerken `Ctrl+Shift+F8` ve tepsi menüsüyle dondurma, "Yeni Donuk Kare", devam etme: tepsi menüsü öğrencide görünmemeli; donukken yeniden başlatılan PC de sabit kareyi almalı.
 17. Öğretmen arayüzünden `İzle` / `Kontrol et` → ayrı izleme/kontrol penceresi, öğrencide kırmızı `"Öğretmen bu ekranı kontrol ediyor / izliyor"` şeridi.
-18. **Dosyalar** penceresi:
+18. **Dosyalar** sayfası:
     - Tüm sınıf: klasörler solda gezilir, iki ayrı klasörden dosya ve klasör işaretlenip gönderilir; Windows Gezgini'nden sürükleme de denenir; birkaç GB'lık bir dosya gönderilir (dondurma açıkken yer yetmezse o PC nedenini yazmalı), "Gönderimi durdur" denince öğrencide yarım dosya kalmamalı; bir PC kapalıyken denenir, açılınca yalnız ona yeniden gönderilir. Aynı dosya "Yeni adla kaydet / Üzerine yaz / Atla" ile tekrar gönderilir.
     - Tüm sınıf: kaydet uyarısı açıkken ve kapalıyken 5'ten fazla PC'den toplanır; "Alınanları aç" doğru klasörü açar.
     - Tek PC: diskinde gezilir, dosya iki yöne sürüklenir, klasör oluşturulur, adı değiştirilir, silinir. Öğrencide "Öğretmen dosyalarına erişiyor" görünür. `C:\Windows` ve `C:\Program Files` listede olmamalı.
@@ -188,10 +189,10 @@ powershell -File build.ps1 -SkipTests      # dist/ + SHA256SUMS
 20. Güncelleme (Test kanalı, `vX.Y.Z-beta.N`): öğretmen ELab'ı "Yeniden başlat" ile güncellenir; dondurulmuş öğrenci PC'leri yeniden başlamadan yeni sürüme geçer, PC yeniden başlatılınca da yeni sürüm kalır; bozuk sürümde geri alma çalışır. Ardından kanal Kararlı yapılır: "Kararlı sürüme geç" önce öğretmen ELab'ını, sonra öğrenci PC'lerini son kararlı sürüme indirmeli; kayıtlı PC'ler ve ayarlar yerinde kalmalı.
 
 **F. Ders araçları** (öğrenci programı da yeni sürüm olmalı)
-21. **Aç**: web sayfası, `Excel` gibi bir program adı ve kayıtlı bir öğe; olmayan program adı kartta hata göstermeli. **Programları kapat**: kaydedilmemiş belge varken program öğrenciye sormalı.
-22. **Ses** kapat/aç; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
-23. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı. Grup kaydedilip yeniden seçilir.
-24. **Normale dön**: yayın, kilit, internet engeli ve sessiz birlikte kalkmalı; USB ve site engeli kalmalı.
+21. **Tek tıkla aç → +**: web sayfası, `Excel` gibi bir program adı ve kayıtlı bir öğe; olmayan program adı kartta hata göstermeli. **Programları kapat**: kaydedilmemiş belge varken program öğrenciye sormalı.
+22. **Ses** kapalıyken öğrenci ses tuşu, ses ayarı ya da kulaklıkla sesi açamamalı; bağlantı kesilip gelince yeniden kapanmalı; özel yazıyla kilit; süreli mesajın kendiliğinden kapanması.
+23. **Oda görünümü**: yerleşim düzenlenir, ELab kapatılıp açılınca aynı kalmalı.
+24. **Liste**: tek bilgisayarın internet, USB, site engeli ve ses anahtarı yalnız onu değiştirmeli; kapalı bilgisayarda anahtar olmamalı.
 
 **G. Kaldırma**
 25. Kaldırma kodu ile `elab-client.exe uninstall` → servis silinir, hosts/USB/Winlogon geri döner, kalan dosyalar temizlenir.

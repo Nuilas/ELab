@@ -5,10 +5,27 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+### Eklendi
+
+- Ana ekran yenilendi: solda sınıfın durumu ve tek tıkla açılan sayfa ve programlar, üstte komutlar, ortada öğrenci ekranları var.
+- Öğrenci ekranlarının boyutu alttaki çubukla, çubuğun üstünde fare tekerleğiyle ya da Ctrl ile tekerlekle akıcı biçimde ayarlanıyor.
+- Öğrenci ekranı sağ tık menüsündeki “Büyüt” ile büyüyor; ok tuşlarıyla önceki ve sonraki bilgisayara geçiliyor.
+- Liste görünümünde internet, USB bellek, site engeli ve ses her bilgisayar için ayrı açılıp kapatılabiliyor.
+- Liste, sütun başlığına tıklayınca o sütuna göre sıralanıyor.
+- Sol menünün genişliği kenarından çekilerek ayarlanıyor ve menü tümüyle gizlenebiliyor.
+- Bildirimler ve yapay zekâ onayı pencerenin üst ortasında görünüyor; onay için kalan süre yazıyor.
+
 ### Düzeltildi
 
+- Ayarlar ve Dosyalar ayrı pencere yerine ana ekranda açılıyor.
 - Öğretmen sesi kapatınca öğrenci ses tuşlarıyla, ayarlardan ya da kulaklık takarak sesi yeniden açamıyor.
 - Ses aygıtı olmayan ya da bağlantısı gidip gelen bilgisayarda ses anahtarı artık kendiliğinden açık konuma dönmüyor.
+- Fare tekerleği öğrenci ekranlarının boyutunu değiştirmek yerine sayfayı kaydırıyor.
+
+### Çıkarıldı
+
+- Bilgisayar grupları, rastgele öğrenci seçme ve “Normale dön” kaldırıldı.
+- Sağdaki ayrıntı paneli kaldırıldı; bilgisayarın bilgileri sağ tık menüsündeki “Bilgiler” penceresinde.
 
 ## [0.3.1-beta.3] - 2027-01-01
 

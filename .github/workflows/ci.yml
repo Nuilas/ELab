@@ -50,7 +50,7 @@ jobs:
       - name: Clippy check
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Verify Rune patch pins match rev
+      - name: Verify all Rune crates use one rev
         shell: pwsh
         run: |
           $ct = Get-Content -Raw Cargo.toml

@@ -6,11 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-use rune::{ChromeInsets, Color, El, el, row, text};
+use rune::{Color, El, el};
 use rune_kit_core::Kit;
 
-/// Height in points of ELab's custom Rune-rendered Windows title bar.
-pub const TITLEBAR_HEIGHT: f32 = 34.0;
+/// Height in points of the bar at the top, which is also the Windows title bar.
+pub const TITLEBAR_HEIGHT: f32 = 36.0;
 
 /// Win32 `COLORREF` (`0x00BBGGRR`) constants for the outer window frame border.
 #[cfg(windows)]
@@ -45,13 +45,15 @@ fn color_to_colorref(c: Color, fallback: u32) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
 }
 
-/// Semantic color tokens used across ELab's chrome and sections.
+/// Colours of ELab's own surfaces, beside those of the kit. All of them are opaque: windows and
+/// menus lie over live student screens.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemeColors {
+    /// The bar at the top, the side menu and the bar at the bottom.
+    pub canvas: Color,
+    /// The main panel and the windows.
     pub window_bg: Color,
     pub divider: Color,
-    /// Behind the PC cards, a step away from the bars around it.
-    pub canvas: Color,
     pub card: Color,
     pub card_border: Color,
     /// What is chosen or switched on.
@@ -60,16 +62,17 @@ pub struct ThemeColors {
     pub on_accent: Color,
 }
 
-/// OMP-inspired two-pane settings modal palette (dark Abyss + clean light counterpart).
+/// Colours of the settings and of the file page.
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsPalette {
     pub sidebar_bg: Color,
     pub content_bg: Color,
     pub card_bg: Color,
+    /// The cards of the settings, without any other surface around them.
+    pub settings_card: Color,
     pub card_border: Color,
     pub divider: Color,
     pub nav_active_bg: Color,
-    pub nav_active_border: Color,
     /// Selected list row (or drop target) lying directly on `content_bg`.
     pub row_active_bg: Color,
     pub seg_bg: Color,
@@ -81,69 +84,72 @@ pub struct SettingsPalette {
 
 impl SettingsPalette {
     pub fn for_mode(dark: bool) -> Self {
+        let c = ThemeColors::for_mode(dark);
         if dark {
             Self {
-                sidebar_bg: Color::srgb_u8(0x20, 0x20, 0x20),
-                content_bg: Color::srgb_u8(0x1A, 0x1A, 0x1A),
-                card_bg: Color::srgb_u8(0x20, 0x20, 0x20),
-                card_border: Color::srgb_u8(0x2C, 0x2C, 0x2C),
-                divider: Color::srgb_u8(0x27, 0x27, 0x27),
-                nav_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
-                nav_active_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
-                row_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
-                seg_bg: Color::srgb_u8(0x28, 0x28, 0x28),
-                seg_active_bg: Color::srgb_u8(0x31, 0x31, 0x31),
-                seg_border: Color::srgb_u8(0x3D, 0x3D, 0x3D),
-                accent: Color::srgb_u8(0x2F, 0x7F, 0xDB),
-                badge_fg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
+                sidebar_bg: hex(0x1C_1C1C),
+                content_bg: c.window_bg,
+                card_bg: hex(0x1E_1E1E),
+                settings_card: hex(0x22_2222),
+                card_border: hex(0x2E_2E2E),
+                divider: c.divider,
+                nav_active_bg: hex(0x2E_2E2E),
+                row_active_bg: hex(0x2E_2E2E),
+                seg_bg: hex(0x24_2424),
+                seg_active_bg: hex(0x3A_3A3A),
+                seg_border: hex(0x3A_3A3A),
+                accent: c.accent,
+                badge_fg: c.on_accent,
             }
         } else {
             Self {
-                // Opaque: the windows lie over live student screens.
-                sidebar_bg: Color::srgb_u8(0xF4, 0xF5, 0xF7),
-                content_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                card_bg: Color::srgb_u8(0xF9, 0xFA, 0xFB),
-                card_border: Color::srgb_u8(0xD0, 0xD5, 0xDC),
-                divider: Color::srgb_u8(0xDA, 0xDE, 0xE4),
-                nav_active_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                nav_active_border: Color::srgb_u8(0xC8, 0xCE, 0xD7),
-                row_active_bg: Color::srgb_u8(0xD9, 0xE8, 0xFB),
-                seg_bg: Color::srgb_u8(0xEC, 0xEE, 0xF2),
-                seg_active_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                seg_border: Color::srgb_u8(0xC8, 0xCE, 0xD7),
-                accent: Color::srgb_u8(0x1D, 0x6A, 0xD0),
-                badge_fg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
+                sidebar_bg: hex(0xFA_FAFA),
+                content_bg: c.window_bg,
+                card_bg: hex(0xFA_FAFA),
+                settings_card: hex(0xFA_FAFA),
+                card_border: hex(0xDE_DEDE),
+                divider: c.divider,
+                nav_active_bg: hex(0xEB_EBEB),
+                row_active_bg: c.accent_soft,
+                seg_bg: hex(0xF0_F0F0),
+                seg_active_bg: hex(0xFF_FFFF),
+                seg_border: hex(0xDE_DEDE),
+                accent: c.accent,
+                badge_fg: c.on_accent,
             }
         }
     }
 }
 
-impl ThemeColors {
-    pub fn dark() -> Self {
-        Self {
-            // Neutral charcoal canvas matching the reference dark palette.
-            window_bg: Color::srgb_u8(0x1A, 0x1A, 0x1A),
-            // Matches `DARK_WINDOW_BORDER_COLORREF` so outer frame and inner lines align.
-            divider: Color::srgb_u8(0x2A, 0x2A, 0x2A),
-            canvas: Color::srgb_u8(0x13, 0x13, 0x14),
-            card: Color::srgb_u8(0x20, 0x20, 0x21),
-            card_border: Color::srgb_u8(0x33, 0x33, 0x35),
-            accent: Color::srgb_u8(0x4C, 0x9A, 0xF0),
-            accent_soft: Color::srgb_u8(0x1C, 0x2E, 0x44),
-            on_accent: Color::srgb_u8(0x0B, 0x16, 0x24),
-        }
-    }
+fn hex(rgb: u32) -> Color {
+    Color::srgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
 
-    pub fn light() -> Self {
-        Self {
-            window_bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-            divider: Color::srgb_u8(0xDD, 0xE1, 0xE7),
-            canvas: Color::srgb_u8(0xF1, 0xF3, 0xF6),
-            card: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-            card_border: Color::srgb_u8(0xD3, 0xD8, 0xE0),
-            accent: Color::srgb_u8(0x1D, 0x6A, 0xD0),
-            accent_soft: Color::srgb_u8(0xE4, 0xEE, 0xFB),
-            on_accent: Color::srgb_u8(0xFF, 0xFF, 0xFF),
+impl ThemeColors {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas: hex(0x08_0808),
+                window_bg: hex(0x16_1616),
+                // Matches `DARK_WINDOW_BORDER_COLORREF` so outer frame and inner lines align.
+                divider: hex(0x2A_2A2A),
+                card: hex(0x24_2424),
+                card_border: hex(0x3A_3A3A),
+                accent: hex(0x3B_5CF6),
+                accent_soft: hex(0x1B_2347),
+                on_accent: hex(0xFF_FFFF),
+            }
+        } else {
+            Self {
+                canvas: hex(0xF5_F5F5),
+                window_bg: hex(0xFF_FFFF),
+                divider: hex(0xE3_E3E3),
+                card: hex(0xFF_FFFF),
+                card_border: hex(0xDE_DEDE),
+                accent: hex(0x3B_5CF6),
+                accent_soft: hex(0xE4_EAFE),
+                on_accent: hex(0xFF_FFFF),
+            }
         }
     }
 }
@@ -157,41 +163,11 @@ pub struct AppTheme {
 
 impl AppTheme {
     pub fn build(dark: bool) -> Self {
-        let mut kit = Kit::neutral(dark);
+        let mut kit = rune_theme_opencode::kit(dark).clone();
         // The kit's small text (11) is hard to read from where a teacher stands.
         kit.ty.small = kit.ty.text_xsmall.lh(16.0);
         kit.ty.small_medium = kit.ty.text_xsmall_medium.lh(16.0);
-        let colors = if dark { ThemeColors::dark() } else { ThemeColors::light() };
-        // The main button of a window has the colour of everything else that is chosen.
-        kit.c.bg_contrast = colors.accent;
-        kit.c.text_contrast = colors.on_accent;
-        kit.c.icon_contrast = colors.on_accent;
-        if dark {
-            kit.c.bg_base = colors.window_bg;
-            kit.c.layer_01 = Color::srgb_u8(0x20, 0x20, 0x20);
-            kit.c.layer_02 = Color::srgb_u8(0x28, 0x28, 0x28);
-            kit.c.layer_03 = Color::srgb_u8(0x31, 0x31, 0x31);
-            kit.c.layer_04 = Color::srgb_u8(0x3C, 0x3C, 0x3C);
-            kit.c.hover = Color::srgb_u8(0x2B, 0x2B, 0x2B);
-            kit.c.pressed = Color::srgb_u8(0x35, 0x35, 0x35);
-            kit.c.border_weak = colors.divider;
-            kit.c.border_muted = Color::srgb_u8(0x31, 0x31, 0x31);
-            kit.c.border_base = Color::srgb_u8(0x3A, 0x3A, 0x3A);
-            // Buttons and fields stand out from the cards they lie on.
-            kit.c.bg_button_neutral = Color::srgb_u8(0x36, 0x36, 0x39);
-        } else {
-            kit.c.bg_base = colors.window_bg;
-            // Ensure unchecked Switch tracks remain clearly visible on light cards.
-            kit.c.layer_04 = Color::srgb_u8(0xB8, 0xB8, 0xC0);
-        }
-        kit.metrics.checkbox = Some(rune_kit_core::CheckboxColors {
-            fill: colors.accent,
-            border: colors.accent,
-            mark: colors.on_accent,
-            unchecked_border: Some(if dark { Color::srgb_u8(0x5A, 0x5A, 0x5E) } else { Color::srgb_u8(0xA9, 0xB1, 0xBD) }),
-            ..rune_kit_core::CheckboxColors::kit(&kit)
-        });
-        Self { dark, colors, kit }
+        Self { dark, colors: ThemeColors::for_mode(dark), kit }
     }
 
     #[cfg(windows)]
@@ -218,57 +194,11 @@ impl AppTheme {
         }
     }
 
-    /// Custom in-window title bar rendered by Rune so background, divider, and modal scrim
-    /// animate on the exact same GPU frame as the rest of the application.
-    pub fn build_title_bar(
-        &self,
-        title: &str,
-        version: &str,
-        chrome: ChromeInsets,
-        action: Option<El>,
-    ) -> El {
-        let bar_h = if chrome.height > 0.0 { chrome.height } else { TITLEBAR_HEIGHT };
-        let pl = if chrome.leading > 0.0 { chrome.leading + 8.0 } else { 14.0 };
-        let pr = chrome.trailing.max(12.0);
-        row()
-            .key("title-bar")
-            .w_full()
-            .h(bar_h)
-            .pl(pl)
-            .pr(pr)
-            .gap(8.0)
-            .center_y()
-            .fill(self.colors.window_bg)
-            .window_drag()
-            .child(
-                text(title.to_owned())
-                    .font(self.kit.ty.small_medium)
-                    .color(self.kit.c.text_base)
-                    .truncate(),
-            )
-            .child(
-                text(format!("v{version}"))
-                    .font(self.kit.ty.small)
-                    .color(self.kit.c.text_faint),
-            )
-            .child(el().grow(1.0))
-            .children(action)
-    }
-
     /// 1 px horizontal section separator using the exact window border tone.
     pub fn h_divider(&self, key: &'static str) -> El {
         el().key(key)
             .w_full()
             .h(1.0)
-            .fill(self.colors.divider)
-            .a11y_hidden()
-    }
-
-    /// 1 px vertical separator for toolbars.
-    pub fn v_divider(&self, height: f32, margin_x: f32) -> El {
-        el().w(1.0)
-            .h(height)
-            .mx(margin_x)
             .fill(self.colors.divider)
             .a11y_hidden()
     }

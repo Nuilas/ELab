@@ -20,9 +20,10 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Nuilas/ELab"
 
 [workspace.dependencies]
-# Pinned anomalyco/rune dev commit (2026-12-15)
-rune = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
-rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1", default-features = false }
+# Pinned anomalyco/rune dev commit (2027-01-02)
+rune = { git = "https://github.com/anomalyco/rune", rev = "96f2f57359de5264235d736f6ac2ff18e310950d" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "96f2f57359de5264235d736f6ac2ff18e310950d", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "96f2f57359de5264235d736f6ac2ff18e310950d" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -104,12 +105,6 @@ windows = { version = "0.59", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
 ] }
-
-# Cargo does not inherit [patch.crates-io] from git dependencies; keep aligned with Rune's Cargo.toml.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "6b9d22c7ede8f4eb5f952325e972cbd2e8a54eb1" }
 
 [profile.release]
 lto = "thin"

@@ -31,7 +31,7 @@ allow = [
 exceptions = [
     { crate = "jpeg-encoder", allow = ["IJG"] },
     # Embedded fonts.
-    { crate = "rune-text", allow = ["OFL-1.1"] },
+    { crate = "rune-text-fonts", allow = ["OFL-1.1"] },
 ]
 
 [bans]

@@ -12,7 +12,7 @@ use elab_server_core::lesson::{QuickItem, QuickTarget};
 use rune::TextEdit;
 
 use crate::bridge::UiCommand;
-use crate::model::{AppState, FreezeStatus, PcEntry, PcStatus, PowerConfirmAction};
+use crate::model::{AppState, FilterKind, FreezeStatus, PcEntry, PcStatus, SortBy};
 
 /// Saved messages, lock notes and quick items per list.
 const MAX_SAVED: usize = 12;
@@ -21,6 +21,14 @@ const MAX_NAME_CHARS: usize = 24;
 const MAX_LAB_NAME_CHARS: usize = 40;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 500;
+
+/// Widths of the side menu: usual, smallest, largest, and where a drag closes it.
+pub const MENU_W: f32 = 248.0;
+pub const MENU_MIN: f32 = 180.0;
+const MENU_MAX: f32 = 420.0;
+const MENU_CLOSES: f32 = 120.0;
+/// What the page beside it needs for its commands.
+const PAGE_MIN: f32 = 872.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetSwitch {
@@ -44,9 +52,8 @@ pub enum Tool {
     Open,
     /// Another name for one PC.
     Alias(String),
-    Group,
-    /// The PC that was drawn.
-    Random(String),
+    /// Everything known about one PC.
+    Info(String),
     Shortcuts,
 }
 
@@ -54,10 +61,7 @@ pub enum Tool {
 pub enum MenuKind {
     Lock,
     Broadcast,
-    Open,
-    Sound,
     Power,
-    Group,
     Pc(String),
 }
 
@@ -167,6 +171,11 @@ pub fn room_cells(ids: &[&str], saved: &BTreeMap<String, (i32, i32)>, columns: i
 pub const ROOM_COLUMNS: i32 = 6;
 pub const ROOM_MAX: i32 = 14;
 
+/// The page beside the menu comes first. 8 is the free space right of it.
+fn widest_menu(win_w: f32) -> f32 {
+    (win_w - PAGE_MIN - 8.0).clamp(MENU_MIN, MENU_MAX)
+}
+
 fn clear(edit: &mut TextEdit) {
     *edit = TextEdit::default();
 }
@@ -250,35 +259,42 @@ impl PcEntry {
 impl AppState {
     // ---- Who a command goes to -------------------------------------------------------------
 
-    /// The chosen PCs, or the whole class when none is chosen.
-    pub fn target_ids(&self) -> Vec<String> {
-        if self.selected_ids.is_empty() {
-            self.pcs.iter().map(|p| p.id.clone()).collect()
-        } else {
-            self.selected_ids.iter().cloned().collect()
+    /// The PCs a command is for; `None` = the whole class. In this order: the PC whose menu was
+    /// opened, the one shown large, the chosen ones, those the filter shows.
+    pub fn chosen_ids(&self) -> Option<Vec<String>> {
+        if let Some(id) = self.menu_pc.as_ref().or(self.zoom.as_ref()) {
+            return Some(vec![id.clone()]);
         }
+        if !self.selected_ids.is_empty() {
+            return Some(self.selected_ids.iter().cloned().collect());
+        }
+        let filtered = self.shown_filter() != FilterKind::All;
+        filtered.then(|| self.filtered_indices().into_iter().map(|i| self.pcs[i].id.clone()).collect())
     }
 
-    /// `None`: the whole class.
-    pub fn target_hosts(&self) -> Option<Vec<String>> {
-        (!self.selected_ids.is_empty()).then(|| self.selected_ids.iter().cloned().collect())
+    pub fn target_ids(&self) -> Vec<String> {
+        self.chosen_ids().unwrap_or_else(|| self.pcs.iter().map(|p| p.id.clone()).collect())
     }
 
-    fn is_target(&self, id: &str) -> bool {
-        self.selected_ids.is_empty() || self.selected_ids.contains(id)
+    pub fn targets(&self) -> Vec<&PcEntry> {
+        let chosen = self.chosen_ids();
+        self.pcs.iter().filter(|p| chosen.as_ref().is_none_or(|ids| ids.contains(&p.id))).collect()
     }
 
     pub fn targets_on(&self) -> usize {
-        self.pcs.iter().filter(|p| p.is_on() && self.is_target(&p.id)).count()
+        self.targets().iter().filter(|p| p.is_on()).count()
     }
 
     /// "Tüm sınıf", the name of the PC, or how many.
     pub fn target_label(&self) -> String {
-        match self.selected_ids.len() {
-            0 => "Tüm sınıf".into(),
-            1 => self.name_of(self.selected_ids.first().map_or("", String::as_str)),
-            n => format!("{n} bilgisayar"),
-        }
+        self.chosen_ids().map_or_else(|| "Tüm sınıf".into(), |ids| self.who(&ids))
+    }
+
+    /// A command worked as far as this PC can tell: its answer gets the green tick.
+    pub fn done(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.banner_done = Some(msg.clone());
+        self.status_banner = Some(msg);
     }
 
     pub fn name_of(&self, id: &str) -> String {
@@ -292,25 +308,17 @@ impl AppState {
         }
         self.status_banner = Some(if self.pcs.is_empty() {
             "Önce en az bir öğrenci bilgisayarı kaydedin.".into()
-        } else if self.selected_ids.is_empty() {
-            "Açık bilgisayar yok.".into()
         } else {
-            "Seçili bilgisayarlar kapalı.".into()
+            match self.chosen_ids().as_deref() {
+                None => "Açık bilgisayar yok.".into(),
+                Some([one]) => format!("{} kapalı.", self.name_of(one)),
+                Some(_) => "Seçili bilgisayarlar kapalı.".into(),
+            }
         });
         false
     }
 
     // ---- Selecting -------------------------------------------------------------------------
-
-    /// Plain click: only this PC. With two or more chosen a click adds or removes one, so that
-    /// nobody has to know about Ctrl.
-    pub fn press_pc(&mut self, id: &str) {
-        if self.selected_ids.len() > 1 {
-            self.toggle_select_pc(id.to_owned());
-        } else {
-            self.select_only_pc(id.to_owned());
-        }
-    }
 
     /// Shift+click: everything shown from the last chosen PC to this one.
     pub fn extend_selection_to(&mut self, id: &str) {
@@ -334,43 +342,42 @@ impl AppState {
         if !self.selected_ids.contains(&self.selected_id) {
             self.selected_id = self.selected_ids.first().cloned().unwrap_or_default();
         }
-    }
-
-    pub fn draw_random_pc(&mut self) {
-        let last = match &self.tool {
-            Some(Tool::Random(id)) => id.clone(),
-            _ => String::new(),
-        };
-        let mut on: Vec<&PcEntry> = self.pcs.iter().filter(|p| p.is_on()).collect();
-        if on.len() > 1 {
-            on.retain(|p| p.id != last);
+        for gone in [&mut self.zoom, &mut self.menu_pc] {
+            if gone.as_ref().is_some_and(|id| !self.pcs.iter().any(|p| &p.id == id)) {
+                *gone = None;
+            }
         }
-        let Some(pc) = on.get(random_below(on.len())) else {
-            self.status_banner = Some("Açık bilgisayar yok.".into());
-            return;
-        };
-        let id = pc.id.clone();
-        self.select_only_pc(id.clone());
-        self.tool = Some(Tool::Random(id));
     }
 
     // ---- Menus and small windows -----------------------------------------------------------
 
     pub fn open_menu(&mut self, kind: MenuKind, pos: [f32; 2]) {
         self.marquee = None;
+        self.menu_pc = match &kind {
+            MenuKind::Pc(id) if !self.selected_ids.contains(id) => Some(id.clone()),
+            _ => None,
+        };
         self.menu = Some((kind, pos));
     }
 
     /// Right click: on a chosen PC the menu is about all chosen ones, else about this one.
     pub fn open_pc_menu(&mut self, id: String, pos: [f32; 2]) {
-        if !self.selected_ids.contains(&id) {
-            self.select_only_pc(id.clone());
-        }
         self.open_menu(MenuKind::Pc(id), pos);
     }
 
     pub fn close_menu(&mut self) {
         self.menu = None;
+        if self.tool.is_none() {
+            self.menu_pc = None;
+        }
+    }
+
+    /// Runs a menu row. The command still goes to the PC the menu was opened on, also from the
+    /// small window it may open.
+    pub fn run_menu_item(&mut self, f: impl Fn(&mut Self)) {
+        self.menu = None;
+        f(self);
+        self.close_menu();
     }
 
     pub fn open_tool(&mut self, tool: Tool) {
@@ -381,7 +388,6 @@ impl AppState {
                 let now = self.pcs.iter().find(|p| &p.id == id).map_or("", |p| p.alias.as_str());
                 self.name_edit = TextEdit::new(now);
             }
-            Tool::Group => clear(&mut self.name_edit),
             Tool::Open => {
                 clear(&mut self.open_edit);
                 clear(&mut self.name_edit);
@@ -393,13 +399,17 @@ impl AppState {
 
     pub fn close_tool(&mut self) {
         self.tool = None;
+        self.menu_pc = None;
     }
 
-    /// A window lies over the cards: they must not react.
+    /// Something else is shown where the cards are, or over them: they must not react.
     pub fn covered(&self) -> bool {
-        self.settings_open
-            || self.files_modal_open
-            || self.tool.is_some()
+        self.settings_open || self.files_modal_open || self.window_open()
+    }
+
+    /// A small window lies over the page.
+    pub fn window_open(&self) -> bool {
+        self.tool.is_some()
             || self.palette_open
             || self.pending_power_confirm.is_some()
             || self.source_picker_visible()
@@ -409,7 +419,7 @@ impl AppState {
     // ---- Lock ------------------------------------------------------------------------------
 
     fn locked_targets(&self) -> usize {
-        self.pcs.iter().filter(|p| p.status == PcStatus::Locked && self.is_target(&p.id)).count()
+        self.targets().iter().filter(|p| p.status == PcStatus::Locked).count()
     }
 
     /// The lock button opens the lock: everybody meant who is on is locked.
@@ -425,14 +435,13 @@ impl AppState {
 
     pub fn lock_with_note(&mut self, note: &str) {
         let note = sanitize_display_text(note.trim(), MAX_NOTE_CHARS);
-        self.close_menu();
-        self.tool = None;
+        let ids = self.target_ids();
+        self.close_tool();
         clear(&mut self.lock_edit);
-        self.set_lock(&self.target_ids(), true, (!note.is_empty()).then_some(note));
+        self.set_lock(&ids, true, (!note.is_empty()).then_some(note));
     }
 
     pub fn set_lock(&mut self, ids: &[String], locked: bool, text: Option<String>) {
-        self.close_menu();
         let mut changed = Vec::new();
         for pc in &mut self.pcs {
             // A new text also goes to those who are locked already.
@@ -450,7 +459,7 @@ impl AppState {
             return;
         }
         let who = self.who(&changed);
-        self.status_banner = Some(if locked { format!("{who} kilitlendi.") } else { format!("{who}: kilit açıldı.") });
+        self.done(if locked { format!("{who} kilitlendi.") } else { format!("{who}: kilit açıldı.") });
         match &self.bridge {
             Some(b) => b.send(UiCommand::SetLock { host_ids: changed, locked, text }),
             None => {
@@ -468,7 +477,7 @@ impl AppState {
 
     // ---- Internet, USB, sites --------------------------------------------------------------
 
-    fn blocked(pc: &PcEntry, sw: NetSwitch) -> bool {
+    pub fn blocked(pc: &PcEntry, sw: NetSwitch) -> bool {
         match sw {
             NetSwitch::Internet => pc.wan_blocked,
             NetSwitch::Usb => pc.usb_blocked,
@@ -478,31 +487,37 @@ impl AppState {
 
     /// State at the PCs a command would go to; at those that are on, if any is.
     pub fn switch_state(&self, sw: NetSwitch) -> SwitchState {
-        self.state_among(sw, |p| self.is_target(&p.id))
+        state_of(&self.targets(), |p| Self::blocked(p, sw))
     }
 
     /// The same rule for the whole class, whatever is selected: the settings page must not
     /// contradict the command bar because of a PC that is off.
     pub fn class_switch_state(&self, sw: NetSwitch) -> SwitchState {
-        self.state_among(sw, |_| true)
+        state_of(&self.pcs.iter().collect::<Vec<_>>(), |p| Self::blocked(p, sw))
     }
 
-    fn state_among(&self, sw: NetSwitch, meant: impl Fn(&PcEntry) -> bool) -> SwitchState {
-        let any_on = self.pcs.iter().any(|p| p.is_on() && meant(p));
-        let (mut open, mut blocked) = (false, false);
-        for pc in self.pcs.iter().filter(|p| meant(p) && (p.is_on() || !any_on)) {
-            if Self::blocked(pc, sw) { blocked = true } else { open = true }
-        }
-        match (open, blocked) {
-            (true, true) => SwitchState::Mixed,
-            (false, true) => SwitchState::Blocked,
-            _ => SwitchState::Open,
-        }
-    }
-
+    /// The switch shows "on" for internet and USB when they are open, for the site list when it
+    /// blocks. Mixed becomes "on" for everybody.
     pub fn toggle_switch(&mut self, sw: NetSwitch) {
-        let block = self.switch_state(sw) != SwitchState::Blocked;
-        self.set_switch(sw, block, self.target_hosts());
+        let state = self.switch_state(sw);
+        let block = if sw == NetSwitch::Sites { state != SwitchState::Blocked } else { state == SwitchState::Open };
+        self.set_switch(sw, block, self.chosen_ids());
+    }
+
+    /// Of the PCs a command would go to; only those that are on have sound.
+    pub fn sound_state(&self) -> SwitchState {
+        let on: Vec<&PcEntry> = self.targets().into_iter().filter(|p| p.is_on()).collect();
+        state_of(&on, |p| p.muted)
+    }
+
+    pub fn toggle_sound(&mut self) {
+        self.set_mute(self.sound_state() == SwitchState::Open);
+    }
+
+    /// The switch in a row of the list.
+    pub fn toggle_sound_of(&mut self, id: &str) {
+        let on = !self.pcs.iter().any(|p| p.id == id && p.muted);
+        self.mute_hosts(Some(vec![id.to_owned()]), on);
     }
 
     /// Settings page: always the whole class.
@@ -534,7 +549,7 @@ impl AppState {
             }
         }
         let who = host_ids.as_deref().map_or_else(|| "Tüm sınıf".to_owned(), |ids| self.who(ids));
-        self.status_banner = Some(match (sw, block) {
+        self.done(match (sw, block) {
             (NetSwitch::Internet, true) => format!("{who}: internet kapatıldı, okul ağı açık."),
             (NetSwitch::Internet, false) => format!("{who}: internet açıldı."),
             (NetSwitch::Usb, true) => format!("{who}: USB bellek engellendi."),
@@ -571,15 +586,15 @@ impl AppState {
     }
 
     pub fn open_target(&mut self, target: &QuickTarget) {
-        self.close_menu();
         if !self.anybody_on() {
             return;
         }
         match target.action() {
             Ok(action) => {
-                self.send_tool(self.target_hosts(), action);
-                self.tool = None;
-                self.status_banner = Some(format!("{}: {} açılıyor.", self.target_label(), default_title(target)));
+                let msg = format!("{}: {} açılıyor.", self.target_label(), default_title(target));
+                self.send_tool(self.chosen_ids(), action);
+                self.close_tool();
+                self.done(msg);
             }
             Err(_) => self.status_banner = Some(target_help(target).into()),
         }
@@ -628,18 +643,23 @@ impl AppState {
     }
 
     pub fn set_mute(&mut self, on: bool) {
-        self.close_menu();
         if self.anybody_on() {
-            self.send_tool(self.target_hosts(), ClientAction::Mute { on });
-            self.status_banner =
-                Some(format!("{}: ses {}.", self.target_label(), if on { "kapatıldı" } else { "açıldı" }));
+            self.mute_hosts(self.chosen_ids(), on);
         }
+    }
+
+    fn mute_hosts(&mut self, hosts: Option<Vec<String>>, on: bool) {
+        let meant = |p: &&mut PcEntry| (p.is_on() || !on) && hosts.as_ref().is_none_or(|ids| ids.contains(&p.id));
+        self.pcs.iter_mut().filter(meant).for_each(|p| p.muted = on);
+        let who = hosts.as_deref().map_or_else(|| "Tüm sınıf".to_owned(), |ids| self.who(ids));
+        self.send_tool(hosts, ClientAction::Mute { on });
+        self.done(format!("{who}: ses {}.", if on { "kapatılıyor" } else { "açılıyor" }));
     }
 
     pub fn close_apps(&mut self, ids: Vec<String>) {
         let who = self.who(&ids);
         self.send_tool(Some(ids), ClientAction::CloseApps);
-        self.status_banner = Some(format!("{who}: açık programlar kapatılıyor; kaydedilmemiş iş öğrenciye sorulur."));
+        self.done(format!("{who}: açık programlar kapatılıyor; kaydedilmemiş iş öğrenciye sorulur."));
     }
 
     pub fn send_message(&mut self) {
@@ -651,8 +671,8 @@ impl AppState {
         if !self.anybody_on() {
             return;
         }
-        let host_ids = self.target_hosts();
-        self.status_banner = Some(format!("Mesaj gönderildi: {}.", self.target_label()));
+        let host_ids = self.chosen_ids();
+        self.done(format!("Mesaj gönderildi: {}.", self.target_label()));
         match &self.bridge {
             Some(b) => b.send(UiCommand::SendMessage { host_ids, text, timeout_s: self.message_secs }),
             None => {
@@ -660,7 +680,7 @@ impl AppState {
             }
         }
         clear(&mut self.message_edit);
-        self.tool = None;
+        self.close_tool();
     }
 
     pub fn save_text(&mut self, list: SavedList) {
@@ -696,28 +716,7 @@ impl AppState {
         }
     }
 
-    // ---- Back to normal --------------------------------------------------------------------
-
-    /// Ends everything that was set for the lesson, for the whole class.
-    pub fn back_to_normal(&mut self) {
-        self.close_menu();
-        let everybody: Vec<String> = self.pcs.iter().map(|p| p.id.clone()).collect();
-        if self.broadcast_active {
-            self.toggle_broadcast();
-        }
-        if self.pcs.iter().any(|p| p.status == PcStatus::Locked) {
-            self.set_lock(&everybody, false, None);
-        }
-        if self.pcs.iter().any(|p| p.wan_blocked) {
-            self.set_switch(NetSwitch::Internet, false, None);
-        }
-        if self.pcs.iter().any(PcEntry::is_on) {
-            self.send_tool(None, ClientAction::Mute { on: false });
-        }
-        self.status_banner = Some("Sınıf normale döndü: yayın ve kilit kapandı; internet ve ses açık.".into());
-    }
-
-    // ---- Names and groups ------------------------------------------------------------------
+    // ---- Names ------------------------------------------------------------------------------
 
     pub fn save_alias(&mut self, id: &str) {
         let alias = sanitize_display_text(self.name_edit.text.trim(), MAX_NAME_CHARS);
@@ -733,40 +732,7 @@ impl AppState {
         if let Some(b) = &self.bridge {
             b.send(UiCommand::SetAlias { host_id: id.to_owned(), alias });
         }
-        self.tool = None;
-    }
-
-    pub fn save_group(&mut self) {
-        let name = sanitize_display_text(self.name_edit.text.trim(), MAX_NAME_CHARS);
-        if name.is_empty() || self.selected_ids.is_empty() {
-            self.status_banner = Some("Bilgisayarları seçip gruba ad verin.".into());
-            return;
-        }
-        if self.prefs.groups.len() >= MAX_SAVED && !self.prefs.groups.contains_key(&name) {
-            self.status_banner = Some(format!("En çok {MAX_SAVED} grup olabilir; önce birini silin."));
-            return;
-        }
-        self.prefs.groups.insert(name.clone(), self.selected_ids.iter().cloned().collect());
-        self.save_prefs();
-        self.tool = None;
-        self.status_banner = Some(format!("“{name}” grubu kaydedildi."));
-    }
-
-    /// Chooses the PCs of a group.
-    pub fn select_group(&mut self, name: &str) {
-        self.close_menu();
-        let Some(ids) = self.prefs.groups.get(name) else { return };
-        self.selected_ids = ids.iter().filter(|id| self.pcs.iter().any(|p| &p.id == *id)).cloned().collect();
-        self.selected_id = self.selected_ids.first().cloned().unwrap_or_default();
-        if self.selected_ids.is_empty() {
-            self.status_banner = Some(format!("“{name}” grubundaki bilgisayarlar artık kayıtlı değil."));
-        }
-    }
-
-    pub fn remove_group(&mut self, name: &str) {
-        if self.prefs.groups.remove(name).is_some() {
-            self.save_prefs();
-        }
+        self.close_tool();
     }
 
     // ---- Room plan -------------------------------------------------------------------------
@@ -810,8 +776,80 @@ impl AppState {
         self.save_prefs();
     }
 
-    pub fn toggle_panel(&mut self) {
-        self.prefs.panel_hidden = !self.prefs.panel_hidden;
+    // ---- What is on the page ---------------------------------------------------------------
+
+    /// Nothing that was begun on the page goes on after it changed.
+    pub fn leave_page(&mut self) {
+        self.marquee = None;
+        self.size_anchor = None;
+        self.size_drag = None;
+        self.wheel_rest = 0.0;
+    }
+
+    /// Another part of the class is shown; what was chosen or shown large belonged to the last one.
+    pub fn set_filter(&mut self, filter: FilterKind) {
+        self.filter = filter;
+        self.zoom = None;
+        self.clear_selection();
+        self.leave_page();
+    }
+
+    /// Shows one PC large in place of the cards.
+    pub fn open_zoom(&mut self, id: &str) {
+        if self.pcs.iter().any(|p| p.id == id) {
+            self.leave_page();
+            self.clear_selection();
+            self.zoom = Some(id.to_owned());
+        }
+    }
+
+    pub fn close_zoom(&mut self) {
+        self.zoom = None;
+    }
+
+    pub fn zoomed(&self) -> Option<&PcEntry> {
+        let id = self.zoom.as_ref()?;
+        self.pcs.iter().find(|p| &p.id == id)
+    }
+
+    /// The next (or last) PC in the order of the cards, large; round at the ends.
+    pub fn zoom_step(&mut self, back: bool) {
+        let Some(now) = self.zoom.clone() else { return };
+        let shown: Vec<&str> = self.filtered_indices().into_iter().map(|i| self.pcs[i].id.as_str()).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let at = shown.iter().position(|id| *id == now).unwrap_or(0);
+        let next = if back { at + shown.len() - 1 } else { at + 1 } % shown.len();
+        self.zoom = Some(shown[next].to_owned());
+    }
+
+    /// Press on the head of a list column; again: the other way round.
+    pub fn sort_by(&mut self, by: SortBy) {
+        self.sort = (by, self.sort.0 == by && !self.sort.1);
+    }
+
+    // ---- Side menu -------------------------------------------------------------------------
+
+    /// Width of the side menu in a window this wide, 0 when it is closed.
+    pub fn menu_width(&self, win_w: f32) -> f32 {
+        if self.prefs.menu_hidden {
+            return 0.0;
+        }
+        let wanted = if self.prefs.menu_width == 0 { MENU_W } else { self.prefs.menu_width as f32 };
+        wanted.clamp(MENU_MIN, widest_menu(win_w))
+    }
+
+    /// The edge is being dragged to this width. Nothing is saved before it is let go.
+    pub fn drag_menu_to(&mut self, width: f32, win_w: f32) {
+        self.prefs.menu_hidden = width < MENU_CLOSES;
+        if !self.prefs.menu_hidden {
+            self.prefs.menu_width = width.clamp(MENU_MIN, widest_menu(win_w)).round() as u32;
+        }
+    }
+
+    pub fn toggle_side_menu(&mut self) {
+        self.prefs.menu_hidden = !self.prefs.menu_hidden;
         self.save_prefs();
     }
 
@@ -852,7 +890,7 @@ impl AppState {
         if let Some(b) = &self.bridge {
             b.send(UiCommand::SetLabName { name });
         }
-        self.status_banner = Some("Laboratuvarın adı kaydedildi.".into());
+        self.done("Laboratuvarın adı kaydedildi.");
     }
 
     // ---- What needs the teacher ------------------------------------------------------------
@@ -869,10 +907,6 @@ impl AppState {
         matches!(pc.update_status, Some(U::Hata | U::GeriAlindi)).then(|| "Güncellenemedi".to_owned())
     }
 
-    pub fn problems(&self) -> Vec<(&PcEntry, String)> {
-        self.pcs.iter().filter_map(|p| Some((p, self.problem_of(p)?))).collect()
-    }
-
     /// "Tamam" under a failed command: the PC no longer counts as a problem because of it.
     pub fn mark_result_seen(&mut self, id: &str) {
         let known: std::collections::BTreeSet<String> =
@@ -884,7 +918,6 @@ impl AppState {
     }
 
     pub fn save_screenshot(&mut self, id: String) {
-        self.close_menu();
         match &self.bridge {
             Some(b) => b.send(UiCommand::SaveScreenshot { host_id: id }),
             None => self.status_banner = Some("Önizleme kipinde görüntü kaydedilmez.".into()),
@@ -893,27 +926,29 @@ impl AppState {
 
     /// The disk of one PC in the file window.
     pub fn open_files_of(&mut self, id: String) {
-        self.close_menu();
         self.open_files_modal();
         self.choose_files_target(Some(id));
     }
-
-    pub fn wake_everybody(&mut self) {
-        self.clear_selection();
-        self.request_power_confirm(PowerConfirmAction::Wake);
-    }
 }
 
-/// 0..n without a random number crate: the hasher's keys are random. Good enough to pick a PC.
-fn random_below(n: usize) -> usize {
-    use std::hash::{BuildHasher, Hasher};
-    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    usize::try_from(r % n.max(1) as u64).unwrap_or(0)
+/// One switch for many PCs. Those that are off count only when nobody is on.
+fn state_of(pcs: &[&PcEntry], blocked: impl Fn(&PcEntry) -> bool) -> SwitchState {
+    let any_on = pcs.iter().any(|p| p.is_on());
+    let (mut open, mut closed) = (false, false);
+    for pc in pcs.iter().filter(|p| p.is_on() || !any_on) {
+        if blocked(pc) { closed = true } else { open = true }
+    }
+    match (open, closed) {
+        (true, true) => SwitchState::Mixed,
+        (false, true) => SwitchState::Blocked,
+        _ => SwitchState::Open,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::PowerConfirmAction;
 
     #[test]
     fn pcs_are_listed_the_way_people_count() {
@@ -926,18 +961,92 @@ mod tests {
     #[test]
     fn a_command_goes_to_the_chosen_pcs_or_to_everybody() {
         let mut s = AppState::sample_lab();
-        assert_eq!((s.target_hosts(), s.targets_on()), (None, 14));
+        let ids = |ids: &[&str]| Some(ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!((s.chosen_ids(), s.targets_on()), (None, 14));
         assert_eq!(s.target_label(), "Tüm sınıf");
-        s.press_pc("PC-01");
-        assert_eq!(s.target_hosts(), Some(vec!["PC-01".to_owned()]));
-        s.press_pc("PC-02");
-        assert_eq!(s.target_label(), "PC-02", "a plain click chooses only this PC");
+        s.toggle_select_pc("PC-03".into());
+        s.open_zoom("PC-02");
+        assert_eq!((s.zoom.as_deref(), s.chosen_ids()), (Some("PC-02"), ids(&["PC-02"])));
+        assert!(s.selected_ids.is_empty());
+        s.close_zoom();
         s.toggle_select_pc("PC-05".into());
-        s.press_pc("PC-06");
-        assert_eq!(s.selected_ids.len(), 3, "a click adds to a selection of several");
+        s.toggle_select_pc("PC-06".into());
+        assert_eq!(s.chosen_ids(), ids(&["PC-05", "PC-06"]));
+        s.clear_selection();
+        assert_eq!(s.chosen_ids(), None);
         s.select_only_pc("PC-02".into());
         s.extend_selection_to("PC-05");
         assert_eq!(s.selected_ids.len(), 4);
+
+        s.set_filter(FilterKind::Problem);
+        assert_eq!(s.chosen_ids(), ids(&["PC-04", "PC-13"]), "what is shown is what is meant");
+        s.refreeze_all_alarms();
+        assert_eq!((s.shown_filter(), s.chosen_ids()), (FilterKind::All, None), "an empty filter is the class again");
+    }
+
+    #[test]
+    fn the_menu_of_a_pc_is_about_that_pc_only() {
+        let mut s = AppState::sample_lab();
+        s.open_pc_menu("PC-03".into(), [0.0, 0.0]);
+        assert_eq!(s.target_ids(), ["PC-03"]);
+        s.run_menu_item(|st| st.open_tool(Tool::Message));
+        assert_eq!(s.target_ids(), ["PC-03"], "also from the window the menu opened");
+        s.message_edit = TextEdit::new("Merhaba");
+        s.send_message();
+        assert_eq!(s.chosen_ids(), None, "nothing stays behind for the next command");
+        s.open_pc_menu("PC-03".into(), [0.0, 0.0]);
+        s.close_menu();
+        assert_eq!(s.chosen_ids(), None);
+
+        s.selected_ids.extend(["PC-03".to_owned(), "PC-05".to_owned()]);
+        s.open_pc_menu("PC-03".into(), [0.0, 0.0]);
+        assert_eq!(s.target_ids(), ["PC-03", "PC-05"], "on a chosen PC it is about all of them");
+        s.open_pc_menu("PC-01".into(), [0.0, 0.0]);
+        s.run_menu_item(|st| st.request_power_confirm(PowerConfirmAction::Reboot));
+        assert_eq!(s.pending_power_confirm.as_ref().unwrap().targets, ["PC-01"]);
+        assert_eq!(s.target_ids(), ["PC-03", "PC-05"]);
+    }
+
+    #[test]
+    fn the_teachers_screen_goes_to_the_class_while_a_pc_is_large() {
+        let mut s = AppState::sample_lab();
+        s.open_zoom("PC-02");
+        s.broadcast_primary();
+        assert!(s.broadcast_active && s.broadcast_targets.is_empty());
+        s.toggle_broadcast();
+        s.close_zoom();
+        s.select_only_pc("PC-02".into());
+        s.broadcast_primary();
+        assert_eq!(s.broadcast_targets, ["PC-02"]);
+    }
+
+    #[test]
+    fn the_sound_switch_shows_what_holds_on_the_pcs() {
+        let mut s = AppState::sample_lab();
+        let muted = |s: &AppState| s.pcs.iter().filter(|p| p.muted).count();
+        s.toggle_sound();
+        assert_eq!((s.sound_state(), muted(&s)), (SwitchState::Blocked, 14), "the PC that is off got nothing");
+        s.pcs[1].status = PcStatus::Offline;
+        assert_eq!(s.sound_state(), SwitchState::Blocked);
+        s.toggle_sound_of("PC-01");
+        assert_eq!(s.sound_state(), SwitchState::Mixed);
+        s.toggle_sound();
+        assert_eq!((s.sound_state(), muted(&s)), (SwitchState::Open, 0), "a PC that is away does not come back muted");
+    }
+
+    #[test]
+    fn the_side_menu_keeps_its_width_and_closes_when_pushed_in() {
+        let mut s = AppState::sample_lab();
+        assert_eq!(s.menu_width(1280.0), MENU_W);
+        s.drag_menu_to(330.0, 1280.0);
+        assert_eq!(s.menu_width(1280.0), 330.0);
+        assert_eq!(s.menu_width(1080.0), 200.0, "a narrow window keeps room for the commands");
+        s.drag_menu_to(150.0, 1280.0);
+        assert_eq!(s.menu_width(1280.0), MENU_MIN);
+        s.drag_menu_to(60.0, 1280.0);
+        assert_eq!(s.menu_width(1280.0), 0.0);
+        s.toggle_side_menu();
+        assert_eq!(s.menu_width(1280.0), MENU_MIN);
     }
 
     #[test]
@@ -949,9 +1058,12 @@ mod tests {
         s.clear_selection();
         assert_eq!(s.switch_state(NetSwitch::Internet), SwitchState::Mixed);
         s.toggle_switch(NetSwitch::Internet);
-        assert!(s.pcs.iter().all(|p| p.wan_blocked), "mixed is closed for everybody first");
-        s.back_to_normal();
-        assert!(s.pcs.iter().all(|p| !p.wan_blocked && p.status != PcStatus::Locked));
+        assert!(s.pcs.iter().all(|p| !p.wan_blocked), "mixed is on for everybody first");
+        s.toggle_switch(NetSwitch::Internet);
+        assert!(s.pcs.iter().all(|p| p.wan_blocked));
+        s.pcs[0].sites_blocked = false;
+        s.toggle_switch(NetSwitch::Sites);
+        assert!(s.pcs.iter().all(|p| p.sites_blocked), "the site list is on when it blocks");
     }
 
     #[test]
@@ -1000,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_must_be_unique_and_groups_forget_removed_pcs() {
+    fn an_alias_must_be_unique() {
         let mut s = AppState::sample_lab();
         s.open_tool(Tool::Alias("PC-01".into()));
         s.name_edit = TextEdit::new("pc-02");
@@ -1010,16 +1122,25 @@ mod tests {
         s.save_alias("PC-01");
         assert_eq!(s.name_of("PC-01"), "Kapı yanı");
         assert!(s.tool.is_none());
+    }
 
-        s.prefs.groups.insert("Ön sıra".into(), vec!["PC-01".into(), "PC-99".into()]);
-        s.select_group("Ön sıra");
-        assert_eq!(s.target_ids(), ["PC-01"]);
+    #[test]
+    fn a_pc_that_is_gone_is_no_longer_shown_large() {
+        let mut s = AppState::sample_lab();
+        s.open_zoom("PC-15");
+        s.zoom_step(false);
+        assert_eq!(s.zoom.as_deref(), Some("PC-01"), "round at the end");
+        s.zoom_step(true);
+        assert_eq!(s.zoom.as_deref(), Some("PC-15"));
+        let rest = s.pcs[..14].to_vec();
+        s.set_pcs(rest);
+        assert_eq!((s.zoom.as_deref(), s.chosen_ids()), (None, None));
     }
 
     #[test]
     fn a_failed_command_is_a_problem_until_it_was_seen() {
         let mut s = AppState::sample_lab();
-        let alarms = s.problems().len();
+        let alarms = s.count_of(FilterKind::Problem);
         s.pcs[0].last_result = Some(elab_server_core::hub::LastCommandResult {
             request_id: "r1".into(),
             action: "open_app".into(),
@@ -1027,9 +1148,9 @@ mod tests {
             message: "bulunamadı".into(),
             at_unix: 1,
         });
-        assert_eq!(s.problems().len(), alarms + 1);
+        assert_eq!(s.count_of(FilterKind::Problem), alarms + 1);
         assert_eq!(s.problem_of(&s.pcs[0]).as_deref(), Some("Program açma olmadı: bulunamadı"));
         s.mark_result_seen("PC-01");
-        assert_eq!(s.problems().len(), alarms);
+        assert_eq!(s.count_of(FilterKind::Problem), alarms);
     }
 }

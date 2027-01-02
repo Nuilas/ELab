@@ -31,7 +31,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Dağıtım | **Her okulda öğretmen kendisi kurar** (2026-12-15) | Kurulum sihirbazla, komut satırı bilgisi gerektirmez. Adres, hesap ve oda adları sabit değil (§4, §10). Türkçe/İngilizce Windows farkı için gruplar ad yerine SID ile (§5) |
 | Diğer sınıf yönetim yazılımları | Kurulum aramaz (2026-12-15) | Kurulum başka sınıf yönetimi veya dondurma yazılımı **aramaz**; varsa temizliği öğretmen yapar |
 | Programlama dili | **Rust** | Yalnız Windows hedeflendiği için Go'nun çapraz platform avantajı kalmadı. Rust: en düşük RAM, çöp toplayıcı yok, `windows-rs` ile tüm Win32/COM/WinRT erişimi, bellek güvenliği (SYSTEM yetkili, ağa açık istemci için önemli) |
-| Sunucu arayüzü | Native masaüstü → **Rune** (`anomalyco/rune`, 2026-12-16 kararı) | Slint'ten vazgeçildi. WebView yok; GPU-rendered (DX12 / `wgpu` + `CpuPainter` yedeği), saf Rust bileşenleri (`rune` + `rune-kit`), headless PNG + öğe ağacı testi. Ön sürüm: `dev` revizyonuna sabitlenir ve `server-ui` katmanında izole tutulur (§2) |
+| Sunucu arayüzü | Native masaüstü → **Rune** (`anomalyco/rune`, 2026-12-16 kararı) | Slint'ten vazgeçildi. WebView yok; GPU-rendered (DX12, `rune-gpu` + `CpuPainter` yedeği), saf Rust bileşenleri (`rune` + `rune-kit`), headless PNG + öğe ağacı testi. Ön sürüm: `dev` revizyonuna sabitlenir ve `server-ui` katmanında izole tutulur (§2) |
 | İstemci pencereleri | Kilit, mesaj, gösterge, "Güncelleniyor" ekranı | Arayüz kütüphanesi yok; doğrudan Win32/GDI (`windows-rs`) |
 | Performans | Az RAM, minimum ağ gecikmesi | Ölçülebilir hedefler §7'de; kabul ölçütü pilotta doğrulanır |
 | Yapay zekâ | Uygulamada yok; ajana hazır olmalı (CLI veya MCP) | `elabctl` (`--json`, `--dry-run`, belirli çıkış kodları) + `elabctl mcp` MVP'de |
@@ -95,7 +95,7 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Konu | Karar | Gerekçe |
 |---|---|---|
 | Programlama dili | Rust (stable), MSVC araç zinciri, `x86_64-pc-windows-msvc` | Tek exe, runtime yok, GC yok |
-| Sunucu arayüzü | **Rune** (`github.com/anomalyco/rune`, sabit `dev` rev + `rune-kit` + dahili `tray/` + `rune-notify`) (2026-12-16) | Native GPU-rendered Rust (Windows DX12 / `wgpu` + WARP / `CpuPainter` yedeği, ön-derlenmiş DXBC + ClearType), WebView yok, harici tepsi kütüphanesi gerekmez, `rune_kit::shell` (`SplitView`/`Sidebar`/`Toolbar`/`Table`/`FileTree`/`Dialog`/`Menu`), `rune-headless` PNG + öğe ağacı testi. Kök `Cargo.toml`'da `wgpu`, `wgpu-hal`, `naga` için `[patch.crates-io]` aynı `rev`'e sabitlenir |
+| Sunucu arayüzü | **Rune** (`github.com/anomalyco/rune`, sabit `dev` rev + `rune-kit` + dahili `tray/` + `rune-notify`) (2026-12-16) | Native GPU-rendered Rust (Windows DX12, `rune-gpu` + WARP / `CpuPainter` yedeği, ön-derlenmiş DXBC + ClearType), WebView yok, harici tepsi kütüphanesi gerekmez, `rune_kit::shell` (`SplitView`/`Sidebar`/`Toolbar`/`Table`/`FileTree`/`Dialog`/`Menu`), `rune-headless` PNG + öğe ağacı testi. Bütün Rune crate'leri kök `Cargo.toml`'da aynı `rev`'e sabitlenir |
 | Arayüz bağımsızlığı | Tüm mantık `server-core`'da; Rune yalnız ince görünüm katmanı | Rune ön sürüm (`dev`) olduğundan olası API değişiklikleri veya kütüphane değişimi yalnız `server-ui` içinde izole kalır |
 | İstemci pencereleri | Doğrudan Win32 + GDI (`windows-rs`), mesajda `TaskDialog` | Yardımcı 15 MB'ın altında kalır |
 | Asenkron ağ | `tokio`: istemcide **`current_thread`**, sunucuda 2 işçi iş parçacığı | İstemcide gereksiz iş parçacığı ve yığın yok |
@@ -111,14 +111,14 @@ ELab İstemci (elab-client.exe)                 ELab Sunucu (ELab.exe)
 | Dondurma | **Yalnız UWF** (Education / Enterprise / IoT Enterprise); yedek yöntem yok (2026-12-15) | UWF olmayan PC'de dondurma komutları "bu PC'de dondurma yok" döner; diğer özellikler etkilenmez |
 | Öğrenci klasörü | Dondurulmayan `LabVeri` bölümünde sabit boyutlu VHDX → `O:` | Windows istemcide klasör kotası yok; sınır fiziksel |
 | CLI / MCP | `clap`; MCP için kendi küçük JSON-RPC katmanımız (stdio; `rmcp` kullanılmadı) | Aynı exe: `elabctl mcp` |
-| Derleme profili | `release`: `client`/`elabctl` için `lto = "fat"`, `codegen-units = 1`; `server-ui` (Rune/`wgpu`/`naga`) için `lto = "thin"`, `panic = "abort"`, `strip = true` | Küçük istemci exe, düşük bellek; CI'da `wgpu`/`naga` bağlayıcı OOM ve 15+ dk bekleme önlenir |
+| Derleme profili | `release`: `client`/`elabctl` için `lto = "fat"`, `codegen-units = 1`; `server-ui` (Rune) için `lto = "thin"`, `panic = "abort"`, `strip = true` | Küçük istemci exe, düşük bellek; CI'da bağlayıcı OOM ve 15+ dk bekleme önlenir |
 | Windows 10 | **Windows 10 22H2 x64 de desteklenir** | Kullanılan API'lerin hepsi (WTS, WIC, virtdisk, UWF WMI, DXGI, `TaskDialog`) Windows 10'da var; Rust'ın MSVC hedefi ve Rune (DX12 / `CpuPainter`) Windows 10'da çalışır (eski GPU'da `CpuPainter` yedeği pilotta doğrulanır). Maliyeti test matrisine bir sürüm eklemek. Kod sürüme göre dallanmaz; baskı (Pro / Education) dallanır. Windows 10'un ücretsiz güvenlik desteği Ekim 2025'te bitti: UWF yıl boyu açık kaldığı için kabul edilir, ama sunucu kartında "güvenlik güncellemesi yok" uyarısı gösterir |
 
 **Değerlendirilen arayüz kütüphaneleri:**
 
 | Kütüphane | Durum (2026-12) | Karar |
 |---|---|---|
-| **Rune (Anomaly)** | Ön sürüm (`dev` git revizyonu, MIT, DX12/`wgpu` + `CpuPainter`, `rune-kit`, `rune-headless`, `rune-cli`) | **Seçildi (2026-12-16)** — `dev` commit rev'i sabitlenir, `[patch.crates-io]` kök `Cargo.toml`'da eşlenir, risk `server-ui` içinde izole edilir |
+| **Rune (Anomaly)** | Ön sürüm (`dev` git revizyonu, MIT, DX12 (`rune-gpu`) + `CpuPainter`, `rune-kit`, `rune-headless`, `rune-cli`) | **Seçildi (2026-12-16)** — `dev` commit rev'i sabitlenir (2027-01-02: `96f2f57`; `wgpu` çatalı kalktığı için `[patch.crates-io]` gerekmez), risk `server-ui` içinde izole edilir |
 | Slint | Kararlı, 1.19.x | Vazgeçildi (2026-12-16); yedek seçenek |
 | egui | Kararlı, yaygın | Yedek; görünümü öğretmen uygulamasına uygun değil |
 | iced, GPUI, Xilem, Floem, Makepad | 1.0 öncesi / erken | Uygun değil |
@@ -148,8 +148,8 @@ crates/proto/          çerçeve, mesajlar (messages), doğrulama (validate), uz
 crates/pki/            CA, CSR imzalama, SPAKE2 kayıt, kaldırma kodu, yedek şifreleme, TLS ayarları (tls)    #![forbid(unsafe_code)]
 crates/server-core/    hub, transport (TLS/kayıt/oturum), rest (127.0.0.1:7080), store, approval (MCP onayı), audit,
                        files (toplama/dağıtma), lesson (öğretmen tercihleri, kayıtlı listeler), broadcast (7445/udp), remote (1:1 izleme/kontrol), update_job, wol  #![forbid(unsafe_code)]
-crates/server-ui/      ELab.exe: Rune arayüzü — main, model (durum), bridge (server-core köprüsü), class (hedef ve ders komutları), shell (komut çubuğu, menüler),
-                       monitor (kart/oda/liste), details (sağ panel), tools (küçük pencereler), palette (Ctrl+K), views (Ayarlar), file_manager, release_notes, theme, icons,
+crates/server-ui/      ELab.exe: Rune arayüzü — main, model (durum), bridge (server-core köprüsü), class (hedef ve ders komutları), shell (üst çubuk, sol menü, komutlar, alt çubuk),
+                       monitor (ekranlar/büyütme/oda/liste), details (PC bilgileri), tools (küçük pencereler), palette (Ctrl+K), views (Ayarlar), file_manager, release_notes, theme, icons,
                        capture (ana ekran: DXGI, yedek GDI), source_capture (seçilen ekran/pencere: Windows.Graphics.Capture), h264_enc, remote_viewer (ayrı izleme/kontrol penceresi)
 crates/client/         elab-client.exe (install | uninstall | service | ui | update-apply): net (oturum), os_exec (OS işlemleri),
                        win (tüm unsafe Win32: servis, pipe, yardımcı, oturum jetonu), freeze (UWF), restrict (USB/WFP/hosts),
@@ -256,7 +256,7 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
 - **A02 Kriptografi:** TLS 1.3 zorunlu; anahtar dosyaları için NTFS ACL (öğrenci hesabı yönetici olduğu için istemci anahtarını okuyabilir; sızan anahtar yalnız o PC'yi taklit eder, öğretmen `revoke` ile keser). Öğrenci PC disklerinde BitLocker kapatılır (2026-12-15 kararı): PC fiziksel olarak çalınırsa disk okunabilir. Diskte kişisel veri yok, yalnız `O:`'daki ödevler ve istemci anahtarı var (anahtar `revoke` ile geçersiz kılınır); risk bilinçli kabul edilir, README'de belirtilir.
 - **A04 Güvensiz tasarım:** kilit penceresi güvenlik sınırı değildir (Ctrl+Alt+Del açılır); sınav güvenliği için Aşama 3 kısıtlamaları gerekir. WoL sihirli paketi kimlik doğrulamasızdır (protokol gereği). Öğrenci klasörü tek kalıcı alan olduğu için çalıştırma izni kapalı (§13).
 - **A05 Yanlış yapılandırma:** REST API LAN'a açılırsa token düz HTTP'de taşınır → varsayılan kapalı, açılırsa TLS şart. Öğrenci PC'de gelen port yok (1b'de yalnız ekran yayını için `7445/udp`; şifreli ve kimlik doğrulamalı, doğrulanmayan paket ayrıştırılmaz).
-- **A06 Bileşenler:** CI'da her push ve PR'da `cargo deny` (RustSec açıkları, lisanslar, kaynaklar); `Cargo.lock` repoda. Rune ön sürüm git bağımlılığı olduğundan tam commit hash'ine (`rev`) sabitlenir; kök `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) uyumu CI'da denetlenir (`ci.yml` içindeki adım), `deny.toml` `allow-git` yalnız `https://github.com/anomalyco/rune` ile sınırlıdır.
+- **A06 Bileşenler:** CI'da her push ve PR'da `cargo deny` (RustSec açıkları, lisanslar, kaynaklar); `Cargo.lock` repoda. Rune ön sürüm git bağımlılığı olduğundan tam commit hash'ine (`rev`) sabitlenir; bütün Rune crate'lerinin aynı `rev`'de olduğu CI'da denetlenir (`ci.yml` içindeki adım), `deny.toml` `allow-git` yalnız `https://github.com/anomalyco/rune` ile sınırlıdır.
 - **A07 Kimlik doğrulama:** kayıt kodu yalnız 6 hanedir; güvenliği SPAKE2'nin çevrimdışı denemeye izin vermemesine ve çevrimiçi deneme sınırına dayanır (5 yanlışta kod değişir). Kod yalnız kayıt modu açıkken (en fazla 2 saat) geçerlidir, diske yazılmaz; kodu ekrandan gören birinin kaydettiği cihaz ızgarada görünür ve `revoke` edilir.
 - **A08 Bütünlük:** ilk sürümler kod imzasız → sahte bir "ELab" exe'si başka sitede dolaşırsa Windows ayırt edemez. Önlem: yalnız GitHub Releases'tan indirme (README'de vurgulu), `SHA256SUMS`, GitHub derleme kanıtı (`gh attestation verify` ile doğrulanabilir), sürümler yalnız Actions'ta derlenir. İlk kayıtta sunucu kayıt koduyla (SPAKE2) doğrulanıp CA özeti sabitlendiği için sahte bir sunucu ne yeni kurulan ne de kayıtlı istemcileri ele geçiremez. Kalan risk: kayıt modu açıkken öğretmen ekranındaki kodu gören biri kendi cihazını kaydedebilir → yeni PC ızgarada hemen görünür, öğretmen "Kaldır" der; kayıt modu kurulum bitince kapatılır ve 2 saatte kendiliğinden kapanır. Uygulama içi güncellemeler Ed25519 imzalı `.epkg` paketleriyle doğrulanır (sunucu ve istemci ayrı ayrı), gömülü açık anahtar dışında hiçbir paket kurulmaz, sürüm geri düşürme reddedilir; öğretmen PC'deki SYSTEM güncelleyici paketi yalnız SYSTEM'e ait klasörden ve kurmadan hemen önce yeniden doğrulayarak çalıştırır (§8.1). Authenticode kod imzalama 1b'de.
 - **A09 Loglama:** her işlem `audit.log`'a JSON satırı: zaman, aktör (`app`/`elabctl`/`mcp`), işlem, hedefler, sonuç. Reddedilen (iptal edilmiş, sürümü uymayan) PC 10 dakikada en çok bir kez yazılır; sürekli yeniden denemesi eski kayıtları silemez. Saklama süresi bir dönem (KVKK: gereğinden uzun tutulmaz).
@@ -310,7 +310,7 @@ Servis ↔ yardımcı: iki tek yönlü named pipe (`\\.\pipe\elab-ui-cmd-<ek>`, 
 | İstemci servisi | **≤ 8 MB** | `tokio` `current_thread`, GC yok, sabit tamponlar |
 | İstemci yardımcısı (boşta) | **≤ 15 MB** | Arayüz kütüphanesi yok; 960 px'e doğrudan yakalama; tampon yeniden kullanımı |
 | İstemci yardımcısı (1b, yayın / izleme sırasında) | Pilotta ölçülür (başlangıç hedefi ≤ 80 MB) | D3D11 ve Media Foundation yalnız yayın başlayınca yüklenir; yayın bitince kodlayıcı/çözücü ve dokular serbest bırakılır, boşta değer 15 MB'a döner *(Kodda, 2026-12-22, okulda ölçülmedi: izleme bitince kare tamponları da bırakılır; bekleyen yakalama iş parçacığı yoklama yapmaz, oturum başlayınca uyandırılır.)* |
-| Sunucu (15 küçük resimle) | **≤ 150 MB (DX12 GPU)** · **≤ 60 MB** (`CpuPainter` / tepside) *(pilotta ölçülür)* | Rune (`wgpu`/DX12 sürücü payı dahildir; `CpuPainter` yedeği var), WebView yok; küçük resim dokuları (`rune-image` atlas) yeniden kullanılır; pencere tepsideyken küçük resim akışı ve kare çizimi durur; `procwatch` ile canlı izlenir |
+| Sunucu (15 küçük resimle) | **≤ 150 MB (DX12 GPU)** · **≤ 60 MB** (`CpuPainter` / tepside) *(pilotta ölçülür)* | Rune (DX12 sürücü payı dahildir; `CpuPainter` yedeği var), WebView yok; küçük resim dokuları (`rune-image` atlas) yeniden kullanılır; pencere tepsideyken küçük resim akışı ve kare çizimi durur; `procwatch` ile canlı izlenir |
 | `elabctl` / `elabctl mcp` | ≤ 10 MB | Yalnız çağrıldığında çalışır |
 
 ### Ağ gecikmesi
@@ -348,22 +348,24 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 
 ## 8. Sunucu (öğretmen uygulaması — arayüz ve kullanım)
 
-**2026-12-23 tasarımı (kodda; okulda denenmedi).** Önceki "sol gezinti + dört gruplu araç çubuğu" düzeni kaldırıldı. Ölçü: öğretmen pencereyi açtığında ne yapacağını okumadan anlar ve ders sırasında ana ekrandan çıkmaz.
+**2027-01-02 tasarımı (kodda; okulda denenmedi).** Kullanıcının onayladığı taslağa göre yazıldı; görünüm opencode masaüstü uygulamasının teması ve simgeleridir (`rune-theme-opencode`). 2026-12-23 tasarımının süzgeç satırı, durum şeridi ve sağ paneli kaldırıldı. Ölçü aynı: öğretmen pencereyi açtığında ne yapacağını okumadan anlar ve ders sırasında ana ekrandan çıkmaz.
 
 **Dört ilke:**
-1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır.
-2. **Önce hedef.** Hiçbir PC seçili değilse hedef **tüm sınıftır**; seçim yapılınca yalnız onlar. Seçim kartlarda ve sağ panelde görünür; sol üstteki hedef kutusu kaldırıldı (2026-12-23 kararı). Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
-3. **Durum görünür kalır.** Süren her şey (yayın, kilit, izinsiz çözülme, MCP onayı, güncelleme) komutların altında bir şeritte durur ve oradan bitirilir. İnternet, USB ve site engelini kendi düğmeleri yazar; şeritte ayrıca bildirim çıkmaz (2026-12-23 kararı). Bildirim baloncuğuyla kaybolmaz.
+1. **Tek ekran.** Ders işlerinin hepsi ana ekrandadır. Dersle ilgisi olmayanlar (kayıt, dondurma, güncelleme, yedek) Ayarlar'dadır. Ayarlar ve Dosyalar ayrı pencere değil, ana panelin sayfasıdır; `Esc` ekranlara döner.
+2. **Önce hedef.** Hiçbir PC seçili değilse hedef **tüm sınıftır**. Sırayla: menüsü açılan PC, büyütülen PC, seçilenler, süzgeçte görünenler. Kaç PC'nin seçili olduğu alt çubukta yazar. “Ekranımı göster” büyütülmüş PC varken de tüm sınıfa gider. Program açılışında ve yeni PC gelince kendiliğinden seçim yapılmaz.
+3. **Durum görünür kalır.** Yayın (süresiyle) alt çubukta, MCP onayı ve takılan uzaktan oturum pencerenin üst ortasında durur ve oradan bitirilir; güncelleme üst çubuğun sağındadır. Sorunlu, kilitli ve kapalı PC sayıları sol menüdedir. İnternet, USB, site engeli ve ses kendi anahtarında görünür. MCP onay metni hiçbir zaman kısaltılmaz.
 4. **Sade Türkçe.** Ekranda SPAKE2, Argon2id, hosts gibi terimler yer almaz.
 
 **Ana ekran:**
-- **Komut çubuğu:** Kilitle ▾ · Yayın ▾ · Mesaj · Aç ▾ · Dosyalar · Ses ▾ · İnternet / USB / Siteler · Güç ▾ · arama · Ayarlar. İnternet, USB ve Siteler düğmeleri hedefin o anki durumunu yazar ("USB kapalı").
-- **Süzgeç satırı:** ad ya da program arama, Tümü / Açık / Kapalı / Kilitli / Sorun (sayılarıyla), Tümünü seç, Gruplar, görünüm (kart / oda / liste), kart boyutu, sağ paneli gizleme.
-- **Kartlar:** ekran, ad, o anki program ve varsa sorun. Tıklamak seçer; köşedeki kutu, `Ctrl` ve `Shift` seçime ekler; çift tık izler; sağ tık tek PC menüsünü açar. Fare tekerleği kartları büyütüp küçültür (en çok 960 piksel, öğrenciden gelen görüntünün genişliği); `Shift` ile tekerlek kaydırır. Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
-- **Oda görünümü:** kartlar masaların yerine göre dizilir. "Yerleşimi düzenle" ile sürüklenir; dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
-- **Liste:** çok PC'li odalar ve teknik bakış için.
-- **Sağ panel:** seçim yokken sınıf (kayıtlı sayfa ve programlar, rastgele seçme, normale dönme, son işlemler); tek PC'de ekranı, işlemleri ve bilgileri; çoklu seçimde ortak işlemler ve grup olarak kaydetme.
-- **Klavye:** `Ctrl+K` komut, PC ve kayıtlı öğe arar; `F1` bütün kısayolları gösterir; `Esc` önce açık pencereyi kapatır, sonra seçimi kaldırır.
+- **Sol menü:** Tüm sınıf (açık / toplam), Ara, Durum (Sorunlu / Kilitli / Kapalı; süzgeçtir, sayısı 0 olan görünmez), Tek tıkla aç (kayıtlı sayfa ve programlar), Ayarlar. Genişliği kenarından çekilir (180–420 piksel), dar çekilince kapanır. Menüye başka özellik eklenmez (2027-01-02 kararı).
+- **Komutlar:** Ekranımı göster ▾ · Kilitle ▾ · Dosyalar · Mesaj · Güç ▾ ve sağda İnternet / USB bellek / Site engeli / Ses anahtarları. PC'ler arasında farklıysa anahtar “karışık” görünür, basınca hepsi açılır.
+- **Ekranlar:** ekran, ad, o anki program ve varsa olağan dışı durum. Tıklamak yalnız o PC'yi seçer; köşedeki kutu, `Ctrl`, `Shift` ve boş yerden sürükleme birden çoğunu seçer; çift tık uzaktan kontrolü açar; sağ tık tek PC menüsüdür ve büyütme oradadır (**Büyüt**). Sıra ada göredir ve sayılar insan gibi sayılır (PC-2, PC-10'dan önce).
+- **Ekran boyutu:** alt çubukta Sığdır, − , sürgü, + . Sürgünün üstünde tekerlek, ekranların üstünde `Ctrl` + tekerlek aynı işi yapar; düz tekerlek kaydırır. Ekranlar yeni yerine kayarak gider ve farenin altındaki ekran yerinde kalır.
+- **Liste:** sıralanabilir sütunlar; internet, USB, site engeli ve ses her PC için satırdan değiştirilir.
+- **Oda görünümü:** `Ctrl+K` → “Oda”. Kartlar masaların yerine göre dizilir; “Yerleşimi düzenle” ile sürüklenir, dolu yere bırakılan PC oradakiyle yer değiştirir (`%ProgramData%\ELab\layout.json`).
+- **Ses anahtarı** öğretmenin istediğini gösterir ve ses kapalı kaldığı sürece öğrenci açamaz. PC komutun başarısız olduğunu söylerse anahtar geri döner. Bağlantısı kopup gelen PC'ye sunucu komutu yeniden gönderir; kapalıyken sesi açılan PC sessiz dönmez.
+- **Ayarlar** ana panelin ortasında dar bir sütundur: solda kutusuz menü ("Uygulamaya dön", Ara, üç grup), sağda en çok 677 piksellik içerik.
+- **Klavye:** `Ctrl+K` komut, PC ve kayıtlı öğe arar; `F1` bütün kısayolları gösterir; `Esc` sırayla menüyü, pencereyi, sayfayı, büyük ekranı, seçimi ve süzgeci kapatır.
 
 **Ders araçları** (öğrenci programı `Hello`'da `lesson_tools` bildirmeyen eski sürümse komut gönderilmez, öğretmene kaç PC'nin almadığı yazılır):
 
@@ -371,13 +373,11 @@ Başlangıç hedefleri; araştırmaya dayalı tahmindir, pilotta 15 PC ile ölç
 |---|---|
 | Sayfa ya da program açma | Yalnız `http(s)` adresi; program için yalnız ad ya da yerel `.exe` yolu, argümansız. Öğrencinin kendi oturumunda ve yetkisiyle çalışır. Sık kullanılanlar kaydedilir |
 | Programları kapatma | Pencerelere kapanması söylenir; kaydedilmemiş iş varsa program öğrenciye sorar. Zorla kapatma yok |
-| Ses | Varsayılan çıkış aygıtı sessize alınır ya da açılır |
+| Ses | Etkin bütün çıkış aygıtları sessize alınır ya da açılır. Kapalıyken yardımcı 250 ms'de bir denetler ve açılan sesi yeniden kapatır; yardımcı yeniden başlarsa servis durumu yeniden gönderir. Kilit gibi, bağlantı kopunca (ayar açıksa) ve acil parolayla serbest kalır |
 | Kilit yazısı | Kilit ekranına o derse özel yazı; sık kullanılanlar kaydedilir |
-| Rastgele öğrenci | Açık PC'lerden birini seçer; istenirse ekranı sınıfa gösterilir |
 | Ekranı kaydet | O anki ekran `Belgeler\ELab Ekran Görüntüleri` klasörüne yazılır; yalnız öğretmen basınca, otomatik kayıt yok |
-| Normale dön | Yayın, kilit, internet engeli ve sessizi birlikte kaldırır. USB ve site engeline dokunmaz |
 
-Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalışır. Tercihler (kayıtlı öğeler, gruplar, tema, görünüm) öğretmen PC'sinde tutulur.
+Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalışır. Tercihler (kayıtlı öğeler, tema, görünüm, menü genişliği) öğretmen PC'sinde tutulur. PC grupları, rastgele öğrenci ve “Normale dön” kullanılmadığı için kaldırıldı (2027-01-02 kararı).
 
 **Neden böyle (2026-12-23 araştırması):** NetSupport School yorumlarında PC'lerin rastgele sırada görünmesi ve ilk ekranın bunaltması, Veyon isteklerinde özel kilit yazısı, kayıtlı program ve site listesi, kapalı PC'leri gizleme öne çıkıyor ([NetSupport yorumları](https://www.capterra.com/p/18847/NetSupport-School/reviews/), [Veyon istekleri](https://github.com/veyon/veyon/issues)). Karşılaştırılan beş ürünün hepsinde kart ızgarası, kilit, uzaktan kontrol, güç, yayın, sayfa ya da program açma, mesaj ve oda düzeni var.
 
@@ -389,7 +389,7 @@ Bu araçlar REST'te ve MCP izin listesinde **yoktur**; yalnız arayüzden çalı
 - **Onay isteyen işlemler:** kapatma, yeniden başlatma, dondurma ve çözme (PC'ler hemen yeniden başlar), ödev klasörünü temizleme, programları kapatma ve kayıt silme; pencere kaç PC'nin etkileneceğini adlarıyla yazar.
 - **Görünüm:** açık ve koyu tema (varsayılan: Windows'un seçimi). En küçük pencere 1080×600.
 - **Deneme kipi (yalnız geliştirme derlemesi):** `ELAB_DEMO=1` örnek bir sınıf açar; ağ, kayıt ve ayar dosyası kullanmaz.
-- **Ayarlar → Güvenlik, acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7), "bağlantı kopunca kilidi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider.
+- **Ayarlar → Güvenlik, acil durum paneli:** parola (değiştir), kısayol tuşu (varsayılan Ctrl + Shift + F7), "bağlantı kopunca kilidi ve sesi aç" (varsayılan açık). Değişiklik tüm istemcilere `config` ile gider.
 
 ### 8.1 Güncelleme (otomatik, GitHub'dan; 2026-12-20 kararı)
 
@@ -694,7 +694,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 ## 12. Doğrulama planı
 
 **Geliştirme PC'sinde (derleme, birim testi ve öğretmen tarafı denemeleri; sınırlar: baştaki "Test kuralı"):**
-1. **Birim ve headless UI testleri:** `pki` (CSR imzalama, yanlış CA özeti reddi, iptal edilmiş seri reddi, SPAKE2: doğru kodla eşleşme / yanlış kodla başarısızlık / 5 yanlışta kod yenileme, Argon2id acil parola doğrulama, yedek dosyası şifreleme ve yanlış parolada açılmama), `proto` (çerçeve boyutu aşımı, bozuk çerçeve, parçalama/birleştirme), `server-core` (hedef çözümleme, idempotent lock, öncelik sırası, sihirli paket biçimi, onay zaman aşımı), `server-ui` (`rune-headless` ile ana ızgara, alarm şeridi, onay pencereleri ve etkileşimlerin PNG + öğe ağacı doğrulaması; `check_rune_pins.py` ile `[patch.crates-io]` pin denetimi).
+1. **Birim ve headless UI testleri:** `pki` (CSR imzalama, yanlış CA özeti reddi, iptal edilmiş seri reddi, SPAKE2: doğru kodla eşleşme / yanlış kodla başarısızlık / 5 yanlışta kod yenileme, Argon2id acil parola doğrulama, yedek dosyası şifreleme ve yanlış parolada açılmama), `proto` (çerçeve boyutu aşımı, bozuk çerçeve, parçalama/birleştirme), `server-core` (hedef çözümleme, idempotent lock, öncelik sırası, sihirli paket biçimi, onay zaman aşımı), `server-ui` (`rune-headless` ile ana ızgara, alarm şeridi, onay pencereleri ve etkileşimlerin PNG + öğe ağacı doğrulaması; Rune `rev` tutarlılığı `ci.yml` adımında denetlenir).
 2. **Fuzz:** `cargo fuzz` ile çerçeve ve üst bilgi ayrıştırıcısı.
 2a. **Sonraki aşamaların birim testleri (geliştirme PC'sinde, yalnız `cargo test` / `cargo fuzz`; sistemde hiçbir şey değiştirilmez):**
    - **1b `stream`:** doğrulanmayan (AES-GCM etiketi bozuk) paketin ayrıştırılmadan atılması; ekran dışına taşan karo koordinatı ve boyutu; zstd açılan boyutun karo boyutunu aşması (sıkıştırma bombası); FEC ile %5–20 kayıpta karenin geri kurulması; paket sırası karışıkken doğru birleştirme. Paket, karo ve imleç ayrıştırıcıları fuzz kapsamında.
@@ -726,7 +726,7 @@ Kurulumu yapan, başka bir okulun BT öğretmenidir; komut satırı bilgisi, ağ
 - Canlı izleme, uzaktan kontrol (`SendInput`), öğretmen ekranını sınıfa yansıtma: aşağıdaki "Ekran aktarımı" tasarımıyla
 - MSI paketi, Authenticode kod imzalama (SmartScreen uyarısını kaldırmak için)
 - 1b özellikleri: hızlı başlat, ses kapat, çift monitör, öğrenci ekranını sınıfa gösterme, ekran üzerine çizim (aşağıdaki tablo)
-- Rune `dev` revizyon güncellemesi (`[patch.crates-io]` ve `Cargo.lock` uyumuyla) ve kararlı sürüm çıkarsa `crates.io` sürümüne geçiş
+- Rune `dev` revizyon güncellemesi (`Cargo.lock` uyumuyla) ve kararlı sürüm çıkarsa `crates.io` sürümüne geçiş
 
 ### Aşama 1b — Ekran aktarımı (2026-12-15)
 
@@ -1271,7 +1271,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 | **Dosya dağıtımı** | Seçili PC'lere istenen klasöre dosya/klasör gönder; büyük dosya çok noktaya yayınla tek seferde | 4 |
 | **Dosya toplama** | Seçilen klasörü topla; PC adına veya öğrencinin ad klasörüne göre, önce kaydet uyarısı (kayıtlı ödev işlemi yok) (§13 "Aşama 4 — Dosya gönderme ve toplama") | 4 |
 | **Dosya aktarımı (tek PC)** | Öğretmen ↔ bir öğrenci PC'si arasında iki bölmeli dosya penceresi, bütün disk | 4 |
-| **Grup çalışması** | PC'leri gruplara ayır, işlemleri yalnız bir gruba uygula *(kodda, 2026-12-23, §8)* | 5 |
+| **Grup çalışması** | PC'leri gruplara ayır, işlemleri yalnız bir gruba uygula *(2026-12-23'te yazıldı, 2027-01-02'de kaldırıldı, §8)* | 5 |
 | **Teknik görünüm** | Süreçler/servisler, Defender ve güvenlik duvarı durumu, USB bellek takılı mı | 5 |
 | **Uzaktan komut** | Seçili PC'lerde PowerShell komutu (yalnız öğretmen arayüzü/CLI; MCP'ye kapalı, audit'li) | 5 |
 
@@ -1305,7 +1305,7 @@ Sınıf yönetiminde beklenen ve ELab'de henüz olmayan özellikler aşağıdaki
 
 - Rust stable (`rustup`, `x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools (MSVC bağlayıcısı ve Windows SDK).
 - VS Code + `rust-analyzer` + `rune-cli` (`rune dev`, `rune check`, `rune doctor`; `rune-headless` görsel/öğe ağacı testleri).
-- Workspace kök `Cargo.toml`: `resolver = "3"`, `rune` / `rune-kit` ve `[patch.crates-io]` (`wgpu`, `wgpu-hal`, `naga`) aynı sabit `dev` commit revizyonunda tutulur.
+- Workspace kök `Cargo.toml`: `resolver = "3"`, `rune`, `rune-kit-core` ve `rune-theme-opencode` aynı sabit `dev` commit revizyonunda tutulur.
 - `cargo-audit`, `cargo-deny`, `cargo-fuzz` (fuzz için nightly).
 - Inno Setup (tek yükleyici: öğretmen + öğrenci).
 - Geliştirme PC'sinde derleme, clippy, birim testi ve öğretmen tarafı denemeleri; servis ve istemci denemeleri deneme öğrenci PC'sinde, ölçek ve kurulum okulda (§ başı "Test kuralı").

@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use elab_proto::messages::ClientAction;
 use elab_proto::validate::{ValidationError, validate_lesson_url, validate_program};
 use serde::{Deserialize, Serialize};
@@ -50,13 +48,12 @@ pub struct TeacherPrefs {
     pub view: String,
     /// Cards side by side; 0 = as many as fit.
     pub columns: usize,
-    /// The panel beside the cards is closed.
-    pub panel_hidden: bool,
+    /// Width of the menu at the side, in points; 0 = the usual one.
+    pub menu_width: u32,
+    pub menu_hidden: bool,
     pub quick: Vec<QuickItem>,
     pub lock_notes: Vec<String>,
     pub messages: Vec<String>,
-    /// Group name -> PCs.
-    pub groups: BTreeMap<String, Vec<String>>,
     /// The teacher has named the lab; until then the main screen asks for it.
     pub lab_named: bool,
 }
@@ -67,11 +64,11 @@ impl Default for TeacherPrefs {
             dark: Some(false),
             view: String::new(),
             columns: 0,
-            panel_hidden: false,
+            menu_width: 0,
+            menu_hidden: false,
             quick: Vec::new(),
             lock_notes: Vec::new(),
             messages: Vec::new(),
-            groups: BTreeMap::new(),
             lab_named: false,
         }
     }
@@ -92,6 +89,10 @@ mod tests {
     #[test]
     fn prefs_of_another_version_stay_readable() {
         let p: TeacherPrefs = serde_json::from_str(r#"{"view":"room","yeni_alan":1}"#).unwrap();
-        assert_eq!((p.view.as_str(), p.dark, p.columns), ("room", Some(false), 0));
+        assert_eq!((p.view.as_str(), p.dark, p.columns, p.menu_hidden), ("room", Some(false), 0, false));
+        // 0.3.1 still saved the closed panel and the groups.
+        let old = r#"{"view":"list","panel_hidden":true,"groups":{"Ön sıra":["PC-01"]},"messages":["Kaydedin"]}"#;
+        let p: TeacherPrefs = serde_json::from_str(old).unwrap();
+        assert_eq!((p.view.as_str(), p.messages.len(), p.menu_width), ("list", 1, 0));
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The small windows of the main screen: message, lock note, open a page or program, names,
-//! groups, the drawn PC, shortcuts; and the question before something is lost.
+//! what is known about a PC, shortcuts; and the question before something is lost.
 
 #![forbid(unsafe_code)]
 
@@ -232,9 +232,8 @@ fn one_name(
         .child(foot(vec![button("btn-name-save", "Kaydet", ButtonVariant::Contrast, k, save)]))
 }
 
-const SHORTCUTS: [(&str, &str); 11] = [
+const SHORTCUTS: [(&str, &str); 12] = [
     ("Ctrl K", "Komut, bilgisayar ya da kayıtlı öğe ara"),
-    ("Ctrl F", "Bilgisayarları süz"),
     ("Ctrl A", "Görünen bilgisayarların hepsini seç ya da bırak"),
     ("Ctrl L", "Kilitle / kilidi aç"),
     ("Ctrl M", "Mesaj gönder"),
@@ -242,7 +241,9 @@ const SHORTCUTS: [(&str, &str); 11] = [
     ("Ctrl D", "Dosyalar"),
     ("Ctrl ,", "Ayarlar"),
     ("Ctrl Shift F8", "Yayını dondur / devam ettir (her programda çalışır)"),
-    ("Esc", "Menüyü, pencereyi ya da seçimi kapat"),
+    ("← →", "Büyük gösterilen ekrandan öncekine ve sonrakine geç"),
+    ("Ctrl +", "Ekranları büyüt; Ctrl − küçültür, Ctrl 0 sığdırır"),
+    ("Esc", "Menüyü, pencereyi, büyük ekranı, seçimi ya da süzgeci kapat"),
     ("F1", "Bu liste"),
 ];
 
@@ -273,7 +274,7 @@ fn shortcuts(theme: &AppTheme) -> El {
         list = list.child(line(keys, what));
     }
     list.child(el().h(8.0))
-        .child(caption("Fareyle: tıklamak yalnız o bilgisayarı seçer. Ctrl ile tıklamak ekler, Shift ile tıklamak aradakileri de alır, boş alandan sürüklemek çerçeveyle seçer. Çift tıklamak uzaktan kontrolü açar. Tekerlek kartları büyütüp küçültür, Shift ile tekerlek sayfayı kaydırır.", k))
+        .child(caption("Fareyle: tıklamak ekranı büyütür. Ctrl ile tıklamak ya da köşedeki kutu seçer, Shift ile tıklamak aradakileri de alır, boş alandan sürüklemek çerçeveyle seçer. Sağ tık o bilgisayarın menüsünü açar. Ctrl ile tekerlek ekranları büyütüp küçültür.", k))
 }
 
 pub(crate) fn tool_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<El>) {
@@ -290,11 +291,7 @@ pub(crate) fn tool_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<El>
             let help = format!("Kartta ve listede bu ad görünür. Boş bırakırsanız {id} yazar.");
             ("Bilgisayara ad ver".into(), one_name(s, "ör. Kapı yanı", &help, k, move |st| st.save_alias(&host)))
         }
-        Some(Tool::Group) => {
-            let help = format!("Seçili {} bilgisayar daha sonra tek tıkla seçilebilir.", s.selected_ids.len());
-            ("Grup kaydet".into(), one_name(s, "ör. Ön sıra", &help, k, AppState::save_group))
-        }
-        Some(Tool::Random(id)) => ("Rastgele seçildi".into(), crate::details::random_result(s, id, theme)),
+        Some(Tool::Info(id)) => (s.name_of(id), crate::details::info(s, id, theme)),
         Some(Tool::Shortcuts) => {
             wide = 520.0;
             ("Kısayollar".into(), shortcuts(theme))
@@ -306,7 +303,7 @@ pub(crate) fn tool_dialog(s: &AppState, theme: &AppTheme, overlays: &mut Vec<El>
         .fit()
         .body_padded(true)
         .close_label("Kapat")
-        .focus_return("ribbon-bar")
+        .focus_return("command-bar")
         .on_close(AppState::close_tool)
         .child(body)
         .build(k, overlays);

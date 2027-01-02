@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Ctrl+K: one field that finds every command, PC, group and saved item.
+//! Ctrl+K: one field that finds every command, PC and saved item.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,6 @@ const MAX_HITS: usize = 9;
 enum Act {
     Do(fn(&mut AppState)),
     Pc(String),
-    Group(String),
     Quick(usize),
 }
 
@@ -43,12 +42,12 @@ fn commands(s: &AppState) -> Vec<Hit> {
     }
     add(&icons::PENCIL, "Yazıyla kilitle", &to, |st| st.open_tool(Tool::LockNote));
     if s.broadcast_active {
-        add(&icons::CAST, "Yayını durdur", "", AppState::toggle_broadcast);
+        add(&icons::STOP, "Yayını bitir", "", AppState::toggle_broadcast);
         add(&icons::PAUSE, "Yayını dondur / devam ettir", "", AppState::toggle_broadcast_freeze);
     } else {
-        add(&icons::CAST, "Yayınla", &to, AppState::broadcast_primary);
-        add(&icons::WINDOW, "Uygulamayı göster", &to, |st| st.open_source_picker(SourceKind::Window));
-        add(&icons::MONITOR, "Ekranı göster", &to, |st| st.open_source_picker(SourceKind::Monitor));
+        add(&icons::CAST, "Ekranımı göster", "", AppState::broadcast_primary);
+        add(&icons::WINDOW, "Yalnız bir pencere göster", "", |st| st.open_source_picker(SourceKind::Window));
+        add(&icons::MONITOR, "Başka bir ekran göster", "", |st| st.open_source_picker(SourceKind::Monitor));
     }
     add(&icons::MESSAGE, "Mesaj gönder", &to, |st| st.open_tool(Tool::Message));
     add(&icons::OPEN, "Web sayfası ya da program aç", &to, |st| st.open_tool(Tool::Open));
@@ -75,15 +74,13 @@ fn commands(s: &AppState) -> Vec<Hit> {
         &to,
         |st| st.toggle_switch(NetSwitch::Sites),
     );
-    add(&icons::DICE, "Rastgele öğrenci bilgisayarı seç", "", AppState::draw_random_pc);
-    add(&icons::RESET, "Sınıfı normale döndür", "tüm sınıf", AppState::back_to_normal);
     add(&icons::BOLT, "Kapalı bilgisayarları aç", &to, |st| st.request_power_confirm(PowerConfirmAction::Wake));
     add(&icons::REFRESH, "Yeniden başlat", &to, |st| st.request_power_confirm(PowerConfirmAction::Reboot));
     add(&icons::POWER, "Bilgisayarları kapat", &to, |st| st.request_power_confirm(PowerConfirmAction::Shutdown));
     add(&icons::GRID, "Görünüm: ekranlar", "", |st| st.set_view(MonitorLayout::Screens));
     add(&icons::ROOM, "Görünüm: oda yerleşimi", "", |st| st.set_view(MonitorLayout::Room));
     add(&icons::LIST, "Görünüm: liste", "", |st| st.set_view(MonitorLayout::List));
-    add(&icons::PANEL, "Ayrıntı panelini aç / kapat", "", AppState::toggle_panel);
+    add(&icons::SIDEBAR, "Sol menüyü aç / kapat", "", AppState::toggle_side_menu);
     add(&icons::PLUS, "Yeni bilgisayar kaydet", "ayarlar", |st| st.open_settings_tab(SettingsTab::Enroll));
     add(&icons::SITES, "Engelli site listesi", "ayarlar", |st| st.open_settings_tab(SettingsTab::Restrictions));
     add(&icons::SNOW, "Dondurma ve bakım", "ayarlar", |st| st.open_settings_tab(SettingsTab::Freeze));
@@ -118,12 +115,6 @@ fn hits(s: &AppState) -> Vec<Hit> {
         hint: s.target_label(),
         act: Act::Quick(i),
     }));
-    all.extend(s.prefs.groups.iter().map(|(name, ids)| Hit {
-        ic: &icons::GROUP,
-        title: format!("{name} grubunu seç"),
-        hint: format!("{} bilgisayar", ids.len()),
-        act: Act::Group(name.clone()),
-    }));
     all.extend(s.pcs.iter().map(|p| Hit {
         ic: &icons::MONITOR,
         title: if p.alias.is_empty() { p.id.clone() } else { format!("{} ({})", p.alias, p.id) },
@@ -137,9 +128,9 @@ fn hits(s: &AppState) -> Vec<Hit> {
 
 impl AppState {
     pub fn open_palette(&mut self) {
-        self.menu = None;
+        self.close_tool();
+        self.close_menu();
         self.marquee = None;
-        self.tool = None;
         self.settings_open = false;
         self.files_modal_open = false;
         self.palette_edit = TextEdit::default();
@@ -156,8 +147,7 @@ impl AppState {
         self.palette_open = false;
         match act {
             Act::Do(f) => f(self),
-            Act::Pc(id) => self.select_only_pc(id),
-            Act::Group(name) => self.select_group(&name),
+            Act::Pc(id) => self.open_zoom(&id),
             Act::Quick(i) => self.open_quick(i),
         }
     }
@@ -207,10 +197,10 @@ pub(crate) fn layer(s: &AppState, win: (f32, f32), theme: &AppTheme) -> Option<V
                 .gap(11.0)
                 .center_y()
                 .radius(k.radius.sm)
-                .fill(if on { theme.colors.accent_soft } else { theme.colors.card })
-                .hover_fill(if on { theme.colors.accent_soft } else { c.hover })
+                .fill(if on { c.layer_03 } else { theme.colors.card })
+                .hover_fill(if on { c.layer_03 } else { c.hover })
                 .on_press(move |st: &mut AppState| st.run_palette(i))
-                .child(icon(hit.ic, 15.0).color(if on { theme.colors.accent } else { c.text_muted }))
+                .child(icon(hit.ic, 15.0).color(if on { c.text_base } else { c.text_muted }))
                 .child(text(hit.title).font(k.ty.ui).color(c.text_base).truncate().grow(1.0).min_w(0.0))
                 .child(text(hit.hint).font(k.ty.small).color(c.text_faint).truncate().max_w(170.0)),
         );
@@ -218,7 +208,7 @@ pub(crate) fn layer(s: &AppState, win: (f32, f32), theme: &AppTheme) -> Option<V
     let input = TextInput::new(&s.palette_edit)
         .text_style(k.ty.ui)
         .label("Ara")
-        .placeholder("Komut, bilgisayar, grup ya da kayıtlı öğe yazın")
+        .placeholder("Komut ya da bilgisayar ara")
         .width(None)
         .on_edit(|st: &mut AppState| &mut st.palette_edit)
         .on_key_preview(|st: &mut AppState, ev: &KeyEvent, _: &mut Tx| st.palette_key(&ev.key))
@@ -258,11 +248,11 @@ mod tests {
     }
 
     #[test]
-    fn finds_commands_pcs_groups_and_saved_items() {
+    fn finds_commands_pcs_and_saved_items() {
         let mut s = AppState::sample_lab();
         assert_eq!(titles(&mut s, "KİLİT")[0], "Kilitle");
         assert_eq!(titles(&mut s, "pc-03"), ["PC-03"]);
-        assert_eq!(titles(&mut s, "ön sı")[0], "Ön sıra grubunu seç");
+        assert!(titles(&mut s, "rastgele").is_empty());
         assert_eq!(titles(&mut s, "eba")[0], "EBA aç");
         assert!(titles(&mut s, "zzz").is_empty());
         assert!(titles(&mut s, "").len() <= MAX_HITS);
@@ -275,7 +265,7 @@ mod tests {
         s.palette_edit = TextEdit::new("pc-05");
         assert!(s.palette_key(&Key::Enter));
         assert!(!s.palette_open);
-        assert_eq!(s.target_ids(), ["PC-05"]);
+        assert_eq!((s.zoom.as_deref(), s.target_ids()), (Some("PC-05"), vec!["PC-05".to_owned()]));
 
         s.open_palette();
         assert!(s.palette_key(&Key::Up), "from the top to the end");
