@@ -5,6 +5,8 @@ Yazım kuralları: [docs/GELISTIRME.md](docs/GELISTIRME.md) → "Sürüm notu".
 
 ## [Yayınlanmadı]
 
+## [0.3.1-beta.4] - 2027-01-02
+
 ### Eklendi
 
 - Ana ekran yenilendi: solda sınıfın durumu ve tek tıkla açılan sayfa ve programlar, üstte komutlar, ortada öğrenci ekranları var.
